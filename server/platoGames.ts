@@ -8,7 +8,7 @@ import {
   createInitialCarromCoins,
   findCenterFreePosition,
   findNearestFreeStrikerX,
-  getBaselineY,
+  getStrikerCoords,
   isStrikerSpotFree,
   simulateCarromShot,
   type CarromCoin,
@@ -21,9 +21,9 @@ export interface ServerGameRoomContext {
 }
 
 const GAME_LIMITS: Record<PlatoGameId, { min: number; max: number }> = {
-  carroms: { min: 2, max: 2 },
+  carroms: { min: 2, max: 4 },
   ludo: { min: 2, max: 4 },
-  ocho: { min: 2, max: 4 },
+  ocho: { min: 2, max: 8 },
   chess: { min: 2, max: 2 },
   checkers: { min: 2, max: 2 },
   connect4: { min: 2, max: 2 },
@@ -87,26 +87,28 @@ interface OchoCard {
   value: string;
 }
 
-function createOchoDeck(): OchoCard[] {
+function createOchoDeck(deckCount = 1): OchoCard[] {
   const colors: OchoColor[] = ['red', 'blue', 'green', 'yellow'];
   const deck: OchoCard[] = [];
   let seq = 0;
-  for (const color of colors) {
-    deck.push({ id: `oc_${seq++}`, color, value: '0' });
-    for (const v of ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'skip', 'reverse', 'draw2']) {
-      deck.push({ id: `oc_${seq++}`, color, value: v });
-      deck.push({ id: `oc_${seq++}`, color, value: v });
+  for (let dIdx = 0; dIdx < deckCount; dIdx++) {
+    for (const color of colors) {
+      deck.push({ id: `oc_${seq++}`, color, value: '0' });
+      for (const v of ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'skip', 'reverse', 'draw2']) {
+        deck.push({ id: `oc_${seq++}`, color, value: v });
+        deck.push({ id: `oc_${seq++}`, color, value: v });
+      }
     }
-  }
-  for (let i = 0; i < 4; i++) {
-    deck.push({ id: `oc_${seq++}`, color: 'wild', value: 'wild' });
-    deck.push({ id: `oc_${seq++}`, color: 'wild', value: 'wild4' });
+    for (let i = 0; i < 4; i++) {
+      deck.push({ id: `oc_${seq++}`, color: 'wild', value: 'wild' });
+      deck.push({ id: `oc_${seq++}`, color: 'wild', value: 'wild4' });
+    }
   }
   return shuffle(deck);
 }
 
 function initOchoData(players: PlatoPlayer[]) {
-  const deck = createOchoDeck();
+  const deck = createOchoDeck(players.length > 4 ? 2 : 1);
   const hands: Record<string, OchoCard[]> = {};
   for (const p of players) {
     hands[p.uid] = deck.splice(0, 7);
@@ -798,9 +800,29 @@ export function createPlatoGame(
   gameId: PlatoGameId,
   ctx: ServerGameRoomContext,
   initiatorUid: string,
-  selectedPlayerUids?: string[]
+  selectedPlayerUids?: string[],
+  maxPlayersOverride?: number
 ): PlatoGameState {
   const limits = GAME_LIMITS[gameId] || { min: 2, max: 2 };
+  const validOverride =
+    gameId === 'ocho' &&
+    typeof maxPlayersOverride === 'number' &&
+    Number.isInteger(maxPlayersOverride) &&
+    maxPlayersOverride >= limits.min &&
+    maxPlayersOverride <= limits.max
+      ? maxPlayersOverride
+      : gameId === 'carroms' && (maxPlayersOverride === 2 || maxPlayersOverride === 4)
+        ? maxPlayersOverride
+        : null;
+  const defaultMax = gameId === 'carroms' ? 2 : limits.max;
+  const baseMax = validOverride !== null ? validOverride : defaultMax;
+  const selectedCount = Array.isArray(selectedPlayerUids) ? selectedPlayerUids.length : 0;
+  const effectiveMax =
+    gameId === 'carroms'
+      ? selectedCount > 2 || baseMax === 4
+        ? 4
+        : 2
+      : Math.min(limits.max, Math.max(baseMax, selectedCount));
   const players: PlatoPlayer[] = [];
 
   if (Array.isArray(selectedPlayerUids) && selectedPlayerUids.length > 0) {
@@ -810,7 +832,7 @@ export function createPlatoGame(
       : [initiatorUid, ...selectedPlayerUids];
 
     for (const uid of orderedUids) {
-      if (players.length >= limits.max || seen.has(uid)) continue;
+      if (players.length >= effectiveMax || seen.has(uid)) continue;
       const p = ctx.participants.find((part) => part.uid === uid);
       if (!p) continue;
       seen.add(uid);
@@ -838,21 +860,30 @@ export function createPlatoGame(
     }
   }
 
-  const startNow = players.length >= limits.min;
+  const carromsReady = gameId !== 'carroms' || players.length === effectiveMax;
+  const startNow =
+    players.length >= limits.min &&
+    carromsReady &&
+    (players.length >= effectiveMax || (selectedCount >= limits.min && gameId !== 'carroms'));
+  const finalMax =
+    startNow && selectedCount >= limits.min && gameId !== 'carroms'
+      ? players.length
+      : effectiveMax;
+
   return {
     gameId,
     roomId: ctx.roomId,
     hostUid: ctx.hostUid,
     status: startNow ? 'playing' : 'lobby',
     minPlayers: limits.min,
-    maxPlayers: limits.max,
+    maxPlayers: finalMax,
     players,
     turnIndex: 0,
     winnerUid: null,
     winnerName: null,
     lastEvent: startNow
       ? `${players.map((p) => p.displayName).join(' vs ')} — Match started!`
-      : 'Waiting for players to join or add a Bot',
+      : `Waiting for players (${players.length}/${finalMax} seated) — invite or add Bots`,
     data: startNow ? buildInitialGameData(gameId, players) : {},
   };
 }
@@ -919,13 +950,18 @@ export function assignPlatoPlayer(
     seat: game.players.length,
   });
 
-  if (game.status === 'lobby' && game.players.length >= game.minPlayers) {
+  if (game.status === 'lobby' && game.players.length >= game.maxPlayers) {
     game.status = 'playing';
     game.turnIndex = 0;
     game.winnerUid = null;
     game.winnerName = null;
     game.data = buildInitialGameData(game.gameId, game.players);
-    game.lastEvent = `${participant.displayName} joined — game started!`;
+    game.lastEvent = `${participant.displayName} joined — match started!`;
+  } else if (game.status === 'lobby') {
+    game.lastEvent =
+      game.players.length >= game.minPlayers
+        ? `${participant.displayName} joined (${game.players.length}/${game.maxPlayers}) — ready to start or wait for more!`
+        : `${participant.displayName} joined (${game.players.length}/${game.maxPlayers})`;
   } else {
     game.lastEvent = `${participant.displayName} joined seat ${game.players.length}`;
     if (game.gameId === 'wordguess' && game.status === 'playing') {
@@ -977,32 +1013,128 @@ export function removePlatoPlayer(game: PlatoGameState, targetUid: string): bool
   return true;
 }
 
-export function addPlatoBot(game: PlatoGameState): PlatoGameState {
-  if (game.players.length >= game.maxPlayers) return game;
-  const botNum = game.players.filter((p) => p.isBot).length + 1;
-  const bot: PlatoPlayer = {
-    uid: `bot_${game.roomId}_${botNum}_${Date.now().toString(36)}`,
-    displayName: `Plato Bot${botNum > 1 ? ` ${botNum}` : ''}`,
-    photoUrl: '',
-    isBot: true,
-    seat: game.players.length,
-  };
-  game.players.push(bot);
+export function addPlatoBot(game: PlatoGameState, requestedCount = 1): PlatoGameState {
+  const openSeats = game.maxPlayers - game.players.length;
+  if (openSeats <= 0) return game;
+  const toAdd = Math.max(1, Math.min(openSeats, Math.floor(requestedCount) || 1));
 
-  if (game.status === 'lobby' && game.players.length >= game.minPlayers) {
+  const addedBots: PlatoPlayer[] = [];
+  for (let i = 0; i < toAdd; i++) {
+    const usedNums = new Set(
+      game.players
+        .filter((p) => p.isBot)
+        .map((p) => {
+          const m = p.displayName.match(/Bot(?:\s+(\d+))?$/);
+          return m ? (m[1] ? Number(m[1]) : 1) : 0;
+        })
+    );
+    let botNum = 1;
+    while (usedNums.has(botNum)) botNum += 1;
+
+    const bot: PlatoPlayer = {
+      uid: `bot_${game.roomId}_${botNum}_${Date.now().toString(36)}_${i}`,
+      displayName: `Plato Bot${botNum > 1 ? ` ${botNum}` : ''}`,
+      photoUrl: '',
+      isBot: true,
+      seat: game.players.length,
+    };
+    game.players.push(bot);
+    addedBots.push(bot);
+  }
+
+  if (game.status === 'lobby' && game.players.length >= game.maxPlayers) {
     game.status = 'playing';
     game.turnIndex = 0;
     game.winnerUid = null;
     game.winnerName = null;
     game.data = buildInitialGameData(game.gameId, game.players);
-    game.lastEvent = `${bot.displayName} joined — match on!`;
+    game.lastEvent =
+      addedBots.length > 1
+        ? `${addedBots.length} Bots joined (${game.players.length} players) — match on!`
+        : `${addedBots[0].displayName} joined — match on!`;
   } else if (game.gameId === 'wordguess' && game.status === 'playing') {
     const d = game.data as ReturnType<typeof initWordGuessData>;
-    d.scores[bot.uid] = 0;
+    for (const bot of addedBots) {
+      d.scores[bot.uid] = 0;
+    }
+    game.lastEvent =
+      addedBots.length > 1
+        ? `${addedBots.length} Bots joined the round!`
+        : `${addedBots[0].displayName} joined the round!`;
+  } else if (game.status === 'playing') {
+    resetPlatoGame(game);
+    game.lastEvent =
+      addedBots.length > 1
+        ? `Table filled to ${game.players.length} players — fresh round started!`
+        : `${addedBots[0].displayName} joined (${game.players.length}/${game.maxPlayers}) — fresh round started!`;
   } else {
-    game.lastEvent = `${bot.displayName} joined seat ${game.players.length}`;
+    game.lastEvent =
+      addedBots.length > 1
+        ? `${addedBots.length} Bots joined (${game.players.length}/${game.maxPlayers})`
+        : `${addedBots[0].displayName} joined (${game.players.length}/${game.maxPlayers})`;
   }
   return game;
+}
+
+export function startPlatoLobbyGame(game: PlatoGameState): boolean {
+  if (game.status !== 'lobby') return false;
+  if (game.players.length < game.minPlayers) return false;
+  if (game.gameId === 'carroms' && game.players.length !== 2 && game.players.length !== 4) {
+    return false;
+  }
+
+  game.players = game.players.map((p, i) => ({ ...p, seat: i }));
+  game.maxPlayers = game.players.length;
+  game.status = 'playing';
+  game.turnIndex = 0;
+  game.winnerUid = null;
+  game.winnerName = null;
+  game.data = buildInitialGameData(game.gameId, game.players);
+  game.lastEvent = `Started ${game.players.length}-player match!`;
+  return true;
+}
+
+export function setPlatoMaxPlayers(game: PlatoGameState, nextMax: number): boolean {
+  if (game.gameId === 'ocho') {
+    if (!Number.isInteger(nextMax) || nextMax < 2 || nextMax > 8) return false;
+  } else if (game.gameId === 'carroms') {
+    if (nextMax !== 2 && nextMax !== 4) return false;
+  } else {
+    return false;
+  }
+  if (game.maxPlayers === nextMax) return false;
+
+  const humanCount = game.players.filter((p) => !p.isBot).length;
+  if (humanCount > nextMax) return false;
+
+  game.maxPlayers = nextMax;
+  let trimmed = false;
+  while (game.players.length > nextMax) {
+    const botIdx = [...game.players].reverse().findIndex((p) => p.isBot);
+    if (botIdx === -1) break;
+    const actualIdx = game.players.length - 1 - botIdx;
+    game.players.splice(actualIdx, 1);
+    trimmed = true;
+  }
+  game.players = game.players.map((p, i) => ({ ...p, seat: i }));
+
+  if (game.gameId === 'carroms' && game.status === 'playing' && game.players.length !== nextMax) {
+    game.status = 'lobby';
+    game.data = {};
+    game.turnIndex = 0;
+    game.winnerUid = null;
+    game.winnerName = null;
+    game.lastEvent = `Carroms set to ${nextMax} players (${game.players.length}/${nextMax} seated)`;
+    return true;
+  }
+
+  if (trimmed && game.status === 'playing') {
+    resetPlatoGame(game);
+    game.lastEvent = `Table set to ${nextMax} players — fresh round started!`;
+  } else {
+    game.lastEvent = `Table set to ${nextMax} players (${game.players.length}/${nextMax} seated)`;
+  }
+  return true;
 }
 
 export function resetPlatoGame(game: PlatoGameState): PlatoGameState {
@@ -1167,6 +1299,7 @@ export function applyPlatoAction(
     const topCard = d.discardPile[d.discardPile.length - 1];
 
     const drawCards = (targetUid: string, count: number) => {
+      if (!d.hands[targetUid]) d.hands[targetUid] = [];
       for (let i = 0; i < count; i++) {
         if (d.deck.length === 0) {
           if (d.discardPile.length <= 1) break;
@@ -1580,9 +1713,10 @@ export function applyPlatoAction(
     if (!Number.isFinite(rawX) || !Number.isFinite(vx) || !Number.isFinite(vy)) return false;
     if (Math.hypot(vx, vy) < 2) return false;
 
-    const strikerX = findNearestFreeStrikerX(d.coins, rawX, actorSeat);
+    const totalPlayers = game.players.length === 4 ? 4 : 2;
+    const strikerX = findNearestFreeStrikerX(d.coins, rawX, actorSeat, totalPlayers);
     const preShotCoins = d.coins.map((c) => ({ ...c }));
-    const sim = simulateCarromShot(d.coins, actorSeat, { strikerX, vx, vy }, false);
+    const sim = simulateCarromShot(d.coins, actorSeat, { strikerX, vx, vy }, false, totalPlayers);
 
     d.preShotCoins = preShotCoins;
     d.coins = sim.coins;
@@ -1594,7 +1728,8 @@ export function applyPlatoAction(
       vy,
     };
 
-    const myColor: 'white' | 'black' = actorSeat === 0 ? 'white' : 'black';
+    const myTeam = actorSeat % 2; // Team 0 (seats 0 & 2) = white, Team 1 (seats 1 & 3) = black
+    const myColor: 'white' | 'black' = myTeam === 0 ? 'white' : 'black';
     const myPocketed = sim.pocketedThisShot.filter((c) => c.color === myColor);
     const queenPocketed = sim.pocketedThisShot.some((c) => c.color === 'queen');
 
@@ -1625,7 +1760,7 @@ export function applyPlatoAction(
       let coveredQueenMsg = '';
       if (d.queenPendingSeat === actorSeat) {
         if (myPocketed.length > 0) {
-          d.queenOwner = actorSeat;
+          d.queenOwner = myTeam;
           d.queenPendingSeat = null;
           coveredQueenMsg = ' & covered the Queen!';
         } else {
@@ -1637,7 +1772,7 @@ export function applyPlatoAction(
 
       if (queenPocketed) {
         if (myPocketed.length > 0) {
-          d.queenOwner = actorSeat;
+          d.queenOwner = myTeam;
           d.queenPendingSeat = null;
           coveredQueenMsg = ' & covered the Queen!';
         } else {
@@ -1675,26 +1810,30 @@ export function applyPlatoAction(
         returnOneCoinToCenter('queen');
         d.queenPendingSeat = null;
       }
-      const winnerSeat =
+      const winnerTeam =
         wCount >= 9 && bCount >= 9
           ? d.queenOwner !== null
-            ? d.queenOwner
-            : actorSeat
+            ? d.queenOwner % 2
+            : myTeam
           : wCount >= 9
             ? 0
             : 1;
-      const winner = game.players[winnerSeat];
+      const partnerA = game.players[winnerTeam];
+      const partnerB = totalPlayers === 4 ? game.players[winnerTeam + 2] : null;
+      const winnerDisplay = partnerB
+        ? `${partnerA.displayName} & ${partnerB.displayName}`
+        : partnerA.displayName;
       game.status = 'finished';
-      game.winnerUid = winner.uid;
-      game.winnerName = winner.displayName;
-      game.lastEvent = `${winner.displayName} cleared all 9 coins and won Carroms!`;
+      game.winnerUid = actorSeat % 2 === winnerTeam ? actor.uid : partnerA.uid;
+      game.winnerName = winnerDisplay;
+      game.lastEvent = `${winnerDisplay} cleared all 9 coins and won Carroms!`;
       return true;
     }
 
     if (!keepTurn) {
-      game.turnIndex = actorSeat === 0 ? 1 : 0;
+      game.turnIndex = (actorSeat + 1) % totalPlayers;
     }
-    d.strikerX = findNearestFreeStrikerX(d.coins, 500, game.turnIndex);
+    d.strikerX = findNearestFreeStrikerX(d.coins, 500, game.turnIndex, totalPlayers);
     game.lastEvent = eventMsg;
     return true;
   }
@@ -1864,8 +2003,8 @@ export function computeBotAction(game: PlatoGameState): Record<string, unknown> 
   if (game.gameId === 'carroms') {
     const d = game.data as unknown as CarromData;
     const seat = game.turnIndex;
-    const myColor: 'white' | 'black' = seat === 0 ? 'white' : 'black';
-    const sy = getBaselineY(seat);
+    const totalPlayers = game.players.length === 4 ? 4 : 2;
+    const myColor: 'white' | 'black' = seat % 2 === 0 ? 'white' : 'black';
 
     const targets = d.coins.filter((c) => {
       if (c.pocketed) return false;
@@ -1875,10 +2014,10 @@ export function computeBotAction(game: PlatoGameState): Record<string, unknown> 
     if (targets.length === 0) return null;
 
     const strikerXs = [250, 320, 390, 450, 500, 550, 610, 680, 750].filter((x) =>
-      isStrikerSpotFree(d.coins, x, seat)
+      isStrikerSpotFree(d.coins, x, seat, totalPlayers)
     );
     if (strikerXs.length === 0) {
-      strikerXs.push(findNearestFreeStrikerX(d.coins, 500, seat));
+      strikerXs.push(findNearestFreeStrikerX(d.coins, 500, seat, totalPlayers));
     }
 
     let bestShot: { strikerX: number; vx: number; vy: number; score: number } | null = null;
@@ -1895,7 +2034,8 @@ export function computeBotAction(game: PlatoGameState): Record<string, unknown> 
         const ghostX = target.x - pux * (CARROM_COIN_RADIUS + CARROM_STRIKER_RADIUS);
         const ghostY = target.y - puy * (CARROM_COIN_RADIUS + CARROM_STRIKER_RADIUS);
 
-        for (const sx of strikerXs) {
+        for (const posCoord of strikerXs) {
+          const { x: sx, y: sy } = getStrikerCoords(seat, posCoord, totalPlayers);
           const sdx = ghostX - sx;
           const sdy = ghostY - sy;
           const sDist = Math.hypot(sdx, sdy);
@@ -1927,7 +2067,7 @@ export function computeBotAction(game: PlatoGameState): Record<string, unknown> 
             const cosJ = Math.cos(jitter);
             const sinJ = Math.sin(jitter);
             bestShot = {
-              strikerX: sx,
+              strikerX: posCoord,
               vx: (sux * cosJ - suy * sinJ) * speed,
               vy: (sux * sinJ + suy * cosJ) * speed,
               score,
@@ -1947,13 +2087,14 @@ export function computeBotAction(game: PlatoGameState): Record<string, unknown> 
     }
 
     // Fallback: shoot directly toward the closest target coin
-    const sx = strikerXs[Math.floor(strikerXs.length / 2)] ?? 500;
+    const fallbackPos = strikerXs[Math.floor(strikerXs.length / 2)] ?? 500;
+    const { x: sx, y: sy } = getStrikerCoords(seat, fallbackPos, totalPlayers);
     const t = targets[0];
     const ang = Math.atan2(t.y - sy, t.x - sx);
-    const clampedX = Math.max(CARROM_BASELINE_MIN_X, Math.min(CARROM_BASELINE_MAX_X, sx));
+    const clampedPos = Math.max(CARROM_BASELINE_MIN_X, Math.min(CARROM_BASELINE_MAX_X, fallbackPos));
     return {
       kind: 'shoot',
-      strikerX: clampedX,
+      strikerX: clampedPos,
       vx: Number((Math.cos(ang) * 28).toFixed(2)),
       vy: Number((Math.sin(ang) * 28).toFixed(2)),
     };

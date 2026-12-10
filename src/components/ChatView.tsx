@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Flag,
   Image as ImageIcon,
   Phone,
   Send,
@@ -45,6 +46,12 @@ interface ChatViewProps {
   onBoostProfile: () => Promise<void>;
   onStartDirectCall: (peer: PublicProfile, mode: 'video' | 'audio') => void;
   onOpenConversationWith: (peer: PublicProfile) => Promise<void>;
+  onReportConversation?: (
+    targetUid: string,
+    conversationId: string,
+    summary: string,
+    reason: string
+  ) => Promise<void>;
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -61,12 +68,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onBoostProfile,
   onStartDirectCall,
   onOpenConversationWith,
+  onReportConversation,
 }) => {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [boosting, setBoosting] = useState(false);
+  const [reportMenuOpen, setReportMenuOpen] = useState(false);
+  const [reportSent, setReportSent] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const selectedConvo =
@@ -382,26 +392,80 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </div>
               </div>
 
-              {peerProfile && !peerProfile.isStarter && (
-                <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 shrink-0 relative">
+                {peerProfile && !peerProfile.isStarter && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onStartDirectCall(peerProfile, 'audio')}
+                      aria-label="Start audio call"
+                      className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <Phone className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartDirectCall(peerProfile, 'video')}
+                      aria-label="Start video call"
+                      className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <Video className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+                {onReportConversation && peerUid && (
                   <button
                     type="button"
-                    onClick={() => onStartDirectCall(peerProfile, 'audio')}
-                    aria-label="Start audio call"
-                    className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-white flex items-center justify-center cursor-pointer"
+                    onClick={() => {
+                      setReportSent(false);
+                      setReportMenuOpen((v) => !v);
+                    }}
+                    aria-label="Report conversation"
+                    title="Report user or message"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-rose-500/20 text-zinc-300 hover:text-rose-200 flex items-center justify-center cursor-pointer"
                   >
-                    <Phone className="w-4 h-4" />
+                    <Flag className="w-4 h-4" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onStartDirectCall(peerProfile, 'video')}
-                    aria-label="Start video call"
-                    className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center cursor-pointer"
-                  >
-                    <Video className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
+                )}
+
+                {reportMenuOpen && onReportConversation && peerUid && (
+                  <div className="absolute right-0 top-14 z-30 w-64 rounded-2xl bg-[#161923] border border-white/15 p-3 shadow-2xl space-y-1.5">
+                    <p className="text-xs font-bold text-white px-1 pb-1">
+                      Report {peerProfile?.displayName || 'User'}
+                    </p>
+                    {reportSent ? (
+                      <p className="text-xs text-emerald-300 px-1 py-2">
+                        Report sent to moderation team.
+                      </p>
+                    ) : (
+                      [
+                        'Harassment or abusive messages',
+                        'Spam, scam, or impersonation',
+                        'Inappropriate photos or content',
+                      ].map((reason) => (
+                        <button
+                          key={reason}
+                          type="button"
+                          onClick={() => {
+                            void onReportConversation(
+                              peerUid,
+                              selectedConvo.id,
+                              `DM with ${peerProfile?.displayName || peerUid}: "${(selectedConvo.lastMessage || '').slice(0, 120)}"`,
+                              reason
+                            ).then(() => {
+                              setReportSent(true);
+                              setTimeout(() => setReportMenuOpen(false), 1200);
+                            });
+                          }}
+                          className="w-full px-2.5 py-2 rounded-xl bg-[#1F2331] hover:bg-rose-500/20 text-left text-xs text-zinc-200 cursor-pointer"
+                        >
+                          {reason}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Messages Scroll Area */}

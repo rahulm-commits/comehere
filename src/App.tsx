@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
+import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   addDoc,
   collection,
@@ -15,6 +15,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { AuthGate } from './components/AuthGate';
+import { AdminConsoleModal } from './components/admin/AdminConsoleModal';
 import { BottomNav } from './components/BottomNav';
 import { ChatView } from './components/ChatView';
 import { DirectCallModal } from './components/DirectCallModal';
@@ -29,8 +30,24 @@ import { ReactionsView } from './components/ReactionsView';
 import { CoinsModal, SearchModal } from './components/SearchAndCoinsModals';
 import { SwipeView } from './components/SwipeView';
 import { TopBar } from './components/TopBar';
+import { CarromArenaMatch } from './components/carrom/CarromArenaMatch';
+import { CarromHub } from './components/carrom/CarromHub';
 import { useSocket } from './hooks/useSocket';
 import { COMMUNITY_PROFILES } from './lib/communityCatalog';
+import {
+  buyCarromCosmetic,
+  claimDailyCarromReward,
+  ensureCarromAccount,
+  recordCarromMatchOutcome,
+  saveCarromPreferences,
+  submitCarromReport,
+  toggleBlockCarromUser,
+} from './lib/carromStore';
+import {
+  playCarromRewardFx,
+  setGameAudioMuted,
+  setGameVibrationEnabled,
+} from './lib/gameAudio';
 import {
   auth,
   db,
@@ -39,11 +56,20 @@ import {
   OperationType,
 } from './lib/firebase';
 import {
+  checkUserIsAdmin,
+  submitModerationReport,
+  subscribeUserBanStatus,
+} from './lib/moderationStore';
+import {
+  CarromInvite,
+  CarromProfileDoc,
+  CarromVaultDoc,
   ConversationRecord,
   FriendshipRecord,
   IncomingCallInfo,
   LiveRoomInfo,
   LiveRoomInvite,
+  ModerationBanDoc,
   PlatoGameId,
   PublicProfile,
   ReactionKind,
@@ -66,6 +92,9 @@ function MainApp() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [coinsOpen, setCoinsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [banDoc, setBanDoc] = useState<ModerationBanDoc | null>(null);
 
   const [firestoreProfiles, setFirestoreProfiles] = useState<PublicProfile[]>([]);
   const [swipesSent, setSwipesSent] = useState<SwipeRecord[]>([]);
@@ -80,6 +109,14 @@ function MainApp() {
   const [seenChatTimes, setSeenChatTimes] = useState<Record<string, number>>({});
   const [matchBanner, setMatchBanner] = useState<PublicProfile | null>(null);
   const [liveInviteBanner, setLiveInviteBanner] = useState<LiveRoomInvite | null>(null);
+  const [carromInviteBanner, setCarromInviteBanner] = useState<CarromInvite | null>(null);
+  const [carromProfile, setCarromProfile] = useState<CarromProfileDoc | null>(null);
+  const [carromVault, setCarromVault] = useState<CarromVaultDoc | null>(null);
+  const [lastCarromReward, setLastCarromReward] = useState<{
+    matchId: string;
+    coinsEarned: number;
+    xpEarned: number;
+  } | null>(null);
   const [roomToast, setRoomToast] = useState<string | null>(null);
   const [liveExpandNonce, setLiveExpandNonce] = useState(0);
   const [installBannerDismissed, setInstallBannerDismissed] = useState(() => {
@@ -107,6 +144,7 @@ function MainApp() {
   const directRtcHandlerRef = useRef<((sig: RtcSignalMessage) => void) | null>(null);
   const pendingDirectSignalsRef = useRef<RtcSignalMessage[]>([]);
   const joinedUrlRoomRef = useRef(false);
+  const recordedCarromEndRef = useRef<Set<string>>(new Set());
 
   const allKnownProfiles = useMemo(() => {
     const map = new Map<string, PublicProfile>();
@@ -125,7 +163,18 @@ function MainApp() {
   const allKnownRef = useRef(allKnownProfiles);
   allKnownRef.current = allKnownProfiles;
 
+  const getFirebaseIdToken = useCallback(async (): Promise<string | null> => {
+    const user = auth.currentUser;
+    if (!user) return null;
+    try {
+      return await user.getIdToken();
+    } catch {
+      return null;
+    }
+  }, []);
+
   const socket = useSocket(profile, {
+    getIdToken: getFirebaseIdToken,
     onPeerJoined: (roomId, peerUid) => {
       roomRtcHandlersRef.current.onPeerJoined?.(roomId, peerUid);
     },
@@ -152,6 +201,9 @@ function MainApp() {
     },
     onRoomInvite: (invite) => {
       setLiveInviteBanner(invite);
+    },
+    onCarromInvite: (invite) => {
+      setCarromInviteBanner(invite);
     },
     onCallInvite: (invite: IncomingCallInfo) => {
       const peer = allKnownRef.current.get(invite.fromUid) || {
@@ -222,6 +274,74 @@ function MainApp() {
     return () => clearTimeout(timer);
   }, [socket.roomError]);
 
+  useEffect(() => {
+    if (!socket.carromError) return;
+    setRoomToast(socket.carromError);
+    const timer = setTimeout(() => {
+      setRoomToast(null);
+      socket.setCarromError(null);
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [socket.carromError]);
+
+  // Boot Carrom profile, vault, audio/haptics, and socket cosmetics
+  useEffect(() => {
+    if (!profile) {
+      setCarromProfile(null);
+      setCarromVault(null);
+      return;
+    }
+    let cancelled = false;
+    ensureCarromAccount(profile)
+      .then(({ profile: cp, vault: cv }) => {
+        if (cancelled) return;
+        setCarromProfile(cp);
+        setCarromVault(cv);
+        setGameAudioMuted(!cv.soundEnabled);
+        setGameVibrationEnabled(cv.vibrationEnabled);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [profile?.uid]);
+
+  useEffect(() => {
+    if (!socket.connected || !carromProfile) return;
+    socket.syncCarromProfile({
+      mmr: carromProfile.elo,
+      strikerId: carromProfile.equippedStriker,
+      boardId: carromProfile.equippedBoard,
+    });
+  }, [
+    socket.connected,
+    carromProfile?.elo,
+    carromProfile?.equippedStriker,
+    carromProfile?.equippedBoard,
+  ]);
+
+  // Record finished Carrom match rewards & history once per finished match
+  useEffect(() => {
+    const m = socket.carromMatch;
+    if (!m || m.status !== 'finished' || !profile || !carromProfile || !carromVault) return;
+    const key = `${m.matchId}_${m.endedAt || m.shotHistory.length}`;
+    if (recordedCarromEndRef.current.has(key)) return;
+    if (!m.players.some((p) => p.uid === profile.uid)) return;
+    recordedCarromEndRef.current.add(key);
+
+    recordCarromMatchOutcome(profile.uid, m, carromProfile, carromVault)
+      .then((res) => {
+        setCarromProfile(res.profile);
+        setCarromVault(res.vault);
+        setLastCarromReward({
+          matchId: m.matchId,
+          coinsEarned: res.coinsEarned,
+          xpEarned: res.xpEarned,
+        });
+      })
+      .catch(() => {});
+  }, [socket.carromMatch?.status, socket.carromMatch?.endedAt, profile?.uid]);
+
   // Auth State & Profile Boot
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -229,12 +349,19 @@ function MainApp() {
       if (!user) {
         setProfile(null);
         setNeedsOnboarding(false);
+        setIsAdmin(false);
+        setAdminOpen(false);
+        setBanDoc(null);
         setAuthReady(true);
         return;
       }
 
       try {
-        const snap = await getDoc(doc(db, 'publicProfiles', user.uid));
+        const [snap, adminFlag] = await Promise.all([
+          getDoc(doc(db, 'publicProfiles', user.uid)),
+          checkUserIsAdmin(user),
+        ]);
+        setIsAdmin(adminFlag);
         if (snap.exists()) {
           setProfile(snap.data() as PublicProfile);
           setNeedsOnboarding(false);
@@ -250,6 +377,14 @@ function MainApp() {
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!firebaseUser) {
+      setBanDoc(null);
+      return;
+    }
+    return subscribeUserBanStatus(firebaseUser.uid, setBanDoc);
+  }, [firebaseUser?.uid]);
 
   // Firestore Realtime Subscriptions once authenticated & onboarded
   useEffect(() => {
@@ -879,6 +1014,36 @@ function MainApp() {
     );
   }
 
+  const activeBanReason =
+    banDoc?.status === 'banned' ? banDoc.reason : socket.moderationBanNotice;
+
+  if (activeBanReason && !isAdmin) {
+    return (
+      <div className="min-h-screen bg-[#0B0C10] text-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-3xl bg-[#13151C] border border-rose-500/30 p-7 text-center space-y-5 shadow-2xl">
+          <div className="space-y-2">
+            <h1 className="font-display text-2xl font-bold text-white">
+              Account Suspended
+            </h1>
+            <p className="text-sm text-zinc-300 leading-relaxed">
+              Your access to Knect has been restricted by moderation.
+            </p>
+            <p className="text-xs text-rose-200 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3.5 py-2.5">
+              Reason: {activeBanReason}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void signOut(auth)}
+            className="w-full min-h-[44px] rounded-full bg-white text-zinc-950 font-semibold text-sm hover:bg-zinc-200 cursor-pointer"
+          >
+            Sign Out
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#0B0C10] text-zinc-100 flex flex-col lg:flex-row">
       <BottomNav
@@ -895,6 +1060,8 @@ function MainApp() {
           activeTab={activeTab}
           coins={coins}
           profile={profile}
+          isAdmin={isAdmin}
+          onOpenAdmin={() => setAdminOpen(true)}
           onOpenFilter={() => {
             if (activeTab === 'swipe') setSwipeFilterOpen(true);
           }}
@@ -948,6 +1115,16 @@ function MainApp() {
             onBoostProfile={handleBoostProfile}
             onStartDirectCall={handleStartDirectCall}
             onOpenConversationWith={handleOpenChatWithFriend}
+            onReportConversation={async (targetUid, conversationId, summary, reason) => {
+              await submitModerationReport({
+                reporterUid: profile.uid,
+                targetUid,
+                category: 'chat',
+                contextId: conversationId,
+                contextSummary: summary,
+                reason,
+              });
+            }}
           />
         )}
 
@@ -1025,7 +1202,186 @@ function MainApp() {
             }}
           />
         )}
+
+        {activeTab === 'carrom' && (
+          socket.carromMatch ? (
+            <CarromArenaMatch
+              match={socket.carromMatch}
+              currentUser={profile}
+              carromVault={carromVault}
+              friendsProfiles={friendsProfiles}
+              friendUids={friendUids}
+              onlineUids={socket.onlineUids}
+              connected={socket.connected}
+              pingMs={socket.carromPingMs}
+              floatingReactions={socket.carromReactions}
+              lastMatchReward={lastCarromReward}
+              onShoot={socket.shootCarrom}
+              onSendChat={socket.sendCarromChat}
+              onSendReaction={socket.sendCarromReaction}
+              onToggleReady={socket.toggleCarromReady}
+              onAddBot={socket.addCarromBot}
+              onStartLobby={socket.startCarromLobby}
+              onInviteFriend={socket.inviteCarromFriend}
+              onRematch={socket.voteCarromRematch}
+              onForfeit={socket.forfeitCarromMatch}
+              onLeave={socket.leaveCarromMatch}
+              onSendFriendRequest={handleSendFriendRequest}
+              onReportPlayer={async (targetUid, reason) => {
+                await submitCarromReport(
+                  profile.uid,
+                  targetUid,
+                  socket.carromMatch?.matchId || 'carrom',
+                  reason
+                );
+              }}
+              onToggleBlockPlayer={async (targetUid) => {
+                if (!carromVault) return;
+                const next = await toggleBlockCarromUser(profile.uid, targetUid, carromVault);
+                setCarromVault(next);
+              }}
+              onToggleSound={async () => {
+                if (!carromVault) return;
+                const nextSound = !carromVault.soundEnabled;
+                setGameAudioMuted(!nextSound);
+                const updated = await saveCarromPreferences(
+                  profile.uid,
+                  { soundEnabled: nextSound },
+                  carromVault
+                );
+                setCarromVault(updated);
+              }}
+              onToggleVibration={async () => {
+                if (!carromVault) return;
+                const nextVib = !carromVault.vibrationEnabled;
+                setGameVibrationEnabled(nextVib);
+                const updated = await saveCarromPreferences(
+                  profile.uid,
+                  { vibrationEnabled: nextVib },
+                  carromVault
+                );
+                setCarromVault(updated);
+              }}
+            />
+          ) : (
+            <CarromHub
+              currentUser={profile}
+              carromProfile={carromProfile}
+              carromVault={carromVault}
+              friendsProfiles={friendsProfiles}
+              allKnownProfiles={allKnownProfiles}
+              onlineUids={socket.onlineUids}
+              connected={socket.connected}
+              tables={socket.carromTables}
+              queueState={socket.carromQueueState}
+              onStartPractice={socket.startCarromPractice}
+              onJoinQuickMatch={socket.joinCarromQueue}
+              onLeaveQueue={socket.leaveCarromQueue}
+              onFillQueueWithBot={socket.fillCarromQueueWithBot}
+              onCreateRoom={socket.createCarromRoom}
+              onJoinByCode={socket.joinCarromByCode}
+              onSpectateMatch={socket.spectateCarromMatch}
+              onJoinMatch={socket.joinCarromMatch}
+              onInviteFriend={socket.inviteCarromFriend}
+              onRefreshTables={socket.refreshCarromTables}
+              onClaimDaily={async () => {
+                if (!carromVault) return;
+                const res = await claimDailyCarromReward(profile.uid, carromVault);
+                if (res) {
+                  setCarromVault(res.vault);
+                  playCarromRewardFx();
+                  setRoomToast(`Claimed +${res.rewardCoins} Carrom Coins! Streak ${res.vault.dailyStreak}`);
+                  setTimeout(() => setRoomToast(null), 3200);
+                }
+              }}
+              onBuyOrEquip={async (kind, itemId) => {
+                if (!carromVault || !carromProfile) return;
+                const res = await buyCarromCosmetic(
+                  profile.uid,
+                  kind,
+                  itemId,
+                  carromVault,
+                  carromProfile
+                );
+                setCarromVault(res.vault);
+                setCarromProfile(res.profile);
+              }}
+              onToggleSound={async () => {
+                if (!carromVault) return;
+                const nextSound = !carromVault.soundEnabled;
+                setGameAudioMuted(!nextSound);
+                const updated = await saveCarromPreferences(
+                  profile.uid,
+                  { soundEnabled: nextSound },
+                  carromVault
+                );
+                setCarromVault(updated);
+              }}
+              onToggleVibration={async () => {
+                if (!carromVault) return;
+                const nextVib = !carromVault.vibrationEnabled;
+                setGameVibrationEnabled(nextVib);
+                const updated = await saveCarromPreferences(
+                  profile.uid,
+                  { vibrationEnabled: nextVib },
+                  carromVault
+                );
+                setCarromVault(updated);
+              }}
+              onUnblockUser={async (targetUid) => {
+                if (!carromVault) return;
+                const updated = await toggleBlockCarromUser(profile.uid, targetUid, carromVault);
+                setCarromVault(updated);
+              }}
+            />
+          )
+        )}
       </div>
+
+      {/* Carrom Friend Challenge Toast */}
+      {carromInviteBanner && (
+        <div className="fixed top-16 left-4 z-50 max-w-xs w-[90vw] bg-[#08242C]/95 backdrop-blur-xl border border-emerald-400/40 rounded-2xl p-3.5 shadow-2xl flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {carromInviteBanner.fromPhoto && (
+              <img
+                src={carromInviteBanner.fromPhoto}
+                alt={carromInviteBanner.fromName}
+                referrerPolicy="no-referrer"
+                className="w-10 h-10 rounded-full object-cover shrink-0"
+              />
+            )}
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-white truncate">
+                {carromInviteBanner.fromName} challenged you
+              </p>
+              <p className="text-[11px] text-emerald-200/80 truncate capitalize">
+                Carrom · {carromInviteBanner.ruleset} · #{carromInviteBanner.code}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCarromInviteBanner(null)}
+              className="min-h-[32px] px-2.5 rounded-full bg-white/10 text-xs text-zinc-300 cursor-pointer"
+            >
+              Later
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const matchId = carromInviteBanner.matchId;
+                setCarromInviteBanner(null);
+                setActiveTab('carrom');
+                socket.joinCarromMatch(matchId);
+              }}
+              className="min-h-[32px] px-3 rounded-full bg-emerald-400 text-zinc-950 font-bold text-xs cursor-pointer"
+            >
+              Play
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Live Room Invite Toast */}
       {liveInviteBanner && !socket.activeRoom && (
@@ -1105,7 +1461,17 @@ function MainApp() {
               socket.inviteToRoom(friendUid, socket.activeRoom.id);
             }
           }}
-          onReportRoom={socket.reportRoom}
+          onReportRoom={(roomId, reason) => {
+            socket.reportRoom(roomId, reason);
+            void submitModerationReport({
+              reporterUid: profile.uid,
+              targetUid: socket.activeRoom?.hostUid || 'reported_content',
+              category: 'live',
+              contextId: roomId,
+              contextSummary: `Live room "${socket.activeRoom?.title || roomId}"`,
+              reason,
+            }).catch(() => {});
+          }}
           onRaiseHand={socket.raiseHand}
           onSendChat={socket.sendRoomChat}
           onSendReaction={socket.sendRoomReaction}
@@ -1132,6 +1498,8 @@ function MainApp() {
           onAssignGamePlayer={socket.assignGamePlayer}
           onRemoveGamePlayer={socket.removeGamePlayer}
           onAddGameBot={socket.addGameBot}
+          onSetGameMaxPlayers={socket.setGameMaxPlayers}
+          onBeginRoomGame={socket.beginRoomGame}
           onSendGameAction={socket.sendGameAction}
           onResetRoomGame={socket.resetRoomGame}
           onCloseRoomGame={socket.closeRoomGame}
@@ -1255,6 +1623,21 @@ function MainApp() {
           email={firebaseUser.email || ''}
           onClose={() => setProfileOpen(false)}
           onUpdated={(updated) => setProfile(updated)}
+        />
+      )}
+
+      {isAdmin && adminOpen && (
+        <AdminConsoleModal
+          adminUid={profile.uid}
+          adminEmail={firebaseUser.email || ''}
+          allKnownProfiles={allKnownProfiles}
+          liveOverview={socket.adminOverview}
+          wsAdminError={socket.adminError}
+          getIdToken={getFirebaseIdToken}
+          onSubscribeAdmin={socket.subscribeAdmin}
+          onUnsubscribeAdmin={socket.unsubscribeAdmin}
+          onOverviewUpdated={socket.setAdminOverview}
+          onClose={() => setAdminOpen(false)}
         />
       )}
 

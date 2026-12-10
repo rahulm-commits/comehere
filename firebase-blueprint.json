@@ -108,6 +108,159 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["conversationId", "participants", "senderId", "text", "mediaUrl", "createdAt"]
+    },
+    "CarromProfile": {
+      "title": "CarromProfile",
+      "description": "Public Carrom competitive stats, ranking ELO, XP level, equipped cosmetics, and achievement badges.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "photoUrl": { "type": "string", "maxLength": 350000 },
+        "xp": { "type": "integer" },
+        "level": { "type": "integer" },
+        "elo": { "type": "integer" },
+        "wins": { "type": "integer" },
+        "losses": { "type": "integer" },
+        "matchesPlayed": { "type": "integer" },
+        "coinsPocketed": { "type": "integer" },
+        "queensCovered": { "type": "integer" },
+        "winStreak": { "type": "integer" },
+        "bestStreak": { "type": "integer" },
+        "equippedStriker": { "type": "string", "maxLength": 48 },
+        "equippedBoard": { "type": "string", "maxLength": 48 },
+        "badges": { "type": "array", "description": "Up to 16 achievement badge IDs" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "displayName", "username", "photoUrl", "xp", "level", "elo",
+        "wins", "losses", "matchesPlayed", "coinsPocketed", "queensCovered",
+        "winStreak", "bestStreak", "equippedStriker", "equippedBoard", "badges",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "CarromVault": {
+      "title": "CarromVault",
+      "description": "Private Carrom cosmetic inventory, daily rewards streak, audio/vibration preferences, and blocked users.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "virtualCoins": { "type": "integer" },
+        "unlockedStrikers": { "type": "array", "description": "Unlocked striker skin IDs" },
+        "unlockedBoards": { "type": "array", "description": "Unlocked board theme IDs" },
+        "lastDailyClaimDate": { "type": "string", "maxLength": 16 },
+        "dailyStreak": { "type": "integer" },
+        "blockedUids": { "type": "array", "description": "Blocked player UIDs" },
+        "soundEnabled": { "type": "boolean" },
+        "vibrationEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "virtualCoins", "unlockedStrikers", "unlockedBoards",
+        "lastDailyClaimDate", "dailyStreak", "blockedUids",
+        "soundEnabled", "vibrationEnabled", "createdAt", "updatedAt"
+      ]
+    },
+    "CarromMatchRecord": {
+      "title": "CarromMatchRecord",
+      "description": "Completed Carrom match log for player win/loss history and statistics.",
+      "type": "object",
+      "properties": {
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mode": { "type": "string", "enum": ["quick_1v1", "private", "friends", "practice", "doubles"] },
+        "ruleset": { "type": "string", "enum": ["official", "casual"] },
+        "participantUids": { "type": "array", "description": "Up to 4 participant UIDs" },
+        "winnerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "winnerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "shotsCount": { "type": "integer" },
+        "durationSec": { "type": "integer" },
+        "summary": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "matchId", "mode", "ruleset", "participantUids",
+        "winnerUid", "winnerName", "shotsCount", "durationSec",
+        "summary", "createdAt"
+      ]
+    },
+    "CarromReport": {
+      "title": "CarromReport",
+      "description": "Player safety report filed from a Carrom match.",
+      "type": "object",
+      "properties": {
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "targetUid", "matchId", "reason", "createdAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Moderator role grant document for trusted administrators.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "grantedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "grantedByUid", "createdAt"]
+    },
+    "ModerationBan": {
+      "title": "ModerationBan",
+      "description": "Account suspension or ban status enforced across live rooms, games, and chats.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "status": { "type": "string", "enum": ["banned", "active"] },
+        "bannedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bannedByEmail": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "reason", "status", "bannedByUid", "bannedByEmail", "createdAt", "updatedAt"]
+    },
+    "ModerationReport": {
+      "title": "ModerationReport",
+      "description": "Safety report across direct chat, reactions, live rooms, profiles, or Carrom matches.",
+      "type": "object",
+      "properties": {
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["chat", "live", "reaction", "profile", "carrom"] },
+        "contextId": { "type": "string", "maxLength": 260 },
+        "contextSummary": { "type": "string", "maxLength": 300 },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "resolutionNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "targetUid", "category", "contextId", "contextSummary", "reason", "status", "reviewedByUid", "resolutionNote", "createdAt", "updatedAt"]
+    },
+    "ModerationLog": {
+      "title": "ModerationLog",
+      "description": "Immutable audit log of moderator actions.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "targetType": { "type": "string", "enum": ["room", "carrom", "user", "message", "reaction", "report", "admin"] },
+        "targetId": { "type": "string", "maxLength": 260 },
+        "details": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "adminEmail", "action", "targetType", "targetId", "details", "createdAt"]
     }
   },
   "firestore": {
@@ -138,6 +291,38 @@
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },
       "description": "Chat messages belonging to a conversation."
+    },
+    "/carromProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/CarromProfile" },
+      "description": "Public Carrom leaderboard profile and progression stats."
+    },
+    "/carromVault/{userId}": {
+      "schema": { "$ref": "#/entities/CarromVault" },
+      "description": "Private Carrom cosmetic inventory, virtual coins, daily streak, and block list."
+    },
+    "/carromMatches/{matchId}": {
+      "schema": { "$ref": "#/entities/CarromMatchRecord" },
+      "description": "Completed Carrom match summaries accessible to participants."
+    },
+    "/carromReports/{reportId}": {
+      "schema": { "$ref": "#/entities/CarromReport" },
+      "description": "Player safety and conduct reports."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Granted moderator role documents."
+    },
+    "/moderationBans/{userId}": {
+      "schema": { "$ref": "#/entities/ModerationBan" },
+      "description": "User suspension and ban status records."
+    },
+    "/moderationReports/{reportId}": {
+      "schema": { "$ref": "#/entities/ModerationReport" },
+      "description": "Cross-platform safety reports queued for moderator review."
+    },
+    "/moderationLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ModerationLog" },
+      "description": "Immutable audit trail of all moderator actions."
     }
   }
 }

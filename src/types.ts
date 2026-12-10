@@ -1,4 +1,4 @@
-export type TabId = 'swipe' | 'chat' | 'reactions' | 'friends' | 'live';
+export type TabId = 'swipe' | 'chat' | 'reactions' | 'friends' | 'carrom' | 'live';
 
 export type SocialPlatform = 'instagram' | 'snapchat' | 'none';
 
@@ -198,5 +198,293 @@ export interface PlatoGameState {
   winnerName: string | null;
   lastEvent: string;
   data: Record<string, unknown>;
+}
+
+// ==========================================
+// Standalone Real-Time Multiplayer Carrom Types
+// ==========================================
+
+export type CarromMode = 'quick_1v1' | 'private' | 'friends' | 'practice' | 'doubles';
+export type CarromRuleset = 'official' | 'casual';
+export type CarromDifficulty = 'easy' | 'medium' | 'hard';
+
+export interface CarromArenaPlayer {
+  uid: string;
+  displayName: string;
+  username: string;
+  photoUrl: string;
+  isBot: boolean;
+  seat: number;
+  team: 0 | 1;
+  ready: boolean;
+  online: boolean;
+  mmr: number;
+  strikerId: string;
+  boardId: string;
+}
+
+export interface CarromSpectator {
+  uid: string;
+  displayName: string;
+  photoUrl: string;
+}
+
+export interface CarromShotRecord {
+  seq: number;
+  seat: number;
+  uid: string;
+  displayName: string;
+  strikerX: number;
+  vx: number;
+  vy: number;
+  preShotCoins: Array<{
+    id: string;
+    color: 'white' | 'black' | 'queen';
+    x: number;
+    y: number;
+    pocketed: boolean;
+  }>;
+  pocketedColors: Array<'white' | 'black' | 'queen'>;
+  strikerPocketed: boolean;
+  foulReason: string | null;
+  summary: string;
+  timestamp: number;
+}
+
+export interface CarromMatchState {
+  matchId: string;
+  code: string;
+  hostUid: string;
+  mode: CarromMode;
+  ruleset: CarromRuleset;
+  difficulty: CarromDifficulty;
+  maxPlayers: 2 | 4;
+  status: 'lobby' | 'playing' | 'finished';
+  players: CarromArenaPlayer[];
+  spectators: CarromSpectator[];
+  turnIndex: number;
+  turnDeadlineAt: number | null;
+  turnDurationSec: number;
+  coins: Array<{
+    id: string;
+    color: 'white' | 'black' | 'queen';
+    x: number;
+    y: number;
+    pocketed: boolean;
+  }>;
+  preShotCoins: Array<{
+    id: string;
+    color: 'white' | 'black' | 'queen';
+    x: number;
+    y: number;
+    pocketed: boolean;
+  }> | null;
+  assignedColors: ['white' | 'black', 'white' | 'black'] | null;
+  pocketedCounts: [number, number];
+  dueCoins: [number, number];
+  queenOwner: number | null;
+  queenPendingSeat: number | null;
+  strikerX: number;
+  lastShot: {
+    seq: number;
+    seat: number;
+    strikerX: number;
+    vx: number;
+    vy: number;
+  } | null;
+  shotHistory: CarromShotRecord[];
+  chat: RoomChatMessage[];
+  rematchVotes: string[];
+  winnerTeam: 0 | 1 | null;
+  winnerUid: string | null;
+  winnerName: string | null;
+  pointsAwarded: [number, number];
+  lastEvent: string;
+  lastNoticeKind: 'normal' | 'sink' | 'queen' | 'foul' | 'win';
+  startedAt: number | null;
+  endedAt: number | null;
+}
+
+export interface CarromTableSummary {
+  matchId: string;
+  code: string;
+  mode: CarromMode;
+  ruleset: CarromRuleset;
+  status: 'lobby' | 'playing' | 'finished';
+  maxPlayers: 2 | 4;
+  playerCount: number;
+  spectatorCount: number;
+  hostName: string;
+  players: Array<{ displayName: string; photoUrl: string; isBot: boolean }>;
+}
+
+export interface CarromInvite {
+  matchId: string;
+  code: string;
+  mode: CarromMode;
+  ruleset: CarromRuleset;
+  fromUid: string;
+  fromName: string;
+  fromPhoto: string;
+}
+
+export interface CarromProfileDoc {
+  uid: string;
+  displayName: string;
+  username: string;
+  photoUrl: string;
+  xp: number;
+  level: number;
+  elo: number;
+  wins: number;
+  losses: number;
+  matchesPlayed: number;
+  coinsPocketed: number;
+  queensCovered: number;
+  winStreak: number;
+  bestStreak: number;
+  equippedStriker: string;
+  equippedBoard: string;
+  badges: string[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CarromVaultDoc {
+  uid: string;
+  virtualCoins: number;
+  unlockedStrikers: string[];
+  unlockedBoards: string[];
+  lastDailyClaimDate: string;
+  dailyStreak: number;
+  blockedUids: string[];
+  soundEnabled: boolean;
+  vibrationEnabled: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CarromMatchHistoryDoc {
+  id?: string;
+  matchId: string;
+  mode: CarromMode;
+  ruleset: CarromRuleset;
+  participantUids: string[];
+  winnerUid: string;
+  winnerName: string;
+  shotsCount: number;
+  durationSec: number;
+  summary: string;
+  createdAt?: unknown;
+}
+
+export type ModerationReportCategory = 'chat' | 'live' | 'reaction' | 'profile' | 'carrom';
+export type ModerationReportStatus = 'open' | 'resolved' | 'dismissed';
+
+export interface ModerationReportDoc {
+  id?: string;
+  reporterUid: string;
+  targetUid: string;
+  category: ModerationReportCategory;
+  contextId: string;
+  contextSummary: string;
+  reason: string;
+  status: ModerationReportStatus;
+  reviewedByUid: string;
+  resolutionNote: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ModerationBanDoc {
+  uid: string;
+  displayName: string;
+  reason: string;
+  status: 'banned' | 'active';
+  bannedByUid: string;
+  bannedByEmail: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ModerationLogDoc {
+  id?: string;
+  adminUid: string;
+  adminEmail: string;
+  action: string;
+  targetType: 'room' | 'carrom' | 'user' | 'message' | 'reaction' | 'report' | 'admin';
+  targetId: string;
+  details: string;
+  createdAt?: unknown;
+}
+
+export interface AdminRoleDoc {
+  uid: string;
+  email: string;
+  displayName: string;
+  grantedByUid: string;
+  createdAt?: unknown;
+}
+
+export interface AdminFeedEvent {
+  id: string;
+  kind: 'room_chat' | 'carrom_chat' | 'room_lifecycle' | 'carrom_lifecycle' | 'report' | 'moderation';
+  channelId: string;
+  channelTitle: string;
+  isPrivate?: boolean;
+  uid: string;
+  displayName: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface AdminLiveRoomSnapshot {
+  id: string;
+  hostUid: string;
+  title: string;
+  mode: 'video' | 'audio' | 'screenshare';
+  isBoosted: boolean;
+  isPrivate: boolean;
+  accessCode: string;
+  createdAt: number;
+  participantCount: number;
+  participants: RoomParticipant[];
+  chat: RoomChatMessage[];
+  game: LiveRoomGameSummary | null;
+}
+
+export interface AdminCarromTableSnapshot {
+  matchId: string;
+  code: string;
+  hostUid: string;
+  mode: CarromMode;
+  ruleset: CarromRuleset;
+  status: 'lobby' | 'playing' | 'finished';
+  maxPlayers: 2 | 4;
+  players: CarromArenaPlayer[];
+  spectators: CarromSpectator[];
+  pocketedCounts: [number, number];
+  lastEvent: string;
+  chat: RoomChatMessage[];
+  shotsCount: number;
+  startedAt: number | null;
+}
+
+export interface AdminOverviewPayload {
+  onlineUsers: Array<{
+    uid: string;
+    displayName: string;
+    username: string;
+    photoUrl: string;
+    roomId: string | null;
+    muted: boolean;
+    banned: boolean;
+  }>;
+  liveRooms: AdminLiveRoomSnapshot[];
+  carromMatches: AdminCarromTableSnapshot[];
+  queueCount: number;
+  feed: AdminFeedEvent[];
+  bannedUids: Record<string, string>;
+  mutedUids: string[];
 }
 

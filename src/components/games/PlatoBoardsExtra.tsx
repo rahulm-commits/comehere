@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Crosshair, Dice5, Flame, Landmark, RefreshCw, Ship, Waves } from 'lucide-react';
+import { Bot, Crosshair, Dice5, Flame, Landmark, RefreshCw, RotateCcw, RotateCw, Ship, User as UserIcon, Waves } from 'lucide-react';
 import { PlatoGameState } from '../../types';
 import { playDiceFx, playMoveFx } from '../../lib/gameAudio';
 
@@ -40,6 +40,7 @@ export const OchoBoard: React.FC<BoardProps> = ({ game, currentUid, onAction }) 
     topCard?: OchoCardView | null;
     deckCount?: number;
     activeColor?: 'red' | 'blue' | 'green' | 'yellow';
+    direction?: 1 | -1;
     hasDrawnThisTurn?: boolean;
     cardCounts?: Record<string, number>;
     myHand?: OchoCardView[];
@@ -50,6 +51,7 @@ export const OchoBoard: React.FC<BoardProps> = ({ game, currentUid, onAction }) 
   const isMyTurn = game.status === 'playing' && mySeat === game.turnIndex;
   const topCard = data.topCard || null;
   const activeColor = data.activeColor || 'red';
+  const direction = data.direction ?? 1;
   const myHand = data.myHand || [];
 
   const canPlay = (card: OchoCardView) => {
@@ -64,31 +66,86 @@ export const OchoBoard: React.FC<BoardProps> = ({ game, currentUid, onAction }) 
     yellow: 'bg-amber-400',
   };
 
+  const colorLabel: Record<string, string> = {
+    red: 'Red',
+    blue: 'Blue',
+    green: 'Green',
+    yellow: 'Yellow',
+  };
+
+  // Order opponents clockwise starting from the seat right after the viewer
+  const startOffset = mySeat >= 0 ? mySeat + 1 : 0;
+  const orderedOpponents = Array.from({ length: game.players.length }, (_, idx) => {
+    const seatIdx = (startOffset + idx) % game.players.length;
+    return game.players[seatIdx];
+  }).filter((p) => p && p.uid !== currentUid);
+
+  const oppGridCols =
+    orderedOpponents.length === 1
+      ? 'grid-cols-1'
+      : orderedOpponents.length === 2
+        ? 'grid-cols-2'
+        : orderedOpponents.length === 3 || orderedOpponents.length === 5
+          ? 'grid-cols-2 sm:grid-cols-3'
+          : 'grid-cols-2 sm:grid-cols-4';
+
+  const activePlayer = game.players[game.turnIndex];
+
   return (
-    <div className="flex flex-col items-center gap-3 w-full max-w-[420px]">
-      {/* Opponent Card Counts */}
-      <div className="flex flex-wrap items-center justify-center gap-2">
-        {game.players
-          .filter((p) => p.uid !== currentUid)
-          .map((p) => {
-            const count = data.cardCounts?.[p.uid] ?? 0;
-            return (
-              <div
-                key={p.uid}
-                className="px-3 py-1 rounded-xl bg-[#181B26] border border-white/10 text-xs flex items-center gap-2"
-              >
-                <span className="font-semibold text-zinc-200 truncate max-w-[90px]">
+    <div className="flex flex-col items-center gap-3 w-full max-w-[540px]">
+      {/* Opponent Seats in Turn Order (scales cleanly from 2 to 8 players) */}
+      <div className={`w-full grid ${oppGridCols} gap-1.5`}>
+        {orderedOpponents.map((p) => {
+          const count = data.cardCounts?.[p.uid] ?? 0;
+          const isTurn = game.status === 'playing' && p.seat === game.turnIndex;
+          const isOcho = count === 1;
+          return (
+            <div
+              key={p.uid}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-between gap-2 transition-colors ${
+                isTurn
+                  ? 'bg-white/12 border-emerald-400/60'
+                  : isOcho
+                    ? 'bg-amber-500/12 border-amber-400/45'
+                    : 'bg-[#181B26] border-white/10'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                {p.photoUrl ? (
+                  <img
+                    src={p.photoUrl}
+                    alt={p.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-5 h-5 rounded-full object-cover shrink-0"
+                  />
+                ) : (
+                  <span className="w-5 h-5 rounded-full bg-white/10 text-zinc-300 flex items-center justify-center shrink-0">
+                    {p.isBot ? <Bot className="w-3 h-3" /> : <UserIcon className="w-3 h-3" />}
+                  </span>
+                )}
+                <span className="font-semibold text-zinc-100 truncate text-[11px]">
                   {p.displayName}
                 </span>
-                <span className="font-mono-tabular font-bold text-amber-300">
-                  {count} {count === 1 ? 'card!' : 'cards'}
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0 font-mono-tabular">
+                {isTurn && (
+                  <span className="text-[10px] font-bold text-emerald-300">Turn</span>
+                )}
+                <span
+                  className={`text-[11px] font-bold ${
+                    isOcho ? 'text-amber-300' : 'text-zinc-300'
+                  }`}
+                >
+                  {isOcho ? 'OCHO!' : `${count}`}
                 </span>
               </div>
-            );
-          })}
+            </div>
+          );
+        })}
       </div>
 
-      {/* Table Center: Draw Pile + Discard Pile + Active Color */}
+      {/* Table Center: Draw Pile + Discard Pile + Active Color & Direction */}
       <div className="w-full rounded-3xl bg-[#0F5132]/75 border border-emerald-400/20 p-4 flex items-center justify-center gap-5">
         <button
           type="button"
@@ -119,14 +176,24 @@ export const OchoBoard: React.FC<BoardProps> = ({ game, currentUid, onAction }) 
           </div>
         )}
 
-        <div className="flex flex-col items-center gap-1.5">
-          <span className="text-[10px] text-zinc-200 font-medium">Color</span>
+        <div className="flex flex-col items-center gap-1.5 min-w-[64px]">
+          <span className="text-[10px] text-zinc-200 font-medium">
+            {colorLabel[activeColor] || 'Color'}
+          </span>
           <span className={`w-6 h-6 rounded-full border-2 border-white ${colorRing[activeColor]}`} />
+          <span className="text-[10px] text-emerald-100/85 flex items-center gap-1 font-medium">
+            {direction === 1 ? (
+              <RotateCw className="w-3 h-3" />
+            ) : (
+              <RotateCcw className="w-3 h-3" />
+            )}
+            <span>{direction === 1 ? 'CW' : 'CCW'}</span>
+          </span>
           {isMyTurn && data.hasDrawnThisTurn && (
             <button
               type="button"
               onClick={() => onAction({ kind: 'pass' })}
-              className="mt-1 px-2.5 py-1 rounded-full bg-white text-zinc-950 text-[11px] font-bold cursor-pointer"
+              className="mt-0.5 px-2.5 py-1 rounded-full bg-white text-zinc-950 text-[11px] font-bold cursor-pointer"
             >
               Pass
             </button>
@@ -156,40 +223,56 @@ export const OchoBoard: React.FC<BoardProps> = ({ game, currentUid, onAction }) 
 
       {/* Player Hand */}
       {mySeat !== -1 ? (
-        <div className="w-full flex items-center gap-1.5 overflow-x-auto pb-1.5 px-1">
-          {myHand.map((card) => {
-            const playable = canPlay(card);
-            return (
-              <button
-                key={card.id}
-                type="button"
-                disabled={!playable}
-                onClick={() => {
-                  if (!playable) return;
-                  if (card.color === 'wild') {
-                    setPickingWildCardId(card.id);
-                    return;
-                  }
-                  playMoveFx();
-                  onAction({ kind: 'play', cardId: card.id });
-                }}
-                className={`w-14 h-20 shrink-0 rounded-2xl border-2 flex flex-col items-center justify-center shadow-md transition-transform ${
-                  OCHO_STYLE[card.color] || OCHO_STYLE.wild
-                } ${
-                  playable
-                    ? '-translate-y-1 ring-2 ring-white cursor-pointer hover:-translate-y-2'
-                    : 'opacity-45 cursor-default'
-                }`}
-              >
-                <span className="font-display text-lg font-extrabold">
-                  {formatCardValue(card.value)}
-                </span>
-              </button>
-            );
-          })}
+        <div className="w-full space-y-1.5">
+          <div className="flex items-center justify-between px-1 text-[11px]">
+            <span className={isMyTurn ? 'font-bold text-emerald-300' : 'text-zinc-400'}>
+              {isMyTurn
+                ? 'Your turn — tap a highlighted card or draw'
+                : activePlayer
+                  ? `Waiting for ${activePlayer.displayName}...`
+                  : 'Waiting...'}
+            </span>
+            <span className="font-mono-tabular text-zinc-300">
+              {myHand.length} {myHand.length === 1 ? 'card' : 'cards'} · {game.players.length}/{game.maxPlayers} seats
+            </span>
+          </div>
+          <div className="w-full flex items-center gap-1.5 overflow-x-auto pb-1.5 px-1 pt-1.5">
+            {myHand.map((card) => {
+              const playable = canPlay(card);
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  disabled={!playable}
+                  onClick={() => {
+                    if (!playable) return;
+                    if (card.color === 'wild') {
+                      setPickingWildCardId(card.id);
+                      return;
+                    }
+                    playMoveFx();
+                    onAction({ kind: 'play', cardId: card.id });
+                  }}
+                  className={`w-14 h-20 shrink-0 rounded-2xl border-2 flex flex-col items-center justify-center shadow-md transition-transform ${
+                    OCHO_STYLE[card.color] || OCHO_STYLE.wild
+                  } ${
+                    playable
+                      ? '-translate-y-1 ring-2 ring-white cursor-pointer hover:-translate-y-2'
+                      : 'opacity-45 cursor-default'
+                  }`}
+                >
+                  <span className="font-display text-lg font-extrabold">
+                    {formatCardValue(card.value)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : (
-        <p className="text-xs text-zinc-400">Spectating live Ocho match</p>
+        <p className="text-xs text-zinc-400">
+          Spectating live Ocho match ({game.players.length}/{game.maxPlayers} seats)
+        </p>
       )}
     </div>
   );

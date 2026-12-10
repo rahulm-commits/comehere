@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AdminFeedEvent,
+  AdminOverviewPayload,
+  CarromDifficulty,
+  CarromInvite,
+  CarromMatchState,
+  CarromMode,
+  CarromRuleset,
+  CarromTableSummary,
   FloatingReaction,
   IncomingCallInfo,
   LiveRoomInfo,
@@ -12,6 +20,7 @@ import {
 } from '../types';
 
 interface SocketCallbacks {
+  getIdToken?: () => Promise<string | null>;
   onPeerJoined?: (roomId: string, participantUid: string) => void;
   onPeerLeft?: (roomId: string, participantUid: string) => void;
   onRtcSignal?: (signal: RtcSignalMessage) => void;
@@ -20,6 +29,7 @@ interface SocketCallbacks {
   onHostMuted?: (roomId: string, muted: boolean) => void;
   onKickedFromRoom?: (roomId: string, reason: string) => void;
   onRoomInvite?: (invite: LiveRoomInvite) => void;
+  onCarromInvite?: (invite: CarromInvite) => void;
   onCallInvite?: (invite: IncomingCallInfo) => void;
   onCallAccepted?: (fromUid: string, callId: string) => void;
   onCallDeclined?: (fromUid: string, callId: string) => void;
@@ -41,11 +51,29 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [roomError, setRoomError] = useState<string | null>(null);
 
+  // Moderation & Admin oversight state
+  const [moderationBanNotice, setModerationBanNotice] = useState<string | null>(null);
+  const [adminOverview, setAdminOverview] = useState<AdminOverviewPayload | null>(null);
+  const [adminError, setAdminError] = useState<string | null>(null);
+
+  // Standalone Carrom Arena state
+  const [carromMatch, setCarromMatch] = useState<CarromMatchState | null>(null);
+  const [carromTables, setCarromTables] = useState<CarromTableSummary[]>([]);
+  const [carromQueueState, setCarromQueueState] = useState<{
+    queued: boolean;
+    ruleset?: CarromRuleset;
+    maxPlayers?: 2 | 4;
+  }>({ queued: false });
+  const [carromError, setCarromError] = useState<string | null>(null);
+  const [carromReactions, setCarromReactions] = useState<FloatingReaction[]>([]);
+  const [carromPingMs, setCarromPingMs] = useState<number | null>(null);
+
   useEffect(() => {
     if (!profile) return;
 
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
 
     const connect = () => {
       if (cancelled) return;
@@ -54,8 +82,10 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
-      ws.onopen = () => {
+      ws.onopen = async () => {
         if (cancelled) return;
+        const idToken = await Promise.resolve(callbacksRef.current.getIdToken?.()).catch(() => null);
+        if (cancelled || ws.readyState !== WebSocket.OPEN) return;
         setConnected(true);
         ws.send(
           JSON.stringify({
@@ -64,8 +94,16 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
             displayName: profile.displayName,
             username: profile.username,
             photoUrl: profile.photoUrl,
+            idToken: idToken || undefined,
           })
         );
+        ws.send(JSON.stringify({ type: 'carrom:ping', t: Date.now() }));
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'carrom:ping', t: Date.now() }));
+          }
+        }, 6000);
       };
 
       ws.onmessage = (event) => {
@@ -77,7 +115,39 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
         }
         const type = String(data.type || '');
 
-        if (type === 'presence:sync') {
+        if (type === 'carrom:pong') {
+          const sentAt = Number(data.t || 0);
+          if (sentAt > 0) {
+            setCarromPingMs(Math.max(1, Math.min(999, Date.now() - sentAt)));
+          }
+        } else if (type === 'carrom:state') {
+          setCarromError(null);
+          setCarromMatch((data.match as CarromMatchState | null) || null);
+        } else if (type === 'carrom:tables') {
+          setCarromTables(Array.isArray(data.tables) ? (data.tables as CarromTableSummary[]) : []);
+        } else if (type === 'carrom:queue-status') {
+          setCarromQueueState({
+            queued: Boolean(data.queued),
+            ruleset: data.ruleset === 'casual' ? 'casual' : 'official',
+            maxPlayers: data.maxPlayers === 4 ? 4 : 2,
+          });
+        } else if (type === 'carrom:error') {
+          setCarromError(String(data.error || 'Carrom table error'));
+        } else if (type === 'carrom:invite') {
+          const inv = data.invite as CarromInvite | undefined;
+          if (inv) callbacksRef.current.onCarromInvite?.(inv);
+        } else if (type === 'carrom:reaction') {
+          const reaction: FloatingReaction = {
+            id: String(data.id),
+            uid: String(data.uid),
+            displayName: String(data.displayName),
+            emoji: String(data.emoji),
+          };
+          setCarromReactions((prev) => [...prev.slice(-14), reaction]);
+          setTimeout(() => {
+            setCarromReactions((prev) => prev.filter((r) => r.id !== reaction.id));
+          }, 2300);
+        } else if (type === 'presence:sync') {
           setOnlineUids(Array.isArray(data.onlineUids) ? (data.onlineUids as string[]) : []);
         } else if (type === 'rooms:sync') {
           setLiveRooms(Array.isArray(data.rooms) ? (data.rooms as LiveRoomInfo[]) : []);
@@ -174,12 +244,38 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           callbacksRef.current.onCallDeclined?.(String(data.fromUid), String(data.callId));
         } else if (type === 'call:end') {
           callbacksRef.current.onCallEnded?.(String(data.fromUid), String(data.callId));
+        } else if (type === 'moderation:banned') {
+          setActiveRoom(null);
+          setRoomChat([]);
+          setRoomGame(null);
+          setCarromMatch(null);
+          setModerationBanNotice(String(data.reason || 'Your account has been suspended.'));
+        } else if (type === 'moderation:unbanned') {
+          setModerationBanNotice(null);
+        } else if (type === 'admin:overview') {
+          setAdminError(null);
+          setAdminOverview((data.overview as AdminOverviewPayload | null) || null);
+        } else if (type === 'admin:feed') {
+          const ev = data.event as AdminFeedEvent | undefined;
+          if (ev) {
+            setAdminOverview((prev) => {
+              if (!prev) return prev;
+              if (prev.feed.some((existing) => existing.id === ev.id)) return prev;
+              return {
+                ...prev,
+                feed: [ev, ...prev.feed].slice(0, 200),
+              };
+            });
+          }
+        } else if (type === 'admin:error') {
+          setAdminError(String(data.error || 'Moderator request failed'));
         }
       };
 
       ws.onclose = () => {
         if (cancelled) return;
         setConnected(false);
+        if (pingTimer) clearInterval(pingTimer);
         reconnectTimer = setTimeout(connect, 1800);
       };
     };
@@ -188,6 +284,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
 
     return () => {
       cancelled = true;
+      if (pingTimer) clearInterval(pingTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
       wsRef.current = null;
@@ -224,26 +321,9 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     [send]
   );
 
-  const pullUpWatcher = useCallback(
-    (targetUid: string) => {
-      send({ type: 'room:pull-up', targetUid });
-    },
-    [send]
-  );
-
-  const moveToWatcher = useCallback(
-    (targetUid: string) => {
-      send({ type: 'room:move-to-watcher', targetUid });
-    },
-    [send]
-  );
-
-  const raiseHand = useCallback(
-    (raised: boolean) => {
-      send({ type: 'room:raise-hand', raised });
-    },
-    [send]
-  );
+  const pullUpWatcher = useCallback((targetUid: string) => send({ type: 'room:pull-up', targetUid }), [send]);
+  const moveToWatcher = useCallback((targetUid: string) => send({ type: 'room:move-to-watcher', targetUid }), [send]);
+  const raiseHand = useCallback((raised: boolean) => send({ type: 'room:raise-hand', raised }), [send]);
 
   const leaveRoom = useCallback(() => {
     send({ type: 'room:leave' });
@@ -262,142 +342,99 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     [send]
   );
 
-  const kickParticipant = useCallback(
-    (targetUid: string) => {
-      send({ type: 'room:kick', targetUid });
-    },
-    [send]
-  );
-
-  const muteParticipant = useCallback(
-    (targetUid: string, muted: boolean) => {
-      send({ type: 'room:mute-participant', targetUid, muted });
-    },
-    [send]
-  );
-
-  const updateRoomTitle = useCallback(
-    (title: string) => {
-      send({ type: 'room:update-title', title });
-    },
-    [send]
-  );
-
-  const updateRoomPrivacy = useCallback(
-    (isPrivate: boolean) => {
-      send({ type: 'room:update-privacy', isPrivate });
-    },
-    [send]
-  );
-
-  const inviteToRoom = useCallback(
-    (toUid: string, roomId: string) => {
-      send({ type: 'room:invite', toUid, roomId });
-    },
-    [send]
-  );
-
-  const reportRoom = useCallback(
-    (roomId: string, reason: string) => {
-      send({ type: 'room:report', roomId, reason });
-    },
-    [send]
-  );
-
+  const kickParticipant = useCallback((targetUid: string) => send({ type: 'room:kick', targetUid }), [send]);
+  const muteParticipant = useCallback((targetUid: string, muted: boolean) => send({ type: 'room:mute-participant', targetUid, muted }), [send]);
+  const updateRoomTitle = useCallback((title: string) => send({ type: 'room:update-title', title }), [send]);
+  const updateRoomPrivacy = useCallback((isPrivate: boolean) => send({ type: 'room:update-privacy', isPrivate }), [send]);
+  const inviteToRoom = useCallback((toUid: string, roomId: string) => send({ type: 'room:invite', toUid, roomId }), [send]);
+  const reportRoom = useCallback((roomId: string, reason: string) => send({ type: 'room:report', roomId, reason }), [send]);
   const updateMediaState = useCallback(
-    (patch: {
-      camOn?: boolean;
-      micOn?: boolean;
-      screenSharing?: boolean;
-      audioSharing?: boolean;
-    }) => {
+    (patch: { camOn?: boolean; micOn?: boolean; screenSharing?: boolean; audioSharing?: boolean }) => {
       send({ type: 'room:media-state', ...patch });
     },
     [send]
   );
-
-  const sendRoomChat = useCallback(
-    (text: string) => {
-      send({ type: 'room:chat', text });
-    },
-    [send]
-  );
-
-  const sendRoomReaction = useCallback(
-    (emoji: string) => {
-      send({ type: 'room:reaction', emoji });
-    },
-    [send]
-  );
+  const sendRoomChat = useCallback((text: string) => send({ type: 'room:chat', text }), [send]);
+  const sendRoomReaction = useCallback((emoji: string) => send({ type: 'room:reaction', emoji }), [send]);
 
   const sendRtcSignal = useCallback(
-    (opts: {
-      toUid: string;
-      roomId?: string | null;
-      callId?: string | null;
-      signalType: 'offer' | 'answer' | 'ice' | 'ready';
-      payload: unknown;
-    }) => {
+    (opts: { toUid: string; roomId?: string | null; callId?: string | null; signalType: 'offer' | 'answer' | 'ice' | 'ready'; payload: unknown }) => {
       send({ type: 'rtc:signal', ...opts });
     },
     [send]
   );
 
   const sendCallEvent = useCallback(
-    (
-      eventType: 'call:invite' | 'call:accept' | 'call:decline' | 'call:end',
-      toUid: string,
-      callId: string,
-      mode?: 'video' | 'audio'
-    ) => {
+    (eventType: 'call:invite' | 'call:accept' | 'call:decline' | 'call:end', toUid: string, callId: string, mode?: 'video' | 'audio') => {
       send({ type: eventType, toUid, callId, mode });
     },
     [send]
   );
 
   const startRoomGame = useCallback(
-    (gameId: PlatoGameId, playerUids?: string[]) => {
-      send({ type: 'game:start', gameId, playerUids });
-    },
+    (gameId: PlatoGameId, playerUids?: string[], maxPlayers?: number) => send({ type: 'game:start', gameId, playerUids, maxPlayers }),
     [send]
   );
+  const joinGameSeat = useCallback(() => send({ type: 'game:join-seat' }), [send]);
+  const assignGamePlayer = useCallback((targetUid: string) => send({ type: 'game:assign-player', targetUid }), [send]);
+  const removeGamePlayer = useCallback((targetUid: string) => send({ type: 'game:remove-player', targetUid }), [send]);
+  const addGameBot = useCallback((count?: number | 'fill') => send({ type: 'game:add-bot', count }), [send]);
+  const setGameMaxPlayers = useCallback((maxPlayers: number) => send({ type: 'game:set-max-players', maxPlayers }), [send]);
+  const beginRoomGame = useCallback(() => send({ type: 'game:begin' }), [send]);
+  const sendGameAction = useCallback((action: Record<string, unknown>) => send({ type: 'game:action', action }), [send]);
+  const resetRoomGame = useCallback(() => send({ type: 'game:reset' }), [send]);
+  const closeRoomGame = useCallback(() => send({ type: 'game:close' }), [send]);
 
-  const joinGameSeat = useCallback(() => {
-    send({ type: 'game:join-seat' });
-  }, [send]);
-
-  const assignGamePlayer = useCallback(
-    (targetUid: string) => {
-      send({ type: 'game:assign-player', targetUid });
-    },
+  // Carrom Arena actions
+  const syncCarromProfile = useCallback(
+    (opts: { mmr: number; strikerId: string; boardId: string }) => send({ type: 'carrom:sync-profile', ...opts }),
     [send]
   );
-
-  const removeGamePlayer = useCallback(
-    (targetUid: string) => {
-      send({ type: 'game:remove-player', targetUid });
-    },
+  const startCarromPractice = useCallback(
+    (opts: { difficulty: CarromDifficulty; ruleset: CarromRuleset; maxPlayers?: 2 | 4 }) =>
+      send({ type: 'carrom:practice', ...opts }),
     [send]
   );
-
-  const addGameBot = useCallback(() => {
-    send({ type: 'game:add-bot' });
-  }, [send]);
-
-  const sendGameAction = useCallback(
-    (action: Record<string, unknown>) => {
-      send({ type: 'game:action', action });
-    },
+  const createCarromRoom = useCallback(
+    (opts: { mode: CarromMode; ruleset: CarromRuleset; maxPlayers: 2 | 4 }) =>
+      send({ type: 'carrom:create-room', ...opts }),
     [send]
   );
-
-  const resetRoomGame = useCallback(() => {
-    send({ type: 'game:reset' });
+  const joinCarromByCode = useCallback((code: string) => send({ type: 'carrom:join-code', code }), [send]);
+  const joinCarromMatch = useCallback((matchId: string) => send({ type: 'carrom:join-match', matchId }), [send]);
+  const spectateCarromMatch = useCallback((matchId: string) => send({ type: 'carrom:spectate', matchId }), [send]);
+  const toggleCarromReady = useCallback((ready?: boolean) => send({ type: 'carrom:ready', ready }), [send]);
+  const addCarromBot = useCallback(() => send({ type: 'carrom:add-bot' }), [send]);
+  const startCarromLobby = useCallback(() => send({ type: 'carrom:start-lobby' }), [send]);
+  const joinCarromQueue = useCallback(
+    (opts: { ruleset: CarromRuleset; maxPlayers: 2 | 4 }) => send({ type: 'carrom:queue-join', ...opts }),
+    [send]
+  );
+  const leaveCarromQueue = useCallback(() => send({ type: 'carrom:queue-leave' }), [send]);
+  const fillCarromQueueWithBot = useCallback(() => send({ type: 'carrom:queue-fill-bot' }), [send]);
+  const inviteCarromFriend = useCallback(
+    (toUid: string, opts: { ruleset: CarromRuleset; maxPlayers: 2 | 4 }) =>
+      send({ type: 'carrom:invite', toUid, ...opts }),
+    [send]
+  );
+  const shootCarrom = useCallback(
+    (shot: { strikerX: number; vx: number; vy: number }) => send({ type: 'carrom:shoot', ...shot }),
+    [send]
+  );
+  const sendCarromChat = useCallback((text: string) => send({ type: 'carrom:chat', text }), [send]);
+  const sendCarromReaction = useCallback((emoji: string) => send({ type: 'carrom:reaction', emoji }), [send]);
+  const voteCarromRematch = useCallback(() => send({ type: 'carrom:rematch' }), [send]);
+  const forfeitCarromMatch = useCallback(() => send({ type: 'carrom:forfeit' }), [send]);
+  const leaveCarromMatch = useCallback(() => {
+    send({ type: 'carrom:leave' });
+    setCarromMatch(null);
   }, [send]);
-
-  const closeRoomGame = useCallback(() => {
-    send({ type: 'game:close' });
-  }, [send]);
+  const refreshCarromTables = useCallback(() => send({ type: 'carrom:list-tables' }), [send]);
+  const subscribeAdmin = useCallback(
+    (idToken: string) => send({ type: 'admin:subscribe', idToken }),
+    [send]
+  );
+  const unsubscribeAdmin = useCallback(() => send({ type: 'admin:unsubscribe' }), [send]);
 
   return {
     connected,
@@ -409,6 +446,18 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     floatingReactions,
     roomError,
     setRoomError,
+    moderationBanNotice,
+    setModerationBanNotice,
+    adminOverview,
+    setAdminOverview,
+    adminError,
+    carromMatch,
+    carromTables,
+    carromQueueState,
+    carromError,
+    setCarromError,
+    carromReactions,
+    carromPingMs,
     createRoom,
     joinRoom,
     pullUpWatcher,
@@ -432,8 +481,32 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     assignGamePlayer,
     removeGamePlayer,
     addGameBot,
+    setGameMaxPlayers,
+    beginRoomGame,
     sendGameAction,
     resetRoomGame,
     closeRoomGame,
+    syncCarromProfile,
+    startCarromPractice,
+    createCarromRoom,
+    joinCarromByCode,
+    joinCarromMatch,
+    spectateCarromMatch,
+    toggleCarromReady,
+    addCarromBot,
+    startCarromLobby,
+    joinCarromQueue,
+    leaveCarromQueue,
+    fillCarromQueueWithBot,
+    inviteCarromFriend,
+    shootCarrom,
+    sendCarromChat,
+    sendCarromReaction,
+    voteCarromRematch,
+    forfeitCarromMatch,
+    leaveCarromMatch,
+    refreshCarromTables,
+    subscribeAdmin,
+    unsubscribeAdmin,
   };
 }

@@ -13,8 +13,22 @@ import {
   removePlatoPlayer,
   resetPlatoGame,
   serializeGameForUid,
+  setPlatoMaxPlayers,
+  startPlatoLobbyGame,
 } from './server/platoGames.ts';
-import type { PlatoGameId, PlatoGameState } from './src/types.ts';
+import type {
+  AdminFeedEvent,
+  AdminLiveRoomSnapshot,
+  AdminOverviewPayload,
+  PlatoGameId,
+  PlatoGameState,
+} from './src/types.ts';
+import { CarromArenaManager } from './server/carromArena.ts';
+import {
+  isDecodedAdmin,
+  verifyAdminBearerHeader,
+  verifyFirebaseUserToken,
+} from './server/adminAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,11 +81,18 @@ interface ConnectedClient {
   username: string;
   photoUrl: string;
   roomId: string | null;
+  mmr: number;
+  strikerId: string;
+  boardId: string;
+  isAdmin: boolean;
 }
 
 const clients = new Map<WebSocket, ConnectedClient>();
 const userSockets = new Map<string, Set<WebSocket>>();
 const liveRooms = new Map<string, LiveRoom>();
+const bannedUsers = new Map<string, string>();
+const mutedChatUsers = new Set<string>();
+const adminFeed: AdminFeedEvent[] = [];
 
 function serializeRoom(room: LiveRoom, includePrivateDetails = false) {
   return {
@@ -133,6 +154,99 @@ function sendToUser(uid: string, payload: unknown) {
   for (const sock of sockets) {
     if (sock.readyState === WebSocket.OPEN) {
       sock.send(raw);
+    }
+  }
+}
+
+function pushAdminFeed(event: AdminFeedEvent) {
+  adminFeed.unshift(event);
+  if (adminFeed.length > 250) {
+    adminFeed.length = 250;
+  }
+  const raw = JSON.stringify({ type: 'admin:feed', event });
+  for (const client of clients.values()) {
+    if (client.isAdmin && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(raw);
+    }
+  }
+}
+
+const carromArena = new CarromArenaManager({
+  sendToUser,
+  broadcastAll,
+  onActivity: pushAdminFeed,
+});
+
+function buildAdminOverview(): AdminOverviewPayload {
+  const uniqueUsers = new Map<
+    string,
+    {
+      uid: string;
+      displayName: string;
+      username: string;
+      photoUrl: string;
+      roomId: string | null;
+      muted: boolean;
+      banned: boolean;
+    }
+  >();
+
+  for (const c of clients.values()) {
+    uniqueUsers.set(c.uid, {
+      uid: c.uid,
+      displayName: c.displayName,
+      username: c.username,
+      photoUrl: c.photoUrl,
+      roomId: c.roomId,
+      muted: mutedChatUsers.has(c.uid),
+      banned: bannedUsers.has(c.uid),
+    });
+  }
+
+  const roomsSnapshot: AdminLiveRoomSnapshot[] = Array.from(liveRooms.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((r) => ({
+      id: r.id,
+      hostUid: r.hostUid,
+      title: r.title,
+      mode: r.mode,
+      isBoosted: r.isBoosted,
+      isPrivate: r.isPrivate,
+      accessCode: r.accessCode,
+      createdAt: r.createdAt,
+      participantCount: r.participants.size,
+      participants: Array.from(r.participants.values()),
+      chat: r.chat.slice(-80),
+      game: r.game
+        ? {
+            gameId: r.game.gameId,
+            status: r.game.status,
+            playerCount: r.game.players.length,
+          }
+        : null,
+    }));
+
+  const carromSnap = carromArena.getAdminSnapshot();
+  return {
+    onlineUsers: Array.from(uniqueUsers.values()),
+    liveRooms: roomsSnapshot,
+    carromMatches: carromSnap.matches,
+    queueCount: carromSnap.queueCount,
+    feed: adminFeed.slice(0, 200),
+    bannedUids: Object.fromEntries(bannedUsers.entries()),
+    mutedUids: Array.from(mutedChatUsers.values()),
+  };
+}
+
+function broadcastAdminOverview() {
+  const hasAdmins = Array.from(clients.values()).some(
+    (c) => c.isAdmin && c.ws.readyState === WebSocket.OPEN
+  );
+  if (!hasAdmins) return;
+  const raw = JSON.stringify({ type: 'admin:overview', overview: buildAdminOverview() });
+  for (const client of clients.values()) {
+    if (client.isAdmin && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(raw);
     }
   }
 }
@@ -249,6 +363,299 @@ async function startServer() {
     res.json({ rooms });
   });
 
+  app.get('/api/carrom/tables', (_req, res) => {
+    res.json({ tables: carromArena.getPublicTables() });
+  });
+
+  app.get('/api/admin/overview', async (req, res) => {
+    const authResult = await verifyAdminBearerHeader(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    res.json(buildAdminOverview());
+  });
+
+  app.post('/api/admin/action', async (req, res) => {
+    const authResult = await verifyAdminBearerHeader(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = String(body.action || '');
+    const adminEmail = authResult.decoded.email || 'admin';
+
+    if (action === 'room:end') {
+      const roomId = String(body.roomId || '');
+      const reason = String(body.reason || 'Closed by moderator').slice(0, 140);
+      const room = liveRooms.get(roomId);
+      if (!room) {
+        res.status(404).json({ error: 'Room not found' });
+        return;
+      }
+      clearRoomBotTimer(room);
+      broadcastToRoom(roomId, { type: 'room:ended', roomId });
+      for (const c of clients.values()) {
+        if (c.roomId === roomId) {
+          c.roomId = null;
+          sendJson(c.ws, { type: 'room:kicked', roomId, reason });
+        }
+      }
+      liveRooms.delete(roomId);
+      broadcastRoomsSync();
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: roomId,
+        channelTitle: room.title,
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Terminated live room "${room.title}" (${reason})`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'room:kick') {
+      const roomId = String(body.roomId || '');
+      const targetUid = String(body.targetUid || '');
+      const reason = String(body.reason || 'Removed from room by moderator').slice(0, 140);
+      const room = liveRooms.get(roomId);
+      if (!room || !targetUid) {
+        res.status(404).json({ error: 'Room or participant not found' });
+        return;
+      }
+      room.participants.delete(targetUid);
+      room.allowedUids.delete(targetUid);
+      for (const c of clients.values()) {
+        if (c.uid === targetUid && c.roomId === roomId) c.roomId = null;
+      }
+      if (room.game && removePlatoPlayer(room.game, targetUid)) {
+        broadcastRoomGame(room);
+        scheduleBotMoveIfNeeded(room);
+      }
+      sendToUser(targetUid, { type: 'room:kicked', roomId, reason });
+      broadcastToRoom(roomId, {
+        type: 'room:peer-left',
+        roomId,
+        uid: targetUid,
+        room: serializeRoom(room, true),
+      });
+      broadcastRoomsSync();
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: roomId,
+        channelTitle: room.title,
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Kicked ${targetUid} from "${room.title}"`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'room:mute') {
+      const roomId = String(body.roomId || '');
+      const targetUid = String(body.targetUid || '');
+      const muted = body.muted !== undefined ? Boolean(body.muted) : true;
+      const room = liveRooms.get(roomId);
+      const target = room?.participants.get(targetUid);
+      if (!room || !target) {
+        res.status(404).json({ error: 'Participant not found' });
+        return;
+      }
+      target.micOn = !muted;
+      broadcastToRoom(roomId, { type: 'room:state', roomId, room: serializeRoom(room, true) });
+      sendToUser(targetUid, { type: 'room:host-muted', roomId, muted });
+      broadcastRoomsSync();
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'room:move-watcher') {
+      const roomId = String(body.roomId || '');
+      const targetUid = String(body.targetUid || '');
+      const room = liveRooms.get(roomId);
+      const target = room?.participants.get(targetUid);
+      if (!room || !target) {
+        res.status(404).json({ error: 'Participant not found' });
+        return;
+      }
+      target.role = 'watcher';
+      target.handRaised = false;
+      target.camOn = false;
+      target.micOn = false;
+      target.screenSharing = false;
+      target.audioSharing = false;
+      broadcastToRoom(roomId, { type: 'room:state', roomId, room: serializeRoom(room, true) });
+      sendToUser(targetUid, { type: 'room:moved-to-watcher', roomId });
+      broadcastRoomsSync();
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'room:announce') {
+      const roomId = String(body.roomId || '');
+      const text = String(body.text || '').trim().slice(0, 240);
+      const room = liveRooms.get(roomId);
+      if (!room || !text) {
+        res.status(400).json({ error: 'Valid roomId and text required' });
+        return;
+      }
+      const modMsg: RoomChatMessage = {
+        id: `mod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        uid: 'moderator',
+        displayName: 'Moderator Notice',
+        photoUrl: '',
+        text,
+        createdAt: Date.now(),
+      };
+      room.chat.push(modMsg);
+      if (room.chat.length > 100) room.chat.shift();
+      broadcastToRoom(roomId, { type: 'room:chat', roomId, message: modMsg });
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: roomId,
+        channelTitle: room.title,
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Sent notice in "${room.title}": ${text}`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'carrom:close') {
+      const matchId = String(body.matchId || '');
+      const reason = String(body.reason || 'Closed by moderator').slice(0, 140);
+      const ok = carromArena.adminCloseMatch(matchId, reason);
+      if (!ok) {
+        res.status(404).json({ error: 'Carrom table not found' });
+        return;
+      }
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'carrom:announce') {
+      const matchId = String(body.matchId || '');
+      const text = String(body.text || '').trim().slice(0, 240);
+      const ok = carromArena.adminPostNotice(matchId, text);
+      if (!ok) {
+        res.status(400).json({ error: 'Valid Carrom matchId and text required' });
+        return;
+      }
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'user:ban') {
+      const targetUid = String(body.targetUid || '').trim();
+      const reason = String(body.reason || 'Suspended by moderator').trim().slice(0, 200);
+      if (!targetUid || targetUid === authResult.decoded.uid) {
+        res.status(400).json({ error: 'Invalid targetUid' });
+        return;
+      }
+      bannedUsers.set(targetUid, reason);
+      for (const c of clients.values()) {
+        if (c.uid === targetUid) {
+          leaveCurrentRoom(c);
+          sendJson(c.ws, { type: 'moderation:banned', reason });
+        }
+      }
+      carromArena.adminKickUser(targetUid, `Account suspended: ${reason}`);
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: targetUid,
+        channelTitle: 'Account Moderation',
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Suspended user ${targetUid}: ${reason}`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'user:unban') {
+      const targetUid = String(body.targetUid || '').trim();
+      if (!targetUid) {
+        res.status(400).json({ error: 'Missing targetUid' });
+        return;
+      }
+      bannedUsers.delete(targetUid);
+      for (const c of clients.values()) {
+        if (c.uid === targetUid) {
+          sendJson(c.ws, { type: 'moderation:unbanned' });
+        }
+      }
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: targetUid,
+        channelTitle: 'Account Moderation',
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Lifted suspension for ${targetUid}`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'user:global-mute') {
+      const targetUid = String(body.targetUid || '').trim();
+      const muted = body.muted !== undefined ? Boolean(body.muted) : true;
+      if (!targetUid) {
+        res.status(400).json({ error: 'Missing targetUid' });
+        return;
+      }
+      if (muted) {
+        mutedChatUsers.add(targetUid);
+      } else {
+        mutedChatUsers.delete(targetUid);
+      }
+      sendToUser(targetUid, {
+        type: 'room:error',
+        error: muted
+          ? 'Your live/game chat has been muted by a moderator.'
+          : 'Your live/game chat mute has been lifted.',
+      });
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: targetUid,
+        channelTitle: 'Chat Moderation',
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: muted ? `Globally muted ${targetUid} in room chats` : `Unmuted ${targetUid}`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unsupported moderation action' });
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
 
@@ -278,6 +685,10 @@ async function startServer() {
         const displayName = String(msg.displayName || 'User').slice(0, 60);
         const username = String(msg.username || 'user').slice(0, 32);
         const photoUrl = String(msg.photoUrl || '').slice(0, 350000);
+        const mmr = Number.isFinite(Number(msg.mmr)) ? Number(msg.mmr) : 1000;
+        const strikerId = String(msg.strikerId || 'ivory_star').slice(0, 48);
+        const boardId = String(msg.boardId || 'classic_birch').slice(0, 48);
+        const idToken = typeof msg.idToken === 'string' ? msg.idToken : '';
 
         const existingClient = clients.get(ws);
         if (existingClient && existingClient.uid !== uid) {
@@ -291,6 +702,10 @@ async function startServer() {
           username,
           photoUrl,
           roomId: existingClient?.roomId || null,
+          mmr,
+          strikerId,
+          boardId,
+          isAdmin: false,
         };
         clients.set(ws, client);
 
@@ -298,6 +713,21 @@ async function startServer() {
           userSockets.set(uid, new Set());
         }
         userSockets.get(uid)!.add(ws);
+
+        if (idToken) {
+          void verifyFirebaseUserToken(idToken).then((decoded) => {
+            if (decoded && decoded.uid === client.uid && isDecodedAdmin(decoded)) {
+              client.isAdmin = true;
+            }
+          });
+        }
+
+        if (bannedUsers.has(uid)) {
+          sendJson(ws, {
+            type: 'moderation:banned',
+            reason: bannedUsers.get(uid) || 'Your account has been suspended.',
+          });
+        }
 
         broadcastPresence();
         sendJson(ws, {
@@ -307,11 +737,21 @@ async function startServer() {
             .sort((a, b) => (a.isBoosted === b.isBoosted ? b.createdAt - a.createdAt : a.isBoosted ? -1 : 1))
             .map((r) => serializeRoom(r, false)),
         });
+        carromArena.handleUserConnected(uid);
+        broadcastAdminOverview();
         return;
       }
 
       const client = clients.get(ws);
       if (!client) return;
+
+      if (bannedUsers.has(client.uid) && type !== 'carrom:ping' && type !== 'room:leave' && type !== 'carrom:leave') {
+        sendJson(ws, {
+          type: 'moderation:banned',
+          reason: bannedUsers.get(client.uid) || 'Your account has been suspended.',
+        });
+        return;
+      }
 
       if (type === 'room:create') {
         leaveCurrentRoom(client);
@@ -375,6 +815,11 @@ async function startServer() {
             'wordguess',
           ];
           if (validGames.includes(initialGame)) {
+            const parsedMax = Number(msg.maxPlayers);
+            const maxPlayers =
+              Number.isInteger(parsedMax) && parsedMax >= 2 && parsedMax <= 8
+                ? parsedMax
+                : undefined;
             room.game = createPlatoGame(
               initialGame,
               {
@@ -382,7 +827,9 @@ async function startServer() {
                 hostUid: client.uid,
                 participants: [hostParticipant],
               },
-              client.uid
+              client.uid,
+              undefined,
+              maxPlayers
             );
           }
         }
@@ -397,6 +844,18 @@ async function startServer() {
           game: room.game ? serializeGameForUid(room.game, client.uid) : null,
         });
         broadcastRoomsSync();
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'room_lifecycle',
+          channelId: room.id,
+          channelTitle: room.title,
+          isPrivate: room.isPrivate,
+          uid: client.uid,
+          displayName: client.displayName,
+          text: `Started ${room.isPrivate ? 'private' : 'public'} ${room.mode} live room`,
+          createdAt: Date.now(),
+        });
+        broadcastAdminOverview();
         return;
       }
 
@@ -551,6 +1010,18 @@ async function startServer() {
         }
         liveRooms.delete(roomId);
         broadcastRoomsSync();
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'room_lifecycle',
+          channelId: roomId,
+          channelTitle: room.title,
+          isPrivate: room.isPrivate,
+          uid: client.uid,
+          displayName: client.displayName,
+          text: 'Ended live room',
+          createdAt: Date.now(),
+        });
+        broadcastAdminOverview();
         return;
       }
 
@@ -682,7 +1153,18 @@ async function startServer() {
         const roomId = String(msg.roomId || client.roomId || '');
         const reason = String(msg.reason || 'Inappropriate content').trim().slice(0, 120);
         if (!roomId) return;
-        console.log(`[LiveReport] room=${roomId} by=${client.uid} reason="${reason}"`);
+        const reportedRoom = liveRooms.get(roomId);
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'report',
+          channelId: roomId,
+          channelTitle: reportedRoom?.title || 'Live Room',
+          isPrivate: reportedRoom?.isPrivate,
+          uid: client.uid,
+          displayName: client.displayName,
+          text: `Reported live room: ${reason}`,
+          createdAt: Date.now(),
+        });
         sendJson(ws, { type: 'room:reported', roomId });
         return;
       }
@@ -716,6 +1198,10 @@ async function startServer() {
       }
 
       if (type === 'room:chat') {
+        if (mutedChatUsers.has(client.uid)) {
+          sendJson(ws, { type: 'room:error', error: 'Your chat has been muted by a moderator.' });
+          return;
+        }
         const roomId = client.roomId;
         if (!roomId) return;
         const room = liveRooms.get(roomId);
@@ -738,6 +1224,17 @@ async function startServer() {
           type: 'room:chat',
           roomId,
           message: chatMsg,
+        });
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'room_chat',
+          channelId: roomId,
+          channelTitle: room.title,
+          isPrivate: room.isPrivate,
+          uid: client.uid,
+          displayName: client.displayName,
+          text,
+          createdAt: chatMsg.createdAt,
         });
         return;
       }
@@ -782,6 +1279,11 @@ async function startServer() {
           room.hostUid === client.uid && Array.isArray(msg.playerUids)
             ? msg.playerUids.map((u) => String(u)).filter(Boolean)
             : undefined;
+        const parsedMax = Number(msg.maxPlayers);
+        const maxPlayers =
+          Number.isInteger(parsedMax) && parsedMax >= 2 && parsedMax <= 8
+            ? parsedMax
+            : undefined;
 
         clearRoomBotTimer(room);
         room.game = createPlatoGame(
@@ -792,7 +1294,8 @@ async function startServer() {
             participants: Array.from(room.participants.values()),
           },
           client.uid,
-          selectedPlayerUids
+          selectedPlayerUids,
+          maxPlayers
         );
         broadcastRoomGame(room);
         broadcastToRoom(roomId, {
@@ -873,7 +1376,13 @@ async function startServer() {
         const room = liveRooms.get(roomId);
         if (!room || !room.game) return;
 
-        addPlatoBot(room.game);
+        const botCount =
+          msg.count === 'fill'
+            ? room.game.maxPlayers - room.game.players.length
+            : Math.max(1, Number(msg.count || 1));
+
+        clearRoomBotTimer(room);
+        addPlatoBot(room.game, botCount);
         broadcastRoomGame(room);
         broadcastToRoom(roomId, {
           type: 'room:state',
@@ -882,6 +1391,51 @@ async function startServer() {
         });
         broadcastRoomsSync();
         scheduleBotMoveIfNeeded(room);
+        return;
+      }
+
+      if (type === 'game:set-max-players') {
+        const roomId = client.roomId;
+        if (!roomId) return;
+        const room = liveRooms.get(roomId);
+        if (!room || !room.game) return;
+        const isSeated = room.game.players.some((p) => p.uid === client.uid);
+        if (room.hostUid !== client.uid && !isSeated) return;
+
+        const nextMax = Number(msg.maxPlayers);
+        clearRoomBotTimer(room);
+        if (setPlatoMaxPlayers(room.game, nextMax)) {
+          broadcastRoomGame(room);
+          broadcastToRoom(roomId, {
+            type: 'room:state',
+            roomId,
+            room: serializeRoom(room, true),
+          });
+          broadcastRoomsSync();
+        }
+        scheduleBotMoveIfNeeded(room);
+        return;
+      }
+
+      if (type === 'game:begin') {
+        const roomId = client.roomId;
+        if (!roomId) return;
+        const room = liveRooms.get(roomId);
+        if (!room || !room.game) return;
+        const isSeated = room.game.players.some((p) => p.uid === client.uid);
+        if (room.hostUid !== client.uid && !isSeated) return;
+
+        clearRoomBotTimer(room);
+        if (startPlatoLobbyGame(room.game)) {
+          broadcastRoomGame(room);
+          broadcastToRoom(roomId, {
+            type: 'room:state',
+            roomId,
+            room: serializeRoom(room, true),
+          });
+          broadcastRoomsSync();
+          scheduleBotMoveIfNeeded(room);
+        }
         return;
       }
 
@@ -966,6 +1520,172 @@ async function startServer() {
         });
         return;
       }
+
+      // ==========================================
+      // Standalone Real-Time Multiplayer Carrom
+      // ==========================================
+      if (type === 'carrom:ping') {
+        sendJson(ws, { type: 'carrom:pong', t: Number(msg.t || Date.now()) });
+        return;
+      }
+
+      if (type === 'carrom:sync-profile') {
+        if (Number.isFinite(Number(msg.mmr))) client.mmr = Number(msg.mmr);
+        if (typeof msg.strikerId === 'string') client.strikerId = msg.strikerId.slice(0, 48);
+        if (typeof msg.boardId === 'string') client.boardId = msg.boardId.slice(0, 48);
+        return;
+      }
+
+      const identity = {
+        uid: client.uid,
+        displayName: client.displayName,
+        username: client.username,
+        photoUrl: client.photoUrl,
+        mmr: client.mmr,
+        strikerId: client.strikerId,
+        boardId: client.boardId,
+      };
+
+      if (type === 'carrom:practice') {
+        carromArena.startPractice(identity, {
+          difficulty: msg.difficulty === 'easy' || msg.difficulty === 'hard' ? msg.difficulty : 'medium',
+          ruleset: msg.ruleset === 'casual' ? 'casual' : 'official',
+          maxPlayers: msg.maxPlayers === 4 ? 4 : 2,
+        });
+        return;
+      }
+
+      if (type === 'carrom:create-room') {
+        carromArena.createPrivateOrDoublesRoom(identity, {
+          mode:
+            msg.mode === 'doubles' || msg.mode === 'friends' || msg.mode === 'private'
+              ? msg.mode
+              : 'private',
+          ruleset: msg.ruleset === 'casual' ? 'casual' : 'official',
+          maxPlayers: msg.maxPlayers === 4 ? 4 : 2,
+          difficulty: msg.difficulty === 'easy' || msg.difficulty === 'hard' ? msg.difficulty : 'medium',
+        });
+        return;
+      }
+
+      if (type === 'carrom:join-code') {
+        carromArena.joinByCode(identity, String(msg.code || ''));
+        return;
+      }
+
+      if (type === 'carrom:join-match') {
+        carromArena.joinMatch(identity, String(msg.matchId || ''));
+        return;
+      }
+
+      if (type === 'carrom:spectate') {
+        carromArena.spectateMatch(identity, String(msg.matchId || ''));
+        return;
+      }
+
+      if (type === 'carrom:ready') {
+        carromArena.toggleReady(client.uid, msg.ready !== undefined ? Boolean(msg.ready) : undefined);
+        return;
+      }
+
+      if (type === 'carrom:add-bot') {
+        carromArena.addBotToLobby(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:start-lobby') {
+        carromArena.startLobbyMatch(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:queue-join') {
+        carromArena.enqueueQuickMatch(identity, {
+          ruleset: msg.ruleset === 'casual' ? 'casual' : 'official',
+          maxPlayers: msg.maxPlayers === 4 ? 4 : 2,
+        });
+        return;
+      }
+
+      if (type === 'carrom:queue-leave') {
+        carromArena.leaveQueue(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:queue-fill-bot') {
+        carromArena.startQueueWithBot(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:invite') {
+        const toUid = String(msg.toUid || '');
+        if (!toUid) return;
+        carromArena.sendFriendInvite(identity, toUid, {
+          ruleset: msg.ruleset === 'casual' ? 'casual' : 'official',
+          maxPlayers: msg.maxPlayers === 4 ? 4 : 2,
+        });
+        return;
+      }
+
+      if (type === 'carrom:shoot') {
+        carromArena.shoot(client.uid, {
+          strikerX: Number(msg.strikerX),
+          vx: Number(msg.vx),
+          vy: Number(msg.vy),
+        });
+        return;
+      }
+
+      if (type === 'carrom:chat') {
+        if (mutedChatUsers.has(client.uid)) {
+          sendJson(ws, { type: 'carrom:error', error: 'Your chat has been muted by a moderator.' });
+          return;
+        }
+        carromArena.addChatMessage(client.uid, String(msg.text || ''));
+        return;
+      }
+
+      if (type === 'carrom:reaction') {
+        carromArena.sendReaction(client.uid, String(msg.emoji || ''));
+        return;
+      }
+
+      if (type === 'carrom:rematch') {
+        carromArena.voteRematch(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:forfeit') {
+        carromArena.forfeitMatch(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:leave') {
+        carromArena.leaveMatch(client.uid);
+        return;
+      }
+
+      if (type === 'carrom:list-tables') {
+        sendJson(ws, { type: 'carrom:tables', tables: carromArena.getPublicTables() });
+        return;
+      }
+
+      if (type === 'admin:subscribe') {
+        const token = String(msg.idToken || '');
+        void verifyFirebaseUserToken(token).then((decoded) => {
+          if (decoded && isDecodedAdmin(decoded)) {
+            client.isAdmin = true;
+            sendJson(ws, { type: 'admin:overview', overview: buildAdminOverview() });
+          } else {
+            sendJson(ws, { type: 'admin:error', error: 'Moderator privileges required.' });
+          }
+        });
+        return;
+      }
+
+      if (type === 'admin:unsubscribe') {
+        client.isAdmin = false;
+        return;
+      }
     });
 
     ws.on('close', () => {
@@ -977,6 +1697,7 @@ async function startServer() {
         socks.delete(ws);
         if (socks.size === 0) {
           userSockets.delete(client.uid);
+          carromArena.handleUserDisconnected(client.uid);
         }
       }
       clients.delete(ws);

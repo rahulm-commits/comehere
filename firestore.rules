@@ -31,6 +31,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email in ['rahulmathumal@gmail.com', 'rahul.mathumal211@gmail.com']
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
     // Validation helpers
     function isValidUserPrivate(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'coins', 'createdAt', 'updatedAt'])
@@ -150,6 +157,161 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidCarromProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'username', 'photoUrl', 'xp', 'level', 'elo',
+          'wins', 'losses', 'matchesPlayed', 'coinsPocketed', 'queensCovered',
+          'winStreak', 'bestStreak', 'equippedStriker', 'equippedBoard', 'badges',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'username', 'photoUrl', 'xp', 'level', 'elo',
+          'wins', 'losses', 'matchesPlayed', 'coinsPocketed', 'queensCovered',
+          'winStreak', 'bestStreak', 'equippedStriker', 'equippedBoard', 'badges',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 32
+        && data.photoUrl is string && data.photoUrl.size() <= 350000
+        && data.xp is int && data.xp >= 0 && data.xp <= 10000000
+        && data.level is int && data.level >= 1 && data.level <= 999
+        && data.elo is int && data.elo >= 100 && data.elo <= 5000
+        && data.wins is int && data.wins >= 0 && data.wins <= 100000
+        && data.losses is int && data.losses >= 0 && data.losses <= 100000
+        && data.matchesPlayed is int && data.matchesPlayed >= 0 && data.matchesPlayed <= 200000
+        && data.coinsPocketed is int && data.coinsPocketed >= 0 && data.coinsPocketed <= 1000000
+        && data.queensCovered is int && data.queensCovered >= 0 && data.queensCovered <= 100000
+        && data.winStreak is int && data.winStreak >= 0 && data.winStreak <= 10000
+        && data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 10000
+        && data.equippedStriker is string && data.equippedStriker.size() >= 1 && data.equippedStriker.size() <= 48
+        && data.equippedBoard is string && data.equippedBoard.size() >= 1 && data.equippedBoard.size() <= 48
+        && data.badges is list && data.badges.size() <= 16
+        && (data.badges.size() == 0 || (data.badges[0] is string && data.badges[0].size() <= 48))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCarromVault(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'virtualCoins', 'unlockedStrikers', 'unlockedBoards',
+          'lastDailyClaimDate', 'dailyStreak', 'blockedUids',
+          'soundEnabled', 'vibrationEnabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'virtualCoins', 'unlockedStrikers', 'unlockedBoards',
+          'lastDailyClaimDate', 'dailyStreak', 'blockedUids',
+          'soundEnabled', 'vibrationEnabled', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.virtualCoins is int && data.virtualCoins >= 0 && data.virtualCoins <= 5000000
+        && data.unlockedStrikers is list && data.unlockedStrikers.size() >= 1 && data.unlockedStrikers.size() <= 20
+        && data.unlockedStrikers[0] is string && data.unlockedStrikers[0].size() <= 48
+        && data.unlockedBoards is list && data.unlockedBoards.size() >= 1 && data.unlockedBoards.size() <= 20
+        && data.unlockedBoards[0] is string && data.unlockedBoards[0].size() <= 48
+        && data.lastDailyClaimDate is string && data.lastDailyClaimDate.size() <= 16
+        && data.dailyStreak is int && data.dailyStreak >= 0 && data.dailyStreak <= 3650
+        && data.blockedUids is list && data.blockedUids.size() <= 200
+        && (data.blockedUids.size() == 0 || (data.blockedUids[0] is string && isValidId(data.blockedUids[0])))
+        && data.soundEnabled is bool
+        && data.vibrationEnabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCarromMatchRecord(data, matchId) {
+      return data.keys().hasAll([
+          'matchId', 'mode', 'ruleset', 'participantUids',
+          'winnerUid', 'winnerName', 'shotsCount', 'durationSec',
+          'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'matchId', 'mode', 'ruleset', 'participantUids',
+          'winnerUid', 'winnerName', 'shotsCount', 'durationSec',
+          'summary', 'createdAt'
+        ])
+        && data.matchId is string && data.matchId == matchId && isValidId(data.matchId)
+        && data.mode is string && data.mode in ['quick_1v1', 'private', 'friends', 'practice', 'doubles']
+        && data.ruleset is string && data.ruleset in ['official', 'casual']
+        && data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 4
+        && data.participantUids[0] is string && isValidId(data.participantUids[0])
+        && data.winnerUid is string && data.winnerUid.size() >= 1 && data.winnerUid.size() <= 128
+        && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 120
+        && data.shotsCount is int && data.shotsCount >= 0 && data.shotsCount <= 1000
+        && data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400
+        && data.summary is string && data.summary.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCarromReport(data) {
+      return data.keys().hasAll(['reporterUid', 'targetUid', 'matchId', 'reason', 'createdAt'])
+        && data.keys().hasOnly(['reporterUid', 'targetUid', 'matchId', 'reason', 'createdAt'])
+        && data.reporterUid is string && isValidId(data.reporterUid)
+        && data.targetUid is string && isValidId(data.targetUid)
+        && data.reporterUid != data.targetUid
+        && data.matchId is string && isValidId(data.matchId)
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminRole(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'grantedByUid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'grantedByUid', 'createdAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.grantedByUid is string && isValidId(data.grantedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidModerationBan(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'reason', 'status', 'bannedByUid', 'bannedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'reason', 'status', 'bannedByUid', 'bannedByEmail', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 300
+        && data.status is string && data.status in ['banned', 'active']
+        && data.bannedByUid is string && isValidId(data.bannedByUid)
+        && data.bannedByEmail is string && data.bannedByEmail.size() >= 3 && data.bannedByEmail.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidModerationReport(data) {
+      return data.keys().hasAll([
+          'reporterUid', 'targetUid', 'category', 'contextId', 'contextSummary',
+          'reason', 'status', 'reviewedByUid', 'resolutionNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'reporterUid', 'targetUid', 'category', 'contextId', 'contextSummary',
+          'reason', 'status', 'reviewedByUid', 'resolutionNote', 'createdAt', 'updatedAt'
+        ])
+        && data.reporterUid is string && isValidId(data.reporterUid)
+        && data.targetUid is string && isValidId(data.targetUid)
+        && data.reporterUid != data.targetUid
+        && data.category is string && data.category in ['chat', 'live', 'reaction', 'profile', 'carrom']
+        && data.contextId is string && data.contextId.size() <= 260
+        && data.contextSummary is string && data.contextSummary.size() <= 300
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 300
+        && data.status is string && data.status in ['open', 'resolved', 'dismissed']
+        && data.reviewedByUid is string && data.reviewedByUid.size() <= 128
+        && data.resolutionNote is string && data.resolutionNote.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidModerationLog(data) {
+      return data.keys().hasAll(['adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && data.keys().hasOnly(['adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && data.adminUid is string && isValidId(data.adminUid)
+        && data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 254
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 64
+        && data.targetType is string && data.targetType in ['room', 'carrom', 'user', 'message', 'reaction', 'report', 'admin']
+        && data.targetId is string && data.targetId.size() <= 260
+        && data.details is string && data.details.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
     // 1. Private User Account Data (PII isolated)
     match /usersPrivate/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -175,7 +337,7 @@ service cloud.firestore {
     // 2. Public Discovery Profiles (No PII)
     match /publicProfiles/{userId} {
       allow get: if isValidId(userId) && isSignedIn();
-      allow list: if isSignedIn() && existing().isDiscoverable == true;
+      allow list: if isSignedIn() && (existing().isDiscoverable == true || isAdmin());
       allow create: if isValidId(userId)
         && isVerifiedUser()
         && isOwner(userId)
@@ -184,26 +346,26 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isVerifiedUser()
-        && isOwner(userId)
         && isValidPublicProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && (isOwner(userId) || isAdmin())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'username', 'age', 'location', 'bio',
           'socialHandle', 'socialPlatform', 'photoUrl', 'photos', 'interests',
           'isDiscoverable', 'isBoosted', 'updatedAt'
         ]);
-      allow delete: if isValidId(userId) && isOwner(userId);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
     // 3. Swipes
     match /swipes/{swipeId} {
       allow get: if isValidId(swipeId)
         && isSignedIn()
-        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isAdmin());
       allow list: if isSignedIn()
-        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isAdmin());
       allow create: if isValidId(swipeId)
         && isVerifiedUser()
         && isValidSwipe(incoming())
@@ -212,16 +374,16 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if isValidId(swipeId)
         && isSignedIn()
-        && existing().fromUid == request.auth.uid;
+        && (existing().fromUid == request.auth.uid || isAdmin());
     }
 
     // 4. Reactions (Pre-match photo reactions & messages)
     match /reactions/{reactionId} {
       allow get: if isValidId(reactionId)
         && isSignedIn()
-        && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid);
+        && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isAdmin());
       allow list: if isSignedIn()
-        && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid);
+        && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isAdmin());
       allow create: if isValidId(reactionId)
         && isVerifiedUser()
         && isValidReaction(incoming())
@@ -233,31 +395,29 @@ service cloud.firestore {
       allow update: if isValidId(reactionId)
         && isVerifiedUser()
         && isValidReaction(incoming())
-        && existing().toUid == request.auth.uid
+        && (existing().toUid == request.auth.uid || isAdmin())
         && incoming().fromUid == existing().fromUid
         && incoming().toUid == existing().toUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && existing().status != 'dismissed'
+        && (existing().status != 'dismissed' || isAdmin())
         && (
-          // Action: Reveal reaction
           incoming().diff(existing()).affectedKeys().hasOnly(['revealed', 'updatedAt'])
           ||
-          // Action: Accept or dismiss reaction
           incoming().diff(existing()).affectedKeys().hasOnly(['revealed', 'status', 'updatedAt'])
         );
       allow delete: if isValidId(reactionId)
         && isSignedIn()
-        && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid);
+        && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isAdmin());
     }
 
     // 5. Friendships & Friend Requests
     match /friendships/{friendshipId} {
       allow get: if isValidId(friendshipId)
         && isSignedIn()
-        && request.auth.uid in existing().participants;
+        && (request.auth.uid in existing().participants || isAdmin());
       allow list: if isSignedIn()
-        && request.auth.uid in existing().participants;
+        && (request.auth.uid in existing().participants || isAdmin());
       allow create: if isValidId(friendshipId)
         && isVerifiedUser()
         && isValidFriendship(incoming())
@@ -280,16 +440,16 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
       allow delete: if isValidId(friendshipId)
         && isSignedIn()
-        && request.auth.uid in existing().participants;
+        && (request.auth.uid in existing().participants || isAdmin());
     }
 
-    // 6. Direct Conversations & Messages
+    // 6. Direct Conversations & Messages (Readable by participants or verified Admins for moderation)
     match /conversations/{conversationId} {
       allow get: if isValidId(conversationId)
         && isSignedIn()
-        && (resource == null || request.auth.uid in existing().participants);
+        && (resource == null || request.auth.uid in existing().participants || isAdmin());
       allow list: if isSignedIn()
-        && request.auth.uid in existing().participants;
+        && (request.auth.uid in existing().participants || isAdmin());
       allow create: if isValidId(conversationId)
         && isVerifiedUser()
         && isValidConversation(incoming())
@@ -312,9 +472,9 @@ service cloud.firestore {
         allow get: if isValidId(conversationId)
           && isValidId(messageId)
           && isSignedIn()
-          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants;
+          && (request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants || isAdmin());
         allow list: if isSignedIn()
-          && request.auth.uid in existing().participants;
+          && (request.auth.uid in existing().participants || isAdmin());
         allow create: if isValidId(conversationId)
           && isValidId(messageId)
           && isVerifiedUser()
@@ -327,8 +487,169 @@ service cloud.firestore {
         allow delete: if isValidId(conversationId)
           && isValidId(messageId)
           && isSignedIn()
-          && existing().senderId == request.auth.uid;
+          && (existing().senderId == request.auth.uid || isAdmin());
       }
+    }
+
+    // 7. Carrom Public Profiles & Rankings
+    match /carromProfiles/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidCarromProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && (isOwner(userId) || isAdmin())
+        && isValidCarromProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'username', 'photoUrl', 'xp', 'level', 'elo',
+          'wins', 'losses', 'matchesPlayed', 'coinsPocketed', 'queensCovered',
+          'winStreak', 'bestStreak', 'equippedStriker', 'equippedBoard', 'badges', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 8. Carrom Private Vault (Virtual Coins, Cosmetics, Daily Streak, Blocked Users)
+    match /carromVault/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidCarromVault(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidCarromVault(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'virtualCoins', 'unlockedStrikers', 'unlockedBoards',
+          'lastDailyClaimDate', 'dailyStreak', 'blockedUids',
+          'soundEnabled', 'vibrationEnabled', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 9. Carrom Match History Records
+    match /carromMatches/{matchId} {
+      allow get: if isValidId(matchId)
+        && isSignedIn()
+        && (request.auth.uid in existing().participantUids || isAdmin());
+      allow list: if isSignedIn()
+        && (request.auth.uid in existing().participantUids || isAdmin());
+      allow create: if isValidId(matchId)
+        && isVerifiedUser()
+        && isValidCarromMatchRecord(incoming(), matchId)
+        && request.auth.uid in incoming().participantUids
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 10. Carrom Player Safety Reports
+    match /carromReports/{reportId} {
+      allow get: if isValidId(reportId)
+        && isSignedIn()
+        && (existing().reporterUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (existing().reporterUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(reportId)
+        && isVerifiedUser()
+        && isValidCarromReport(incoming())
+        && incoming().reporterUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 11. Admin & Moderator Role Grants
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidAdminRole(incoming(), userId)
+        && incoming().grantedByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 12. Account Suspensions & Bans
+    match /moderationBans/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidModerationBan(incoming(), userId)
+        && incoming().bannedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isAdmin()
+        && isValidModerationBan(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().bannedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reason', 'bannedByUid', 'bannedByEmail', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 13. Cross-App Safety Reports Queue
+    match /moderationReports/{reportId} {
+      allow get: if isValidId(reportId)
+        && isSignedIn()
+        && (existing().reporterUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (existing().reporterUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(reportId)
+        && isVerifiedUser()
+        && isValidModerationReport(incoming())
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().reviewedByUid == ''
+        && incoming().resolutionNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(reportId)
+        && isAdmin()
+        && isValidModerationReport(incoming())
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().targetUid == existing().targetUid
+        && incoming().category == existing().category
+        && incoming().contextId == existing().contextId
+        && incoming().contextSummary == existing().contextSummary
+        && incoming().reason == existing().reason
+        && incoming().createdAt == existing().createdAt
+        && incoming().reviewedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'resolutionNote', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 14. Immutable Moderator Audit Log
+    match /moderationLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && isValidModerationLog(incoming())
+        && incoming().adminUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
     }
   }
 }

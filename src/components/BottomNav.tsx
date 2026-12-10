@@ -1,5 +1,5 @@
 import React from 'react';
-import { Heart, Layers, LayoutGrid, MessageCircle, Users } from 'lucide-react';
+import { Disc, Heart, Layers, LayoutGrid, MessageCircle, Users } from 'lucide-react';
 import { TabId } from '../types';
 
 interface BottomNavProps {
@@ -29,6 +29,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
     { id: 'chat', label: 'Chat', icon: MessageCircle, badge: unreadChats },
     { id: 'reactions', label: 'Reactions', icon: Heart, badge: pendingReactions },
     { id: 'friends', label: 'Friends', icon: Users, badge: pendingFriendRequests },
+    { id: 'carrom', label: 'Carrom', icon: Disc },
     { id: 'live', label: 'Live', icon: LayoutGrid, badge: activeLiveCount },
   ];
 
@@ -78,14 +79,14 @@ export const BottomNav: React.FC<BottomNavProps> = ({
           </nav>
         </div>
         <div className="px-3 py-2 text-xs text-zinc-500">
-          Live video, audio & screen sharing ready
+          Live video, audio & Carrom Arena ready
         </div>
       </aside>
 
       {/* Mobile Fixed Bottom Navigation Bar */}
       <nav
         aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0D0E13]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-5 items-center px-2"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0D0E13]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-6 items-center px-1.5"
       >
         {items.map((item) => {
           const Icon = item.icon;

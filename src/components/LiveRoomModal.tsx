@@ -76,11 +76,13 @@ interface LiveRoomModalProps {
   onSendChat: (text: string) => void;
   onSendReaction: (emoji: string) => void;
   onAddParticipantFriend: (participant: RoomParticipant) => void;
-  onStartRoomGame: (gameId: PlatoGameId, playerUids?: string[]) => void;
+  onStartRoomGame: (gameId: PlatoGameId, playerUids?: string[], maxPlayers?: number) => void;
   onJoinGameSeat: () => void;
   onAssignGamePlayer: (targetUid: string) => void;
   onRemoveGamePlayer: (targetUid: string) => void;
-  onAddGameBot: () => void;
+  onAddGameBot: (count?: number | 'fill') => void;
+  onSetGameMaxPlayers: (maxPlayers: number) => void;
+  onBeginRoomGame: () => void;
   onSendGameAction: (action: Record<string, unknown>) => void;
   onResetRoomGame: () => void;
   onCloseRoomGame: () => void;
@@ -210,6 +212,8 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   onAssignGamePlayer,
   onRemoveGamePlayer,
   onAddGameBot,
+  onSetGameMaxPlayers,
+  onBeginRoomGame,
   onSendGameAction,
   onResetRoomGame,
   onCloseRoomGame,
@@ -1536,6 +1540,8 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                 onAssignPlayer={onAssignGamePlayer}
                 onRemovePlayer={onRemoveGamePlayer}
                 onAddBot={onAddGameBot}
+                onSetMaxPlayers={onSetGameMaxPlayers}
+                onBeginGame={onBeginRoomGame}
                 onAction={onSendGameAction}
                 onResetGame={onResetRoomGame}
                 onCloseGame={onCloseRoomGame}
@@ -2560,8 +2566,8 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         isHost={isHost}
         currentUid={currentUser.uid}
         roomParticipants={room.participants}
-        onSelectGame={(gameId, playerUids) => {
-          onStartRoomGame(gameId, playerUids);
+        onSelectGame={(gameId, playerUids, maxPlayers) => {
+          onStartRoomGame(gameId, playerUids, maxPlayers);
           setSettingsOpen(false);
         }}
         onClose={() => setGamePickerOpen(false)}

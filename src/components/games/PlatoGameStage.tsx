@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   Gamepad2,
+  Play,
   RotateCcw,
   Trophy,
   UserMinus,
@@ -37,7 +38,7 @@ interface PlatoGamePickerModalProps {
   isHost?: boolean;
   currentUid?: string;
   roomParticipants?: RoomParticipant[];
-  onSelectGame: (gameId: PlatoGameId, selectedPlayerUids?: string[]) => void;
+  onSelectGame: (gameId: PlatoGameId, selectedPlayerUids?: string[], maxPlayers?: number) => void;
   onClose: () => void;
 }
 
@@ -51,6 +52,8 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
   onClose,
 }) => {
   const [selectedUids, setSelectedUids] = useState<string[]>([]);
+  const [ochoMaxPlayers, setOchoMaxPlayers] = useState<number>(8);
+  const [carromMaxPlayers, setCarromMaxPlayers] = useState<2 | 4>(2);
 
   useEffect(() => {
     if (open) {
@@ -135,6 +138,54 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
           </div>
         )}
 
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 shrink-0">
+          <div className="px-3 py-2 rounded-2xl bg-[#181C28] border border-white/10 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-white">Carrom Table</p>
+              <p className="text-[11px] text-zinc-400">2P or 4P teams</p>
+            </div>
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-[#10131C] border border-white/10 shrink-0">
+              {([2, 4] as const).map((seats) => (
+                <button
+                  key={seats}
+                  type="button"
+                  onClick={() => setCarromMaxPlayers(seats)}
+                  className={`min-w-[36px] h-7 px-2 rounded-lg text-xs font-bold font-mono-tabular whitespace-nowrap transition-colors cursor-pointer ${
+                    carromMaxPlayers === seats
+                      ? 'bg-white text-zinc-950'
+                      : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {seats}P
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-3 py-2 rounded-2xl bg-[#181C28] border border-white/10 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-white">Ocho Size</p>
+              <p className="text-[11px] text-zinc-400">2–8 players</p>
+            </div>
+            <div className="flex items-center gap-0.5 p-1 rounded-xl bg-[#10131C] border border-white/10 shrink-0">
+              {[2, 3, 4, 5, 6, 7, 8].map((seats) => (
+                <button
+                  key={seats}
+                  type="button"
+                  onClick={() => setOchoMaxPlayers(seats)}
+                  className={`min-w-[24px] h-7 px-1 rounded-lg text-xs font-bold font-mono-tabular whitespace-nowrap transition-colors cursor-pointer ${
+                    ochoMaxPlayers === seats
+                      ? 'bg-white text-zinc-950'
+                      : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {seats}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         <div className="grid grid-cols-2 gap-2.5 overflow-y-auto pr-1 pb-2">
           {PLATO_GAMES_CATALOG.map((g) => {
             const isActive = g.id === activeGameId;
@@ -145,7 +196,12 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
                 onClick={() => {
                   onSelectGame(
                     g.id,
-                    isHost && selectedUids.length > 0 ? selectedUids : undefined
+                    isHost && selectedUids.length > 0 ? selectedUids : undefined,
+                    g.id === 'carroms'
+                      ? carromMaxPlayers
+                      : g.id === 'ocho'
+                        ? ochoMaxPlayers
+                        : undefined
                   );
                   onClose();
                 }}
@@ -190,7 +246,9 @@ interface PlatoGameStageProps {
   onJoinSeat: () => void;
   onAssignPlayer: (targetUid: string) => void;
   onRemovePlayer: (targetUid: string) => void;
-  onAddBot: () => void;
+  onAddBot: (count?: number | 'fill') => void;
+  onSetMaxPlayers?: (maxPlayers: number) => void;
+  onBeginGame?: () => void;
   onAction: (action: Record<string, unknown>) => void;
   onResetGame: () => void;
   onCloseGame: () => void;
@@ -206,6 +264,8 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
   onAssignPlayer,
   onRemovePlayer,
   onAddBot,
+  onSetMaxPlayers,
+  onBeginGame,
   onAction,
   onResetGame,
   onCloseGame,
@@ -219,6 +279,12 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
   const hasRoomForHuman = game.players.length < game.maxPlayers || hasBotSeat;
   const canJoinSeat = !amSeated && hasRoomForHuman;
   const canAddBot = game.players.length < game.maxPlayers && game.status !== 'finished';
+  const canStartLobby =
+    game.status === 'lobby' &&
+    Boolean(onBeginGame) &&
+    game.players.length >= game.minPlayers &&
+    game.players.length < game.maxPlayers &&
+    (game.gameId !== 'carroms' || game.players.length === 2 || game.players.length === 4);
   const activePlayer = game.players[game.turnIndex];
   const isMyTurn = game.status === 'playing' && activePlayer?.uid === currentUid;
 
@@ -449,11 +515,65 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {game.gameId === 'carroms' && onSetMaxPlayers && game.status !== 'finished' && (
+            <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-[#181B26] border border-white/15 shrink-0">
+              {([2, 4] as const).map((seats) => {
+                const humanCount = game.players.filter((p) => !p.isBot).length;
+                return (
+                  <button
+                    key={seats}
+                    type="button"
+                    disabled={seats < humanCount}
+                    onClick={() => onSetMaxPlayers(seats)}
+                    className={`h-6 px-2 rounded-full text-[11px] font-bold font-mono-tabular whitespace-nowrap transition-colors cursor-pointer disabled:opacity-35 ${
+                      game.maxPlayers === seats
+                        ? 'bg-white text-zinc-950'
+                        : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    {seats}P
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {game.gameId === 'ocho' && onSetMaxPlayers && game.status !== 'finished' && (
+            <select
+              aria-label="Ocho player count"
+              value={game.maxPlayers}
+              onChange={(e) => onSetMaxPlayers(Number(e.target.value))}
+              className="h-7 px-2 rounded-full bg-[#181B26] border border-white/15 text-[11px] font-bold text-white cursor-pointer shrink-0 focus:outline-none focus:border-white/40"
+            >
+              {[2, 3, 4, 5, 6, 7, 8].map((seats) => {
+                const humanCount = game.players.filter((p) => !p.isBot).length;
+                return (
+                  <option
+                    key={seats}
+                    value={seats}
+                    disabled={seats < humanCount}
+                    className="bg-[#131620] text-white"
+                  >
+                    {seats}P Table
+                  </option>
+                );
+              })}
+            </select>
+          )}
+          {canStartLobby && (
+            <button
+              type="button"
+              onClick={onBeginGame}
+              className="h-7 px-3 rounded-full bg-emerald-400 hover:bg-emerald-300 text-zinc-950 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Play className="w-3 h-3 fill-current" />
+              <span>Start ({game.players.length}P)</span>
+            </button>
+          )}
           {canJoinSeat && (
             <button
               type="button"
               onClick={onJoinSeat}
-              className="h-7 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+              className="h-7 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <UserPlus className="w-3 h-3" />
               <span>Join</span>
@@ -463,7 +583,7 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
             <button
               type="button"
               onClick={() => setRosterOpen((v) => !v)}
-              className={`h-7 px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+              className={`h-7 px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
                 rosterOpen
                   ? 'bg-violet-600 text-white'
                   : 'bg-[#222738] hover:bg-[#2D344A] text-zinc-200'
@@ -474,14 +594,26 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
             </button>
           )}
           {canAddBot && (
-            <button
-              type="button"
-              onClick={onAddBot}
-              className="h-7 px-2.5 rounded-full bg-[#222738] hover:bg-[#2D344A] text-zinc-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-            >
-              <Bot className="w-3 h-3" />
-              <span>+ Bot</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onAddBot(1)}
+                className="h-7 px-2.5 rounded-full bg-[#222738] hover:bg-[#2D344A] text-zinc-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Bot className="w-3 h-3" />
+                <span>+ Bot</span>
+              </button>
+              {game.maxPlayers - game.players.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onAddBot('fill')}
+                  className="h-7 px-2.5 rounded-full bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Bot className="w-3 h-3" />
+                  <span>Fill {game.maxPlayers}</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -501,30 +633,105 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
             <div className="space-y-1">
               <h4 className="font-display text-lg font-bold text-white">{meta.name} Lobby</h4>
               <p className="text-xs text-zinc-400">
-                Waiting for {game.minPlayers} players ({game.players.length}/{game.maxPlayers} seated).
-                Anyone in live can tap Join, {isHost ? 'or select players below / ' : 'or '}add a Bot.
+                {game.gameId === 'carroms' && game.players.length === 3
+                  ? '3/4 seated — Carroms uses 2 or 4 players. Add 1 more player or bot to start 4P.'
+                  : canStartLobby
+                    ? `${game.players.length} of ${game.maxPlayers} seated — start now as a ${game.players.length}-player match or wait for more players.`
+                    : `Waiting for players (${game.players.length}/${game.maxPlayers} seated). Anyone in live can tap Join, ${isHost ? 'select players below, or ' : 'or '}add a Bot.`}
               </p>
             </div>
+            {game.gameId === 'carroms' && onSetMaxPlayers && (
+              <div className="flex flex-col items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-zinc-300">Table Format</span>
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-[#181B26] border border-white/10">
+                  {([2, 4] as const).map((seats) => {
+                    const humanCount = game.players.filter((p) => !p.isBot).length;
+                    return (
+                      <button
+                        key={seats}
+                        type="button"
+                        disabled={seats < humanCount}
+                        onClick={() => onSetMaxPlayers(seats)}
+                        className={`min-w-[68px] h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-35 ${
+                          game.maxPlayers === seats
+                            ? 'bg-white text-zinc-950'
+                            : 'text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {seats === 2 ? '2 Players' : '4 Players'}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {game.gameId === 'ocho' && onSetMaxPlayers && (
+              <div className="flex flex-col items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-zinc-300">Select Players</span>
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-[#181B26] border border-white/10">
+                  {[2, 3, 4, 5, 6, 7, 8].map((seats) => {
+                    const humanCount = game.players.filter((p) => !p.isBot).length;
+                    return (
+                      <button
+                        key={seats}
+                        type="button"
+                        disabled={seats < humanCount}
+                        onClick={() => onSetMaxPlayers(seats)}
+                        className={`min-w-[32px] h-8 px-2 rounded-lg text-xs font-bold font-mono-tabular whitespace-nowrap transition-colors cursor-pointer disabled:opacity-35 ${
+                          game.maxPlayers === seats
+                            ? 'bg-white text-zinc-950'
+                            : 'text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {seats}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-center gap-2 flex-wrap">
+              {canStartLobby && (
+                <button
+                  type="button"
+                  onClick={onBeginGame}
+                  className="min-h-[42px] px-5 rounded-full bg-emerald-400 hover:bg-emerald-300 text-zinc-950 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-lg"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>Start {game.players.length}-Player Match</span>
+                </button>
+              )}
               {canJoinSeat && (
                 <button
                   type="button"
                   onClick={onJoinSeat}
-                  className="min-h-[42px] px-5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[42px] px-5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
                   <span>Join Game</span>
                 </button>
               )}
               {canAddBot && (
-                <button
-                  type="button"
-                  onClick={onAddBot}
-                  className="min-h-[42px] px-4 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Bot className="w-4 h-4" />
-                  <span>Play vs Bot</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onAddBot(1)}
+                    className="min-h-[42px] px-4 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Bot className="w-4 h-4" />
+                    <span>{game.players.length >= game.minPlayers ? '+ Add Bot' : 'Play vs Bot'}</span>
+                  </button>
+                  {game.maxPlayers > 2 && game.maxPlayers - game.players.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onAddBot('fill')}
+                      className="min-h-[42px] px-4 rounded-full bg-violet-600 hover:bg-violet-500 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <Bot className="w-4 h-4" />
+                      <span>Fill {game.maxPlayers}-Player Table</span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
             {renderLiveRoster()}

@@ -1,13 +1,29 @@
 let audioCtx: AudioContext | null = null;
 let mutedFlag = false;
+let vibrationEnabledFlag = true;
 
 export function setGameAudioMuted(muted: boolean) {
   mutedFlag = muted;
 }
 
+export function setGameVibrationEnabled(enabled: boolean) {
+  vibrationEnabledFlag = enabled;
+}
+
+export function triggerHaptic(pattern: number | number[]) {
+  if (!vibrationEnabledFlag || typeof navigator === 'undefined' || !('vibrate' in navigator)) return;
+  try {
+    navigator.vibrate(pattern);
+  } catch {
+    // Ignore restricted haptic APIs
+  }
+}
+
 function getCtx(): AudioContext | null {
   if (mutedFlag || typeof window === 'undefined') return null;
-  const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctor) return null;
   if (!audioCtx) {
     audioCtx = new Ctor();
@@ -76,7 +92,6 @@ export function playCarromHitFx(intensity = 0.7) {
   const norm = Math.min(1, Math.max(0.15, intensity));
   const now = ctx.currentTime;
 
-  // Crisp acrylic/hardwood strike transient
   const clickOsc = ctx.createOscillator();
   const clickGain = ctx.createGain();
   clickOsc.type = 'triangle';
@@ -89,7 +104,6 @@ export function playCarromHitFx(intensity = 0.7) {
   clickOsc.start(now);
   clickOsc.stop(now + 0.055);
 
-  // Warm wooden disc body resonance
   const bodyOsc = ctx.createOscillator();
   const bodyGain = ctx.createGain();
   bodyOsc.type = 'sine';
@@ -108,7 +122,6 @@ export function playCarromPocketFx() {
   if (!ctx) return;
   const now = ctx.currentTime;
 
-  // Soft pocket rim drop + warm net thud
   [
     { freq: 260, endFreq: 135, delay: 0, dur: 0.09, vol: 0.08 },
     { freq: 520, endFreq: 390, delay: 0.045, dur: 0.11, vol: 0.065 },
@@ -128,3 +141,57 @@ export function playCarromPocketFx() {
   });
 }
 
+export function playCarromFoulFx() {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  [240, 175].forEach((freq, i) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    const start = now + i * 0.09;
+    osc.frequency.setValueAtTime(freq, start);
+    gain.gain.setValueAtTime(0.045, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.12);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + 0.13);
+  });
+}
+
+export function playCarromTurnFx() {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(660, now);
+  osc.frequency.exponentialRampToValueAtTime(880, now + 0.08);
+  gain.gain.setValueAtTime(0.05, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + 0.13);
+}
+
+export function playCarromRewardFx() {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  [587.33, 783.99, 1174.66].forEach((freq, i) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    const start = now + i * 0.07;
+    osc.frequency.setValueAtTime(freq, start);
+    gain.gain.setValueAtTime(0.06, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.18);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + 0.2);
+  });
+}
