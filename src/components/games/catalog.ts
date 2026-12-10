@@ -12,6 +12,15 @@ export interface PlatoGameMeta {
 
 export const PLATO_GAMES_CATALOG: PlatoGameMeta[] = [
   {
+    id: 'carroms',
+    name: 'Carroms',
+    tagline: 'Flick the striker, sink all 9 coins & cover the Red Queen',
+    playersLabel: '2 players',
+    accentBg: 'from-teal-500/25 to-amber-500/20',
+    accentText: 'text-amber-300',
+    badgeIcon: '🎯',
+  },
+  {
     id: 'ludo',
     name: 'Ludo',
     tagline: 'Race all 4 tokens home with captures & bonus rolls',

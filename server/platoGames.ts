@@ -1,4 +1,18 @@
 import type { PlatoGameId, PlatoGameState, PlatoPlayer } from '../src/types.ts';
+import {
+  CARROM_BASELINE_MAX_X,
+  CARROM_BASELINE_MIN_X,
+  CARROM_COIN_RADIUS,
+  CARROM_POCKETS,
+  CARROM_STRIKER_RADIUS,
+  createInitialCarromCoins,
+  findCenterFreePosition,
+  findNearestFreeStrikerX,
+  getBaselineY,
+  isStrikerSpotFree,
+  simulateCarromShot,
+  type CarromCoin,
+} from '../src/lib/carromPhysics.ts';
 
 export interface ServerGameRoomContext {
   roomId: string;
@@ -7,6 +21,7 @@ export interface ServerGameRoomContext {
 }
 
 const GAME_LIMITS: Record<PlatoGameId, { min: number; max: number }> = {
+  carroms: { min: 2, max: 2 },
   ludo: { min: 2, max: 4 },
   ocho: { min: 2, max: 4 },
   chess: { min: 2, max: 2 },
@@ -668,10 +683,62 @@ function initWordGuessData(players: PlatoPlayer[]) {
 }
 
 // ============================================================================
+// CARROM
+// ============================================================================
+interface CarromData {
+  coins: CarromCoin[];
+  preShotCoins: CarromCoin[] | null;
+  lastShot: {
+    seq: number;
+    seat: number;
+    strikerX: number;
+    vx: number;
+    vy: number;
+  } | null;
+  queenOwner: number | null;
+  queenPendingSeat: number | null;
+  pocketedCounts: [number, number];
+  strikerX: number;
+}
+
+function initCarromData(): CarromData {
+  const coins = createInitialCarromCoins();
+  return {
+    coins,
+    preShotCoins: null,
+    lastShot: null,
+    queenOwner: null,
+    queenPendingSeat: null,
+    pocketedCounts: [0, 0],
+    strikerX: findNearestFreeStrikerX(coins, 500, 0),
+  };
+}
+
+function segmentMinDistSq(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  px: number,
+  py: number
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const abLenSq = abx * abx + aby * aby;
+  if (abLenSq < 1e-6) return (px - ax) ** 2 + (py - ay) ** 2;
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / abLenSq));
+  const cx = ax + t * abx;
+  const cy = ay + t * aby;
+  return (px - cx) ** 2 + (py - cy) ** 2;
+}
+
+// ============================================================================
 // PUBLIC ENGINE ENTRY POINTS
 // ============================================================================
 function buildInitialGameData(gameId: PlatoGameId, players: PlatoPlayer[]): Record<string, unknown> {
   switch (gameId) {
+    case 'carroms':
+      return initCarromData() as unknown as Record<string, unknown>;
     case 'ludo':
       return initLudoData(players);
     case 'ocho':
@@ -1504,6 +1571,134 @@ export function applyPlatoAction(
     return false;
   }
 
+  if (game.gameId === 'carroms') {
+    const d = game.data as unknown as CarromData;
+    if (action.kind !== 'shoot') return false;
+    const rawX = Number(action.strikerX);
+    const vx = Number(action.vx);
+    const vy = Number(action.vy);
+    if (!Number.isFinite(rawX) || !Number.isFinite(vx) || !Number.isFinite(vy)) return false;
+    if (Math.hypot(vx, vy) < 2) return false;
+
+    const strikerX = findNearestFreeStrikerX(d.coins, rawX, actorSeat);
+    const preShotCoins = d.coins.map((c) => ({ ...c }));
+    const sim = simulateCarromShot(d.coins, actorSeat, { strikerX, vx, vy }, false);
+
+    d.preShotCoins = preShotCoins;
+    d.coins = sim.coins;
+    d.lastShot = {
+      seq: (d.lastShot?.seq || 0) + 1,
+      seat: actorSeat,
+      strikerX,
+      vx,
+      vy,
+    };
+
+    const myColor: 'white' | 'black' = actorSeat === 0 ? 'white' : 'black';
+    const myPocketed = sim.pocketedThisShot.filter((c) => c.color === myColor);
+    const queenPocketed = sim.pocketedThisShot.some((c) => c.color === 'queen');
+
+    const returnOneCoinToCenter = (color: 'white' | 'black' | 'queen'): boolean => {
+      const target = d.coins.find((coin) => coin.color === color && coin.pocketed);
+      if (!target) return false;
+      const pos = findCenterFreePosition(d.coins);
+      target.pocketed = false;
+      target.x = pos.x;
+      target.y = pos.y;
+      return true;
+    };
+
+    let eventMsg = `${actor.displayName} took a shot`;
+    let keepTurn = false;
+
+    if (sim.strikerPocketed) {
+      if (queenPocketed || d.queenPendingSeat === actorSeat) {
+        returnOneCoinToCenter('queen');
+        d.queenPendingSeat = null;
+      }
+      const penalized = returnOneCoinToCenter(myColor);
+      keepTurn = false;
+      eventMsg = penalized
+        ? `${actor.displayName} pocketed the striker — foul! 1 coin returned`
+        : `${actor.displayName} pocketed the striker — foul!`;
+    } else {
+      let coveredQueenMsg = '';
+      if (d.queenPendingSeat === actorSeat) {
+        if (myPocketed.length > 0) {
+          d.queenOwner = actorSeat;
+          d.queenPendingSeat = null;
+          coveredQueenMsg = ' & covered the Queen!';
+        } else {
+          returnOneCoinToCenter('queen');
+          d.queenPendingSeat = null;
+          coveredQueenMsg = ' — Queen returned to center';
+        }
+      }
+
+      if (queenPocketed) {
+        if (myPocketed.length > 0) {
+          d.queenOwner = actorSeat;
+          d.queenPendingSeat = null;
+          coveredQueenMsg = ' & covered the Queen!';
+        } else {
+          d.queenPendingSeat = actorSeat;
+          coveredQueenMsg = ' — pocketed Queen! Sink your coin next to cover';
+        }
+      }
+
+      if (myPocketed.length > 0 || queenPocketed) {
+        keepTurn = true;
+        if (queenPocketed && myPocketed.length === 0) {
+          eventMsg = `${actor.displayName}${coveredQueenMsg.trim()}`;
+        } else {
+          eventMsg = `${actor.displayName} pocketed ${myPocketed.length} ${myColor} coin${myPocketed.length > 1 ? 's' : ''}${coveredQueenMsg}`;
+        }
+      } else {
+        keepTurn = false;
+        const oppPocketed = sim.pocketedThisShot.filter((c) => c.color !== myColor && c.color !== 'queen');
+        if (oppPocketed.length > 0) {
+          eventMsg = `${actor.displayName} sank opponent's coin${coveredQueenMsg}`;
+        } else if (coveredQueenMsg) {
+          eventMsg = `${actor.displayName}${coveredQueenMsg}`;
+        } else {
+          eventMsg = `${actor.displayName} missed`;
+        }
+      }
+    }
+
+    const wCount = d.coins.filter((c) => c.color === 'white' && c.pocketed).length;
+    const bCount = d.coins.filter((c) => c.color === 'black' && c.pocketed).length;
+    d.pocketedCounts = [wCount, bCount];
+
+    if (wCount >= 9 || bCount >= 9) {
+      if (d.queenPendingSeat !== null) {
+        returnOneCoinToCenter('queen');
+        d.queenPendingSeat = null;
+      }
+      const winnerSeat =
+        wCount >= 9 && bCount >= 9
+          ? d.queenOwner !== null
+            ? d.queenOwner
+            : actorSeat
+          : wCount >= 9
+            ? 0
+            : 1;
+      const winner = game.players[winnerSeat];
+      game.status = 'finished';
+      game.winnerUid = winner.uid;
+      game.winnerName = winner.displayName;
+      game.lastEvent = `${winner.displayName} cleared all 9 coins and won Carroms!`;
+      return true;
+    }
+
+    if (!keepTurn) {
+      game.turnIndex = actorSeat === 0 ? 1 : 0;
+    }
+    d.strikerX = findNearestFreeStrikerX(d.coins, 500, game.turnIndex);
+    game.lastEvent = eventMsg;
+    return true;
+  }
+
   return false;
 }
 
@@ -1664,6 +1859,104 @@ export function computeBotAction(game: PlatoGameState): Record<string, unknown> 
     const common = 'ETAOINSHRDLCUMWFGYPBVKJXQZ'.split('');
     const nextLetter = common.find((ch) => !d.guessed.includes(ch));
     return nextLetter ? { letter: nextLetter } : null;
+  }
+
+  if (game.gameId === 'carroms') {
+    const d = game.data as unknown as CarromData;
+    const seat = game.turnIndex;
+    const myColor: 'white' | 'black' = seat === 0 ? 'white' : 'black';
+    const sy = getBaselineY(seat);
+
+    const targets = d.coins.filter((c) => {
+      if (c.pocketed) return false;
+      if (d.queenPendingSeat === seat) return c.color === myColor;
+      return c.color === myColor || c.color === 'queen';
+    });
+    if (targets.length === 0) return null;
+
+    const strikerXs = [250, 320, 390, 450, 500, 550, 610, 680, 750].filter((x) =>
+      isStrikerSpotFree(d.coins, x, seat)
+    );
+    if (strikerXs.length === 0) {
+      strikerXs.push(findNearestFreeStrikerX(d.coins, 500, seat));
+    }
+
+    let bestShot: { strikerX: number; vx: number; vy: number; score: number } | null = null;
+
+    for (const target of targets) {
+      for (const pocket of CARROM_POCKETS) {
+        const pdx = pocket.x - target.x;
+        const pdy = pocket.y - target.y;
+        const pDist = Math.hypot(pdx, pdy);
+        if (pDist < 1) continue;
+        const pux = pdx / pDist;
+        const puy = pdy / pDist;
+
+        const ghostX = target.x - pux * (CARROM_COIN_RADIUS + CARROM_STRIKER_RADIUS);
+        const ghostY = target.y - puy * (CARROM_COIN_RADIUS + CARROM_STRIKER_RADIUS);
+
+        for (const sx of strikerXs) {
+          const sdx = ghostX - sx;
+          const sdy = ghostY - sy;
+          const sDist = Math.hypot(sdx, sdy);
+          if (sDist < 20) continue;
+          const sux = sdx / sDist;
+          const suy = sdy / sDist;
+
+          const dot = sux * pux + suy * puy;
+          if (dot < 0.35) continue;
+
+          let blockedCount = 0;
+          const blockRadiusSq1 = (CARROM_STRIKER_RADIUS + CARROM_COIN_RADIUS - 2) ** 2;
+          const blockRadiusSq2 = (CARROM_COIN_RADIUS * 2 - 2) ** 2;
+          for (const other of d.coins) {
+            if (other.pocketed || other.id === target.id) continue;
+            if (segmentMinDistSq(sx, sy, ghostX, ghostY, other.x, other.y) < blockRadiusSq1) {
+              blockedCount += 1;
+            }
+            if (segmentMinDistSq(target.x, target.y, pocket.x, pocket.y, other.x, other.y) < blockRadiusSq2) {
+              blockedCount += 1;
+            }
+          }
+
+          const queenBonus = target.color === 'queen' ? 14 : 0;
+          const score = dot * 100 + queenBonus - pDist * 0.06 - sDist * 0.03 - blockedCount * 95;
+          if (!bestShot || score > bestShot.score) {
+            const speed = Math.min(34, Math.max(20, 17 + (sDist + pDist) * 0.018));
+            const jitter = (Math.random() - 0.5) * 0.035;
+            const cosJ = Math.cos(jitter);
+            const sinJ = Math.sin(jitter);
+            bestShot = {
+              strikerX: sx,
+              vx: (sux * cosJ - suy * sinJ) * speed,
+              vy: (sux * sinJ + suy * cosJ) * speed,
+              score,
+            };
+          }
+        }
+      }
+    }
+
+    if (bestShot) {
+      return {
+        kind: 'shoot',
+        strikerX: bestShot.strikerX,
+        vx: Number(bestShot.vx.toFixed(2)),
+        vy: Number(bestShot.vy.toFixed(2)),
+      };
+    }
+
+    // Fallback: shoot directly toward the closest target coin
+    const sx = strikerXs[Math.floor(strikerXs.length / 2)] ?? 500;
+    const t = targets[0];
+    const ang = Math.atan2(t.y - sy, t.x - sx);
+    const clampedX = Math.max(CARROM_BASELINE_MIN_X, Math.min(CARROM_BASELINE_MAX_X, sx));
+    return {
+      kind: 'shoot',
+      strikerX: clampedX,
+      vx: Number((Math.cos(ang) * 28).toFixed(2)),
+      vy: Number((Math.sin(ang) * 28).toFixed(2)),
+    };
   }
 
   return null;

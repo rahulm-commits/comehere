@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { User, signInWithPopup } from 'firebase/auth';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { Camera, Check, Radio, Heart, MessageCircle, Sparkles, ArrowRight } from 'lucide-react';
 import {
   auth,
@@ -103,26 +103,31 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setAuthError('Please enter your display name and a username (at least 2 characters).');
       return;
     }
-    const clampedAge = Math.min(99, Math.max(18, Number(age) || 21));
+    const clampedAge = Math.round(Math.min(99, Math.max(18, Number(age) || 21)));
 
     setSaving(true);
     setAuthError(null);
 
     try {
       const privatePath = `usersPrivate/${firebaseUser.uid}`;
+      const privateRef = doc(db, 'usersPrivate', firebaseUser.uid);
       try {
-        await setDoc(doc(db, 'usersPrivate', firebaseUser.uid), {
-          uid: firebaseUser.uid,
-          email: firebaseUser.email || 'user@example.com',
-          coins: 5,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const existingPrivate = await getDoc(privateRef);
+        if (!existingPrivate.exists()) {
+          await setDoc(privateRef, {
+            uid: firebaseUser.uid,
+            email: (firebaseUser.email || 'user@example.com').slice(0, 254),
+            coins: 5,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, privatePath);
       }
 
       const publicPath = `publicProfiles/${firebaseUser.uid}`;
+      const publicRef = doc(db, 'publicProfiles', firebaseUser.uid);
       const newProfile: PublicProfile = {
         uid: firebaseUser.uid,
         displayName: cleanName,
@@ -140,11 +145,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       };
 
       try {
-        await setDoc(doc(db, 'publicProfiles', firebaseUser.uid), {
-          ...newProfile,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const existingPublic = await getDoc(publicRef);
+        if (!existingPublic.exists()) {
+          await setDoc(publicRef, {
+            ...newProfile,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, publicPath);
       }

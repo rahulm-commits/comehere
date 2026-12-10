@@ -69,3 +69,62 @@ export function playWinFx() {
     osc.stop(start + 0.24);
   });
 }
+
+export function playCarromHitFx(intensity = 0.7) {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const norm = Math.min(1, Math.max(0.15, intensity));
+  const now = ctx.currentTime;
+
+  // Crisp acrylic/hardwood strike transient
+  const clickOsc = ctx.createOscillator();
+  const clickGain = ctx.createGain();
+  clickOsc.type = 'triangle';
+  clickOsc.frequency.setValueAtTime(1380 + norm * 320, now);
+  clickOsc.frequency.exponentialRampToValueAtTime(340, now + 0.042);
+  clickGain.gain.setValueAtTime(norm * 0.11, now);
+  clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.048);
+  clickOsc.connect(clickGain);
+  clickGain.connect(ctx.destination);
+  clickOsc.start(now);
+  clickOsc.stop(now + 0.055);
+
+  // Warm wooden disc body resonance
+  const bodyOsc = ctx.createOscillator();
+  const bodyGain = ctx.createGain();
+  bodyOsc.type = 'sine';
+  bodyOsc.frequency.setValueAtTime(420, now);
+  bodyOsc.frequency.exponentialRampToValueAtTime(145, now + 0.055);
+  bodyGain.gain.setValueAtTime(norm * 0.08, now);
+  bodyGain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+  bodyOsc.connect(bodyGain);
+  bodyGain.connect(ctx.destination);
+  bodyOsc.start(now);
+  bodyOsc.stop(now + 0.065);
+}
+
+export function playCarromPocketFx() {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+
+  // Soft pocket rim drop + warm net thud
+  [
+    { freq: 260, endFreq: 135, delay: 0, dur: 0.09, vol: 0.08 },
+    { freq: 520, endFreq: 390, delay: 0.045, dur: 0.11, vol: 0.065 },
+  ].forEach((tone) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    const start = now + tone.delay;
+    osc.frequency.setValueAtTime(tone.freq, start);
+    osc.frequency.exponentialRampToValueAtTime(tone.endFreq, start + tone.dur);
+    gain.gain.setValueAtTime(tone.vol, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + tone.dur + 0.015);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + tone.dur + 0.02);
+  });
+}
+

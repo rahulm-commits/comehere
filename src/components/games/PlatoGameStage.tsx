@@ -22,6 +22,7 @@ import {
   LudoBoard,
   ReversiBoard,
 } from './PlatoBoardsCore';
+import { CarromBoard } from './CarromBoard';
 import {
   BankrollBoard,
   DotsBoard,
@@ -234,6 +235,8 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
   const renderBoard = () => {
     const props = { game, currentUid, onAction };
     switch (game.gameId) {
+      case 'carroms':
+        return <CarromBoard {...props} />;
       case 'ludo':
         return <LudoBoard {...props} />;
       case 'ocho':

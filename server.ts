@@ -169,6 +169,7 @@ function scheduleBotMoveIfNeeded(room: LiveRoom) {
   const activePlayer = room.game.players[room.game.turnIndex];
   if (!activePlayer || !activePlayer.isBot) return;
 
+  const botDelayMs = room.game.gameId === 'carroms' ? 1350 : 700;
   room.botTimer = setTimeout(() => {
     room.botTimer = null;
     if (liveRooms.get(room.id) !== room) return;
@@ -186,7 +187,7 @@ function scheduleBotMoveIfNeeded(room: LiveRoom) {
       }
       scheduleBotMoveIfNeeded(room);
     }
-  }, 700);
+  }, botDelayMs);
 }
 
 function leaveCurrentRoom(client: ConnectedClient) {
@@ -361,6 +362,7 @@ async function startServer() {
 
         if (initialGame) {
           const validGames: PlatoGameId[] = [
+            'carroms',
             'ludo',
             'ocho',
             'chess',
@@ -762,6 +764,7 @@ async function startServer() {
         if (!room) return;
         const gameId = String(msg.gameId || '') as PlatoGameId;
         const validGames: PlatoGameId[] = [
+          'carroms',
           'ludo',
           'ocho',
           'chess',

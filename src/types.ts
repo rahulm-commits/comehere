@@ -165,6 +165,7 @@ export interface LiveRoomInvite {
 }
 
 export type PlatoGameId =
+  | 'carroms'
   | 'ludo'
   | 'ocho'
   | 'chess'
