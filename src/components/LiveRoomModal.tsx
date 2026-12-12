@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDownCircle,
   ArrowLeft,
@@ -17,6 +18,7 @@ import {
   Minimize2,
   MonitorOff,
   MonitorUp,
+  PhoneOff,
   RefreshCw,
   Send,
   Settings,
@@ -30,6 +32,20 @@ import {
   X,
 } from 'lucide-react';
 import { acquireCameraStreamForFacing, CameraFacing } from '../lib/camera';
+import {
+  adoptOverlayHistory,
+  clearOverlayHistoryOnUnmount,
+  ensureOverlayHistoryActivated,
+  isOverlayHistoryActive,
+  popOverlayHistoryIfActive,
+  pushOverlayHistory,
+} from '../lib/callHistory';
+import {
+  clearOngoingCallNotification,
+  requestCallNotificationPermission,
+  showOngoingCallNotification,
+  syncCallMediaSession,
+} from '../lib/callNotification';
 import { createLensPipeline, LENS_OPTIONS, LensId, LensPipeline } from '../lib/videoLenses';
 import {
   FloatingReaction,
@@ -52,6 +68,7 @@ interface LiveRoomModalProps {
   room: LiveRoomInfo;
   currentUser: PublicProfile;
   expandNonce?: number;
+  callBarHost?: HTMLElement | null;
   chatMessages: RoomChatMessage[];
   floatingReactions: FloatingReaction[];
   roomGame: PlatoGameState | null;
@@ -188,6 +205,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   room,
   currentUser,
   expandNonce,
+  callBarHost,
   chatMessages,
   floatingReactions,
   roomGame,
@@ -261,7 +279,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   roomRef.current = room;
   const minimizedRef = useRef(false);
   minimizedRef.current = minimized;
-  const historyPushedRef = useRef(false);
+  const notifRequestedRef = useRef(false);
   const miniCardRef = useRef<HTMLDivElement | null>(null);
   const miniDragRef = useRef<{
     startX: number;
@@ -295,45 +313,84 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
   useEffect(() => {
     if (expandNonce) {
+      minimizedRef.current = false;
+      pushOverlayHistory('live', room.id);
       setMinimized(false);
     }
-  }, [expandNonce]);
+  }, [expandNonce, room.id]);
 
   useEffect(() => {
-    if (!minimized && !historyPushedRef.current) {
-      window.history.pushState({ knectLivePiP: room.id }, '');
-      historyPushedRef.current = true;
+    if (!minimized) {
+      adoptOverlayHistory('live', 'pending_live', room.id);
     }
   }, [minimized, room.id]);
 
   useEffect(() => {
-    const onPopState = () => {
-      if (!minimizedRef.current) {
-        historyPushedRef.current = false;
+    const handleBackNavigation = () => {
+      if (!minimizedRef.current && !isOverlayHistoryActive(room.id)) {
+        minimizedRef.current = true;
         setSettingsOpen(false);
         setMinimized(true);
       }
     };
-    window.addEventListener('popstate', onPopState);
+    window.addEventListener('popstate', handleBackNavigation);
+    window.addEventListener('hashchange', handleBackNavigation);
     return () => {
-      window.removeEventListener('popstate', onPopState);
-      if (historyPushedRef.current) {
-        historyPushedRef.current = false;
-        window.history.replaceState(null, '');
+      window.removeEventListener('popstate', handleBackNavigation);
+      window.removeEventListener('hashchange', handleBackNavigation);
+      clearOverlayHistoryOnUnmount(room.id);
+    };
+  }, [room.id]);
+
+  useEffect(() => {
+    syncCallMediaSession({
+      active: true,
+      peerName: room.title,
+      peerPhoto: currentUser.photoUrl,
+      mode: 'video',
+    });
+    return () => {
+      void clearOngoingCallNotification();
+      syncCallMediaSession({
+        active: false,
+        peerName: '',
+        mode: 'video',
+      });
+    };
+  }, [room.id, room.title, currentUser.photoUrl]);
+
+  useEffect(() => {
+    const syncNotif = () => {
+      if (minimized || document.hidden) {
+        void showOngoingCallNotification({
+          peerName: room.title,
+          mode: 'video',
+          statusLabel: `${room.participants.length} in call`,
+          onRestore: expandFromMini,
+        });
+      } else {
+        void clearOngoingCallNotification();
       }
     };
-  }, []);
+    syncNotif();
+    document.addEventListener('visibilitychange', syncNotif);
+    return () => document.removeEventListener('visibilitychange', syncNotif);
+  }, [minimized, room.title, room.participants.length]);
 
   const minimizeToFloating = () => {
-    setSettingsOpen(false);
-    setMinimized(true);
-    if (historyPushedRef.current) {
-      historyPushedRef.current = false;
-      window.history.back();
+    if (!notifRequestedRef.current) {
+      notifRequestedRef.current = true;
+      void requestCallNotificationPermission();
     }
+    setSettingsOpen(false);
+    minimizedRef.current = true;
+    setMinimized(true);
+    popOverlayHistoryIfActive(room.id);
   };
 
   const expandFromMini = () => {
+    minimizedRef.current = false;
+    pushOverlayHistory('live', room.id);
     setMinimized(false);
   };
 
@@ -1267,8 +1324,80 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     }
   };
 
+  const liveNotificationBar =
+    minimized && callBarHost
+      ? createPortal(
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={expandFromMini}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                expandFromMini();
+              }
+            }}
+            aria-label={`Return to live call ${room.title}`}
+            className="w-full h-11 px-3 sm:px-5 bg-gradient-to-r from-[#0C2B22] via-[#10382C] to-[#0C2B22] border-b border-emerald-400/35 text-white flex items-center justify-between gap-2 shadow-lg cursor-pointer select-none"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400" />
+              </span>
+              <span className="text-xs sm:text-sm font-bold truncate">{room.title}</span>
+              <span className="font-mono-tabular text-[11px] font-semibold text-emerald-200 shrink-0">
+                {room.participants.length} live
+              </span>
+              <span className="hidden md:inline text-[11px] text-emerald-200/75 truncate">
+                · Tap to return
+              </span>
+            </div>
+
+            <div
+              className="flex items-center gap-1.5 shrink-0"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {isOnStage && (
+                <button
+                  type="button"
+                  onClick={() => void toggleMic()}
+                  aria-label={micOn ? 'Mute mic' : 'Unmute mic'}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
+                    micOn
+                      ? 'bg-white/15 hover:bg-white/25 text-white'
+                      : 'bg-rose-600 text-white'
+                  }`}
+                >
+                  {micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={expandFromMini}
+                aria-label="Return to live call"
+                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmMiniCloseOpen(true)}
+                aria-label={isHost ? 'End live' : 'Leave live'}
+                className="h-8 px-2.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs flex items-center gap-1 cursor-pointer"
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{isHost ? 'End' : 'Leave'}</span>
+              </button>
+            </div>
+          </div>,
+          callBarHost
+        )
+      : null;
+
   return (
     <>
+      {liveNotificationBar}
       {/* Keep ALL remote stage participants' audio unconditionally mounted even when minimized */}
       {stageParticipants
         .filter((p) => p.uid !== currentUser.uid)
@@ -1377,6 +1506,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         </div>
       ) : (
         <div
+          onPointerDownCapture={() => ensureOverlayHistoryActivated('live', room.id)}
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
           onPointerDown={handlePointerDown}

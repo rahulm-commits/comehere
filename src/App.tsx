@@ -55,6 +55,8 @@ import {
   handleFirestoreError,
   OperationType,
 } from './lib/firebase';
+import { pushOverlayHistory } from './lib/callHistory';
+import { requestCallNotificationPermission } from './lib/callNotification';
 import {
   checkUserIsAdmin,
   submitModerationReport,
@@ -134,6 +136,8 @@ function MainApp() {
     direction: 'outgoing' | 'incoming';
     status: 'ringing' | 'active';
   } | null>(null);
+  const [callMinimized, setCallMinimized] = useState(false);
+  const [callBarHost, setCallBarHost] = useState<HTMLDivElement | null>(null);
 
   const roomRtcHandlersRef = useRef<{
     onPeerJoined?: (roomId: string, peerUid: string) => void;
@@ -221,6 +225,7 @@ function MainApp() {
         isDiscoverable: true,
         isBoosted: false,
       };
+      setCallMinimized(false);
       setDirectCall({
         callId: invite.callId,
         peer,
@@ -238,13 +243,25 @@ function MainApp() {
       pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
         (s) => s.callId !== callId
       );
-      setDirectCall((prev) => (prev && prev.callId === callId ? null : prev));
+      setDirectCall((prev) => {
+        if (prev && prev.callId === callId) {
+          setCallMinimized(false);
+          return null;
+        }
+        return prev;
+      });
     },
     onCallEnded: (_fromUid, callId) => {
       pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
         (s) => s.callId !== callId
       );
-      setDirectCall((prev) => (prev && prev.callId === callId ? null : prev));
+      setDirectCall((prev) => {
+        if (prev && prev.callId === callId) {
+          setCallMinimized(false);
+          return null;
+        }
+        return prev;
+      });
     },
   });
 
@@ -978,6 +995,9 @@ function MainApp() {
 
   const handleStartDirectCall = (peer: PublicProfile, mode: 'video' | 'audio') => {
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    pushOverlayHistory('call', callId);
+    void requestCallNotificationPermission();
+    setCallMinimized(false);
     setDirectCall({
       callId,
       peer,
@@ -1055,20 +1075,27 @@ function MainApp() {
         activeLiveCount={socket.liveRooms.length}
       />
 
-      <div className="flex-1 flex flex-col min-w-0 min-h-screen">
-        <TopBar
-          activeTab={activeTab}
-          coins={coins}
-          profile={profile}
-          isAdmin={isAdmin}
-          onOpenAdmin={() => setAdminOpen(true)}
-          onOpenFilter={() => {
-            if (activeTab === 'swipe') setSwipeFilterOpen(true);
-          }}
-          onOpenSearch={() => setSearchOpen(true)}
-          onOpenCoins={() => setCoinsOpen(true)}
-          onOpenProfile={() => setProfileOpen(true)}
-        />
+      <div
+        className={`flex-1 flex flex-col min-w-0 ${
+          activeTab === 'chat' ? 'h-[100dvh] overflow-hidden' : 'min-h-screen'
+        }`}
+      >
+        <div className="sticky top-0 z-30 shrink-0">
+          <div ref={setCallBarHost} />
+          <TopBar
+            activeTab={activeTab}
+            coins={coins}
+            profile={profile}
+            isAdmin={isAdmin}
+            onOpenAdmin={() => setAdminOpen(true)}
+            onOpenFilter={() => {
+              if (activeTab === 'swipe') setSwipeFilterOpen(true);
+            }}
+            onOpenSearch={() => setSearchOpen(true)}
+            onOpenCoins={() => setCoinsOpen(true)}
+            onOpenProfile={() => setProfileOpen(true)}
+          />
+        </div>
 
         {!installBannerDismissed && (
           <PWAInstallButton
@@ -1163,6 +1190,8 @@ function MainApp() {
             liveRooms={socket.liveRooms}
             friendsProfiles={friendsProfiles}
             onStartLive={(opts) => {
+              pushOverlayHistory('live', 'pending_live');
+              void requestCallNotificationPermission();
               socket.createRoom({
                 title: opts.title,
                 mode: 'video',
@@ -1175,6 +1204,8 @@ function MainApp() {
               });
             }}
             onJoinLive={(room: LiveRoomInfo) => {
+              pushOverlayHistory('live', room.id);
+              void requestCallNotificationPermission();
               if (socket.activeRoom?.id === room.id) {
                 setLiveExpandNonce((n) => n + 1);
               } else {
@@ -1186,6 +1217,7 @@ function MainApp() {
                 socket.startRoomGame(gameId);
                 setLiveExpandNonce((n) => n + 1);
               } else {
+                pushOverlayHistory('live', 'pending_live');
                 const meta = getPlatoGameMeta(gameId);
                 socket.createRoom({
                   title: `${meta.name} · Live`,
@@ -1418,6 +1450,8 @@ function MainApp() {
               onClick={() => {
                 const targetId = liveInviteBanner.roomId;
                 const accessCode = liveInviteBanner.accessCode;
+                pushOverlayHistory('live', targetId);
+                void requestCallNotificationPermission();
                 setLiveInviteBanner(null);
                 socket.joinRoom(targetId, accessCode);
               }}
@@ -1443,6 +1477,7 @@ function MainApp() {
           room={socket.activeRoom}
           currentUser={profile}
           expandNonce={liveExpandNonce}
+          callBarHost={callBarHost}
           chatMessages={socket.roomChat}
           floatingReactions={socket.floatingReactions}
           roomGame={socket.roomGame}
@@ -1513,14 +1548,19 @@ function MainApp() {
       {/* Direct 1-on-1 Call Modal */}
       {directCall && (
         <DirectCallModal
+          key={directCall.callId}
           currentUser={profile}
           callState={directCall}
+          minimized={callMinimized}
+          onMinimizedChange={setCallMinimized}
+          callBarHost={callBarHost}
           onAcceptIncoming={(invite) => {
             socket.sendCallEvent('call:accept', invite.fromUid, invite.callId, invite.mode);
             setDirectCall((prev) => (prev ? { ...prev, status: 'active' } : null));
           }}
           onDeclineIncoming={(invite) => {
             socket.sendCallEvent('call:decline', invite.fromUid, invite.callId);
+            setCallMinimized(false);
             setDirectCall(null);
           }}
           onEndCall={() => {
@@ -1528,6 +1568,7 @@ function MainApp() {
               (s) => s.callId !== directCall.callId
             );
             socket.sendCallEvent('call:end', directCall.peer.uid, directCall.callId);
+            setCallMinimized(false);
             setDirectCall(null);
           }}
           onSendRtcSignal={socket.sendRtcSignal}
@@ -1599,6 +1640,8 @@ function MainApp() {
           onClose={() => setSearchOpen(false)}
           onAddFriend={handleSendFriendRequest}
           onJoinRoom={(room) => {
+            pushOverlayHistory('live', room.id);
+            void requestCallNotificationPermission();
             if (socket.activeRoom?.id === room.id) {
               setLiveExpandNonce((n) => n + 1);
             } else {

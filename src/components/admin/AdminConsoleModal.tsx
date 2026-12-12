@@ -1255,14 +1255,21 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                             </span>{' '}
                             · {formatFirestoreTs(msg.createdAt)}
                           </p>
-                          {msg.mediaUrl && (
-                            <img
-                              src={msg.mediaUrl}
-                              alt="Shared attachment"
-                              referrerPolicy="no-referrer"
-                              className="max-h-36 rounded object-cover"
-                            />
-                          )}
+                          {msg.mediaUrl &&
+                            (msg.mediaUrl.startsWith('data:audio/') ? (
+                              <audio
+                                controls
+                                src={msg.mediaUrl}
+                                className="w-full max-w-xs h-9"
+                              />
+                            ) : (
+                              <img
+                                src={msg.mediaUrl}
+                                alt="Shared attachment"
+                                referrerPolicy="no-referrer"
+                                className="max-h-36 rounded object-cover"
+                              />
+                            ))}
                           {msg.text && (
                             <p className="text-xs text-zinc-100 break-words">{msg.text}</p>
                           )}
