@@ -1,4 +1,4 @@
-export type TabId = 'swipe' | 'chat' | 'reactions' | 'friends' | 'carrom' | 'live';
+export type TabId = 'swipe' | 'chat' | 'reactions' | 'friends' | 'live';
 
 export type SocialPlatform = 'instagram' | 'snapchat' | 'none';
 

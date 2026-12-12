@@ -20,7 +20,6 @@ const TAB_TITLES: Record<TabId, string> = {
   chat: 'Chat',
   reactions: 'Reactions',
   friends: 'Friends',
-  carrom: 'Carrom',
   live: 'Live',
 };
 

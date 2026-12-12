@@ -8,6 +8,12 @@
     --font-mono: 'JetBrains Mono', monospace;
   }
 
+  html,
+  body {
+    overscroll-behavior: none;
+    overscroll-behavior-x: none;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: #0b0c10;

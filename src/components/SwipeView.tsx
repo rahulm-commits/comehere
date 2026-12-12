@@ -47,6 +47,12 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
   const [feedbackToast, setFeedbackToast] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [exitAnim, setExitAnim] = useState<{
+    uid: string;
+    direction: 'left' | 'right';
+  } | null>(null);
+  const [locallyDismissedUids, setLocallyDismissedUids] = useState<Set<string>>(() => new Set());
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gestureRef = useRef<{
     pointerId: number;
     startX: number;
@@ -61,6 +67,7 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
   } | null>(null);
 
   const filteredProfiles = profiles.filter((p) => {
+    if (locallyDismissedUids.has(p.uid)) return false;
     if (p.age < minAge || p.age > maxAge) return false;
     if (interestFilter.trim()) {
       const q = interestFilter.trim().toLowerCase();
@@ -73,12 +80,30 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
   });
 
   const current = filteredProfiles[0] || null;
+  const nextProfile = filteredProfiles[1] || null;
   const currentPhotos = current
     ? current.photos.length > 0
       ? current.photos
       : [current.photoUrl]
     : [];
   const activePhoto = currentPhotos[photoIndex % Math.max(1, currentPhotos.length)] || '';
+  const nextPhoto = nextProfile
+    ? nextProfile.photos[0] || nextProfile.photoUrl
+    : '';
+
+  useEffect(() => {
+    setLocallyDismissedUids((prev) => {
+      if (prev.size === 0) return prev;
+      const present = new Set(profiles.map((p) => p.uid));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((uid) => {
+        if (present.has(uid)) next.add(uid);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [profiles]);
 
   useEffect(() => {
     setPhotoIndex(0);
@@ -89,12 +114,18 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
   }, [current?.uid]);
 
   useEffect(() => {
+    return () => {
+      if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (!current) return;
+      if (!current || exitAnim) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      if (e.key === 'ArrowLeft') void handlePass();
-      if (e.key === 'ArrowRight') void handleLike();
+      if (e.key === 'ArrowLeft') triggerSwipeExit('left');
+      if (e.key === 'ArrowRight') triggerSwipeExit('right');
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
@@ -105,15 +136,37 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
     setTimeout(() => setFeedbackToast(null), 2200);
   };
 
-  const handlePass = async () => {
-    if (!current) return;
-    await onSwipePass(current);
+  const triggerSwipeExit = (direction: 'left' | 'right') => {
+    if (!current || exitAnim) return;
+    const target = current;
+    gestureRef.current = null;
+    setIsDragging(false);
+    setDragOffset(0);
+    setExitAnim({ uid: target.uid, direction });
+
+    if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
+    exitTimerRef.current = setTimeout(() => {
+      setLocallyDismissedUids((prev) => {
+        const next = new Set(prev);
+        next.add(target.uid);
+        return next;
+      });
+      setExitAnim(null);
+      if (direction === 'right') {
+        void onSwipeLike(target);
+        showToast(`Added ${target.displayName}`);
+      } else {
+        void onSwipePass(target);
+      }
+    }, 310);
   };
 
-  const handleLike = async () => {
-    if (!current) return;
-    await onSwipeLike(current);
-    showToast(`Added ${current.displayName}`);
+  const handlePass = () => {
+    triggerSwipeExit('left');
+  };
+
+  const handleLike = () => {
+    triggerSwipeExit('right');
   };
 
   const handleQuickReaction = async (kind: ReactionKind, msg: string, emoji: string) => {
@@ -140,8 +193,40 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
     await handleQuickReaction('message', clean, '💬');
   };
 
+  const isExitingCurrent = Boolean(current && exitAnim?.uid === current.uid);
+  const exitDir = isExitingCurrent ? exitAnim?.direction : null;
+  const dragProgress = exitDir ? 1 : Math.min(1, Math.abs(dragOffset) / 170);
+
+  const cardStyle: React.CSSProperties =
+    exitDir === 'right'
+      ? {
+          transform: 'translate3d(135%, -14px, 0) rotate(18deg)',
+          opacity: 0.95,
+          transition: 'transform 310ms cubic-bezier(0.22, 1, 0.36, 1), opacity 310ms ease-out',
+        }
+      : exitDir === 'left'
+        ? {
+            transform: 'translate3d(-115%, 24px, 0) rotate(-14deg) scale(0.84)',
+            opacity: 0,
+            transition:
+              'transform 310ms cubic-bezier(0.22, 1, 0.36, 1), opacity 270ms ease-out',
+          }
+        : {
+            transform: `translate3d(${dragOffset}px, ${Math.abs(dragOffset) * -0.04}px, 0) rotate(${dragOffset * 0.045}deg) scale(${
+              dragOffset < 0 ? Math.max(0.92, 1 - Math.abs(dragOffset) / 2200) : 1
+            })`,
+            opacity: dragOffset < 0 ? Math.max(0.42, 1 - Math.abs(dragOffset) / 360) : 1,
+            transition: isDragging
+              ? 'none'
+              : 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1), opacity 240ms ease-out',
+          };
+
+  const showStamp = isExitingCurrent || Math.abs(dragOffset) > 35;
+  const isRightStamp = exitDir ? exitDir === 'right' : dragOffset > 0;
+  const stampOpacity = exitDir ? 1 : Math.min(1, Math.max(0, (Math.abs(dragOffset) - 35) / 85));
+
   return (
-    <div className="flex-1 flex flex-col items-center justify-center px-3 sm:px-6 py-4 pb-24 lg:pb-8 relative">
+    <div className="flex-1 flex flex-col items-center justify-center px-3 sm:px-6 py-4 pb-24 lg:pb-8 relative overflow-x-hidden">
       {feedbackToast && (
         <div className="fixed top-18 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-white text-zinc-950 font-semibold text-sm shadow-xl">
           {feedbackToast}
@@ -162,7 +247,10 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
           <div className="flex items-center justify-center gap-3 pt-2">
             <button
               type="button"
-              onClick={onResetPasses}
+              onClick={() => {
+                setLocallyDismissedUids(new Set());
+                onResetPasses();
+              }}
               className="min-h-[44px] px-5 rounded-full bg-white text-zinc-950 font-semibold text-sm flex items-center gap-2 hover:bg-zinc-200 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
@@ -172,120 +260,156 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
         </div>
       ) : (
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-center justify-center">
-          {/* Primary Swipe Card */}
+          {/* Primary Swipe Card Stack */}
           <div className="lg:col-span-7 flex flex-col items-center">
-            <div
-              onPointerDown={(e) => {
-                if (e.button !== 0 && e.pointerType === 'mouse') return;
-                const el = e.target as HTMLElement | null;
-                if (el?.closest('button, input, textarea, a, form')) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                gestureRef.current = {
-                  pointerId: e.pointerId,
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  lastX: e.clientX,
-                  rectLeft: rect.left,
-                  rectTop: rect.top,
-                  rectWidth: rect.width,
-                  rectHeight: rect.height,
-                  lockedHorizontal: false,
-                  maxMove: 0,
-                };
-                try {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                } catch {
-                  // ignore unsupported pointer capture
-                }
-              }}
-              onPointerMove={(e) => {
-                const g = gestureRef.current;
-                if (!g || g.pointerId !== e.pointerId) return;
-                const dx = e.clientX - g.startX;
-                const dy = e.clientY - g.startY;
-                g.lastX = e.clientX;
-                g.maxMove = Math.max(g.maxMove, Math.hypot(dx, dy));
+            <div className="relative w-full max-w-[430px] h-[calc(100dvh-13.5rem)] min-h-[470px] max-h-[690px]">
+              {/* Next Profile Preview Card Underneath */}
+              {nextProfile && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    transform: `scale(${0.94 + dragProgress * 0.06}) translateY(${(1 - dragProgress) * 10}px)`,
+                    opacity: 0.65 + dragProgress * 0.35,
+                    transition: isDragging
+                      ? 'none'
+                      : 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 300ms ease-out',
+                  }}
+                  className="pointer-events-none absolute inset-0 rounded-[28px] overflow-hidden bg-[#161820] border border-white/10 shadow-xl"
+                >
+                  <img
+                    src={nextPhoto}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    draggable={false}
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/50 to-transparent pt-20 pb-5 px-4">
+                    <h2 className="font-display text-3xl font-bold text-white tracking-tight">
+                      {nextProfile.displayName}{' '}
+                      <span className="font-normal text-white/90">{nextProfile.age}</span>
+                    </h2>
+                  </div>
+                </div>
+              )}
 
-                if (!g.lockedHorizontal) {
-                  if (Math.abs(dx) > 10 && Math.abs(dx) >= Math.abs(dy) * 0.8) {
-                    g.lockedHorizontal = true;
-                    setIsDragging(true);
-                  } else if (Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx) * 1.4) {
-                    gestureRef.current = null;
-                    setIsDragging(false);
-                    setDragOffset(0);
-                    return;
-                  }
-                }
-
-                if (g.lockedHorizontal) {
-                  setDragOffset(dx);
-                }
-              }}
-              onPointerUp={(e) => {
-                const g = gestureRef.current;
-                if (!g || g.pointerId !== e.pointerId) return;
-                gestureRef.current = null;
-                if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+              {/* Active Interactive Card */}
+              <div
+                key={current.uid}
+                onPointerDown={(e) => {
+                  if (exitAnim) return;
+                  if (e.button !== 0 && e.pointerType === 'mouse') return;
+                  const el = e.target as HTMLElement | null;
+                  if (el?.closest('button, input, textarea, a, form')) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  gestureRef.current = {
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    lastX: e.clientX,
+                    rectLeft: rect.left,
+                    rectTop: rect.top,
+                    rectWidth: rect.width,
+                    rectHeight: rect.height,
+                    lockedHorizontal: false,
+                    maxMove: 0,
+                  };
                   try {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
+                    e.currentTarget.setPointerCapture(e.pointerId);
                   } catch {
-                    // ignore
+                    // ignore unsupported pointer capture
                   }
-                }
+                }}
+                onPointerMove={(e) => {
+                  const g = gestureRef.current;
+                  if (!g || g.pointerId !== e.pointerId) return;
+                  const dx = e.clientX - g.startX;
+                  const dy = e.clientY - g.startY;
+                  g.lastX = e.clientX;
+                  g.maxMove = Math.max(g.maxMove, Math.hypot(dx, dy));
 
-                const finalDx = e.clientX - g.startX;
-                setIsDragging(false);
-                setDragOffset(0);
-
-                if (g.lockedHorizontal) {
-                  if (finalDx > 85) void handleLike();
-                  else if (finalDx < -85) void handlePass();
-                  return;
-                }
-
-                if (g.maxMove < 10 && currentPhotos.length > 1) {
-                  const relY = e.clientY - g.rectTop;
-                  const relX = e.clientX - g.rectLeft;
-                  if (relY < g.rectHeight * 0.68) {
-                    if (relX < g.rectWidth * 0.5) {
-                      setPhotoIndex(
-                        (prev) => (prev - 1 + currentPhotos.length) % currentPhotos.length
-                      );
-                    } else {
-                      setPhotoIndex((prev) => (prev + 1) % currentPhotos.length);
+                  if (!g.lockedHorizontal) {
+                    if (Math.abs(dx) > 10 && Math.abs(dx) >= Math.abs(dy) * 0.8) {
+                      g.lockedHorizontal = true;
+                      setIsDragging(true);
+                    } else if (Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+                      gestureRef.current = null;
+                      setIsDragging(false);
+                      setDragOffset(0);
+                      return;
                     }
                   }
-                }
-              }}
-              onPointerCancel={(e) => {
-                const g = gestureRef.current;
-                if (g && g.pointerId === e.pointerId) {
-                  const finalDx = g.lastX - g.startX;
-                  const wasLocked = g.lockedHorizontal;
-                  gestureRef.current = null;
-                  setIsDragging(false);
-                  setDragOffset(0);
-                  if (wasLocked) {
-                    if (finalDx > 85) void handleLike();
-                    else if (finalDx < -85) void handlePass();
+
+                  if (g.lockedHorizontal) {
+                    setDragOffset(dx);
                   }
-                }
-              }}
-              style={{
-                transform: `translateX(${dragOffset}px) rotate(${dragOffset * 0.03}deg)`,
-              }}
-              className={`relative w-full max-w-[430px] h-[calc(100dvh-13.5rem)] min-h-[470px] max-h-[690px] rounded-[28px] overflow-hidden bg-[#161820] border border-white/10 shadow-2xl select-none touch-none ${
-                isDragging ? '' : 'transition-transform duration-200 ease-out'
-              }`}
-            >
-              <img
-                src={activePhoto}
-                alt={current.displayName}
-                referrerPolicy="no-referrer"
-                draggable={false}
-                className="w-full h-full object-cover pointer-events-none"
-              />
+                }}
+                onPointerUp={(e) => {
+                  const g = gestureRef.current;
+                  if (!g || g.pointerId !== e.pointerId) return;
+                  gestureRef.current = null;
+                  if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                    try {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                  }
+
+                  const finalDx = e.clientX - g.startX;
+                  setIsDragging(false);
+
+                  if (g.lockedHorizontal) {
+                    if (finalDx > 80) {
+                      handleLike();
+                    } else if (finalDx < -80) {
+                      handlePass();
+                    } else {
+                      setDragOffset(0);
+                    }
+                    return;
+                  }
+
+                  setDragOffset(0);
+                  if (g.maxMove < 10 && currentPhotos.length > 1) {
+                    const relY = e.clientY - g.rectTop;
+                    const relX = e.clientX - g.rectLeft;
+                    if (relY < g.rectHeight * 0.68) {
+                      if (relX < g.rectWidth * 0.5) {
+                        setPhotoIndex(
+                          (prev) => (prev - 1 + currentPhotos.length) % currentPhotos.length
+                        );
+                      } else {
+                        setPhotoIndex((prev) => (prev + 1) % currentPhotos.length);
+                      }
+                    }
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  const g = gestureRef.current;
+                  if (g && g.pointerId === e.pointerId) {
+                    const finalDx = g.lastX - g.startX;
+                    const wasLocked = g.lockedHorizontal;
+                    gestureRef.current = null;
+                    setIsDragging(false);
+                    if (wasLocked) {
+                      if (finalDx > 80) handleLike();
+                      else if (finalDx < -80) handlePass();
+                      else setDragOffset(0);
+                    } else {
+                      setDragOffset(0);
+                    }
+                  }
+                }}
+                style={cardStyle}
+                className="relative w-full h-full rounded-[28px] overflow-hidden bg-[#161820] border border-white/10 shadow-2xl select-none touch-none will-change-transform"
+              >
+                <img
+                  src={activePhoto}
+                  alt={current.displayName}
+                  referrerPolicy="no-referrer"
+                  draggable={false}
+                  className="w-full h-full object-cover pointer-events-none"
+                />
 
               {/* Multi-photo Story Progress Bars */}
               <div className="absolute top-3 left-3 right-3 z-20 flex items-center gap-1.5">
@@ -315,15 +439,16 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
               </button>
 
               {/* Swipe Direction Visual Indicator */}
-              {Math.abs(dragOffset) > 45 && (
+              {showStamp && (
                 <div
-                  className={`absolute top-16 z-20 px-4 py-1.5 rounded-xl border-2 font-display font-bold text-lg tracking-wide ${
-                    dragOffset > 0
-                      ? 'left-5 border-emerald-400 text-emerald-300 bg-black/50'
-                      : 'right-5 border-rose-400 text-rose-300 bg-black/50'
+                  style={{ opacity: stampOpacity }}
+                  className={`absolute top-16 z-20 px-4 py-1.5 rounded-xl border-2 font-display font-bold text-lg tracking-wide shadow-lg ${
+                    isRightStamp
+                      ? 'left-5 border-emerald-400 text-emerald-300 bg-black/55 -rotate-6'
+                      : 'right-5 border-rose-400 text-rose-300 bg-black/55 rotate-6'
                   }`}
                 >
-                  {dragOffset > 0 ? 'ADD' : 'PASS'}
+                  {isRightStamp ? 'ADD' : 'PASS'}
                 </div>
               )}
 
@@ -453,14 +578,16 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                 </div>
               )}
             </div>
+            </div>
 
             {/* Pass / Add Controls */}
             <div className="flex items-center justify-center gap-5 pt-4">
               <button
                 type="button"
-                onClick={() => void handlePass()}
+                disabled={Boolean(exitAnim)}
+                onClick={handlePass}
                 aria-label="Pass"
-                className="w-14 h-14 rounded-full bg-[#191B23] hover:bg-[#252834] border border-white/10 text-zinc-200 flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+                className="w-14 h-14 rounded-full bg-[#191B23] hover:bg-[#252834] border border-white/10 text-zinc-200 flex items-center justify-center transition-transform active:scale-95 disabled:opacity-50 cursor-pointer"
               >
                 <X className="w-6 h-6" />
               </button>
@@ -469,16 +596,17 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                 onClick={() =>
                   void handleQuickReaction('message', 'Wanna be friends?', '👋')
                 }
-                disabled={sendingReaction}
-                className="min-h-[48px] px-5 rounded-full bg-[#191B23] hover:bg-[#252834] border border-white/10 text-zinc-100 text-sm font-semibold flex items-center gap-2 transition-transform active:scale-95 cursor-pointer whitespace-nowrap"
+                disabled={sendingReaction || Boolean(exitAnim)}
+                className="min-h-[48px] px-5 rounded-full bg-[#191B23] hover:bg-[#252834] border border-white/10 text-zinc-100 text-sm font-semibold flex items-center gap-2 transition-transform active:scale-95 disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 <span>Wave</span>
               </button>
               <button
                 type="button"
-                onClick={() => void handleLike()}
+                disabled={Boolean(exitAnim)}
+                onClick={handleLike}
                 aria-label="Add friend"
-                className="w-14 h-14 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
+                className="w-14 h-14 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 flex items-center justify-center shadow-lg transition-transform active:scale-95 disabled:opacity-50 cursor-pointer"
               >
                 <Heart className="w-6 h-6 fill-zinc-950" />
               </button>

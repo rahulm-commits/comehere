@@ -1,17 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUp,
+  ChevronLeft,
+  ChevronUp,
   Flag,
   Image as ImageIcon,
+  Lock,
   Mic,
   Pause,
   Phone,
   Play,
   Send,
   Sparkles,
-  Square,
   Trash2,
   Video,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -39,6 +43,9 @@ import {
 
 const MAX_VOICE_SECONDS = 60;
 const MAX_MEDIA_DATAURL_CHARS = 340000;
+const WAVEFORM_BAR_COUNT = 28;
+const CANCEL_DRAG_THRESHOLD_PX = -72;
+const LOCK_DRAG_THRESHOLD_PX = -48;
 
 function formatClock(totalSeconds: number): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '0:00';
@@ -84,17 +91,146 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+function fallbackPeaksFromSeed(seedStr: string, count = WAVEFORM_BAR_COUNT): number[] {
+  let hash = 2166136261;
+  for (let i = 0; i < Math.min(seedStr.length, 160); i++) {
+    hash ^= seedStr.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const peaks: number[] = [];
+  for (let i = 0; i < count; i++) {
+    hash ^= (i + 1) * 31;
+    hash = Math.imul(hash, 16777619);
+    const val = ((hash >>> 0) % 72) + 20;
+    peaks.push(val / 100);
+  }
+  return peaks;
+}
+
+function downsampleLevels(samples: number[], count = WAVEFORM_BAR_COUNT): number[] {
+  if (samples.length === 0) {
+    return Array.from({ length: count }, (_, idx) => 0.25 + ((idx * 7) % 5) * 0.12);
+  }
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const start = Math.floor((i / count) * samples.length);
+    const end = Math.max(start + 1, Math.floor(((i + 1) / count) * samples.length));
+    let sum = 0;
+    for (let j = start; j < end && j < samples.length; j++) {
+      sum += samples[j];
+    }
+    const avg = sum / Math.max(1, end - start);
+    out.push(Math.min(1, Math.max(0.16, avg)));
+  }
+  return out;
+}
+
+interface DecodedWaveform {
+  peaks: number[];
+  duration: number;
+}
+
+const decodedWaveformCache = new Map<string, DecodedWaveform>();
+let sharedDecodeCtx: AudioContext | null = null;
+
+function getSharedDecodeContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedDecodeCtx && sharedDecodeCtx.state !== 'closed') return sharedDecodeCtx;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    sharedDecodeCtx = new Ctor();
+    return sharedDecodeCtx;
+  } catch {
+    return null;
+  }
+}
+
+async function decodeWaveformFromDataUrl(src: string): Promise<DecodedWaveform | null> {
+  const cached = decodedWaveformCache.get(src);
+  if (cached) return cached;
+
+  const ctx = getSharedDecodeContext();
+  if (!ctx) return null;
+
+  try {
+    const commaIdx = src.indexOf(',');
+    if (commaIdx === -1) return null;
+    const base64 = src.slice(commaIdx + 1);
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+    const channel = buffer.getChannelData(0);
+    const peaks: number[] = [];
+    const blockSize = Math.max(1, Math.floor(channel.length / WAVEFORM_BAR_COUNT));
+    let maxPeak = 0.01;
+
+    for (let i = 0; i < WAVEFORM_BAR_COUNT; i++) {
+      const start = i * blockSize;
+      const end = Math.min(channel.length, start + blockSize);
+      let peak = 0;
+      const stride = Math.max(1, Math.floor((end - start) / 48));
+      for (let j = start; j < end; j += stride) {
+        const abs = Math.abs(channel[j]);
+        if (abs > peak) peak = abs;
+      }
+      if (peak > maxPeak) maxPeak = peak;
+      peaks.push(peak);
+    }
+
+    const normalized = peaks.map((p) =>
+      Math.min(1, Math.max(0.18, Math.pow(p / maxPeak, 0.72)))
+    );
+    const result: DecodedWaveform = {
+      peaks: normalized,
+      duration: Number.isFinite(buffer.duration) ? buffer.duration : 0,
+    };
+    decodedWaveformCache.set(src, result);
+    return result;
+  } catch {
+    return null;
+  }
+}
+
 const VoiceMessagePlayer: React.FC<{ src: string; isMine: boolean }> = ({ src, isMine }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState<1 | 1.5 | 2>(1);
+  const [peaks, setPeaks] = useState<number[]>(() => fallbackPeaksFromSeed(src));
 
   useEffect(() => {
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
+    setPlaybackRate(1);
+    setPeaks(fallbackPeaksFromSeed(src));
+
+    let cancelled = false;
+    void decodeWaveformFromDataUrl(src).then((res) => {
+      if (cancelled || !res) return;
+      setPeaks(res.peaks);
+      if (res.duration > 0) {
+        setDuration(res.duration);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [src]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate]);
 
   const togglePlay = () => {
     const el = audioRef.current;
@@ -103,25 +239,35 @@ const VoiceMessagePlayer: React.FC<{ src: string; isMine: boolean }> = ({ src, i
       el.pause();
       setPlaying(false);
     } else {
+      el.playbackRate = playbackRate;
       el.play()
         .then(() => setPlaying(true))
         .catch(() => setPlaying(false));
     }
   };
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleSeekByFraction = (fraction: number) => {
     const el = audioRef.current;
-    const next = Number(e.target.value);
-    if (!el || !Number.isFinite(next)) return;
-    el.currentTime = next;
-    setCurrentTime(next);
+    const total = Number.isFinite(duration) && duration > 0 ? duration : el?.duration || 0;
+    if (!el || !Number.isFinite(total) || total <= 0) return;
+    const clamped = Math.min(1, Math.max(0, fraction));
+    el.currentTime = clamped * total;
+    setCurrentTime(el.currentTime);
+  };
+
+  const cycleSpeed = () => {
+    setPlaybackRate((prev) => (prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1));
   };
 
   const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  const displayTime = playing || currentTime > 0 ? formatClock(currentTime) : formatClock(safeDuration);
+  const progress = safeDuration > 0 ? Math.min(1, currentTime / safeDuration) : 0;
+  const displayTime =
+    playing || currentTime > 0
+      ? formatClock(safeDuration > 0 ? Math.max(0, safeDuration - currentTime) : currentTime)
+      : formatClock(safeDuration);
 
   return (
-    <div className="flex items-center gap-2.5 min-w-[195px] sm:min-w-[230px] py-0.5">
+    <div className="flex items-center gap-2.5 min-w-[220px] sm:min-w-[250px] py-0.5 select-none">
       <audio
         ref={audioRef}
         src={src}
@@ -147,32 +293,73 @@ const VoiceMessagePlayer: React.FC<{ src: string; isMine: boolean }> = ({ src, i
         type="button"
         onClick={togglePlay}
         aria-label={playing ? 'Pause voice message' : 'Play voice message'}
-        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer active:scale-95 transition-transform ${
           isMine
             ? 'bg-white text-violet-700 hover:bg-zinc-100'
             : 'bg-violet-500 text-white hover:bg-violet-400'
         }`}
       >
-        {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+        {playing ? (
+          <Pause className="w-4 h-4 fill-current" />
+        ) : (
+          <Play className="w-4 h-4 ml-0.5 fill-current" />
+        )}
       </button>
 
-      <div className="flex-1 min-w-0 space-y-1">
-        <input
-          type="range"
-          min={0}
-          max={safeDuration || 1}
-          step={0.1}
-          value={safeDuration ? Math.min(currentTime, safeDuration) : 0}
-          disabled={!safeDuration}
-          onChange={handleSeek}
-          aria-label="Voice message position"
-          className={`w-full h-1.5 rounded-full appearance-none cursor-pointer ${
-            isMine ? 'bg-white/30 accent-white' : 'bg-white/15 accent-violet-400'
-          }`}
-        />
-        <div className="flex items-center justify-between text-[11px] font-mono-tabular opacity-85">
-          <span>{isAudioMediaUrl(src) ? 'Voice message' : 'Audio'}</span>
-          <span>{displayTime}</span>
+      <div className="flex-1 min-w-0 flex flex-col gap-1">
+        <div
+          role="slider"
+          tabIndex={0}
+          aria-label="Voice message waveform"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(safeDuration || 1)}
+          aria-valuenow={Math.round(currentTime)}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const frac = (e.clientX - rect.left) / Math.max(1, rect.width);
+            handleSeekByFraction(frac);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight') handleSeekByFraction(progress + 0.1);
+            if (e.key === 'ArrowLeft') handleSeekByFraction(progress - 0.1);
+          }}
+          className="h-7 flex items-center gap-[2.5px] cursor-pointer"
+        >
+          {peaks.map((amp, idx) => {
+            const barFrac = (idx + 0.5) / peaks.length;
+            const active = barFrac <= progress;
+            return (
+              <span
+                key={idx}
+                style={{ height: `${Math.round(amp * 100)}%` }}
+                className={`flex-1 min-w-[2px] rounded-full transition-colors duration-100 ${
+                  active
+                    ? isMine
+                      ? 'bg-white'
+                      : 'bg-violet-400'
+                    : isMine
+                      ? 'bg-white/35'
+                      : 'bg-white/20'
+                }`}
+              />
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-between text-[11px] font-mono-tabular leading-none">
+          <span className={isMine ? 'text-white/85' : 'text-zinc-400'}>{displayTime}</span>
+          <button
+            type="button"
+            onClick={cycleSpeed}
+            aria-label={`Playback speed ${playbackRate}x`}
+            className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
+              isMine
+                ? 'bg-white/20 hover:bg-white/30 text-white'
+                : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+            }`}
+          >
+            {playbackRate}x
+          </button>
         </div>
       </div>
     </div>
@@ -224,18 +411,56 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [boosting, setBoosting] = useState(false);
   const [reportMenuOpen, setReportMenuOpen] = useState(false);
   const [reportSent, setReportSent] = useState(false);
-  const [voiceState, setVoiceState] = useState<'idle' | 'recording' | 'preview'>('idle');
+  const [voiceState, setVoiceState] = useState<'idle' | 'holding' | 'locked' | 'preview'>('idle');
   const [voiceSeconds, setVoiceSeconds] = useState(0);
+  const [liveWaveBars, setLiveWaveBars] = useState<number[]>(() =>
+    Array.from({ length: 24 }, () => 0.18)
+  );
+  const [dragCancelOffset, setDragCancelOffset] = useState(0);
+  const [dragLockProgress, setDragLockProgress] = useState(0);
+  const [willCancelOnRelease, setWillCancelOnRelease] = useState(false);
+  const [willLockOnMove, setWillLockOnMove] = useState(false);
+
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
   const [recordedPreviewUrl, setRecordedPreviewUrl] = useState<string | null>(null);
+  const [recordedPeaks, setRecordedPeaks] = useState<number[]>(() =>
+    Array.from({ length: WAVEFORM_BAR_COUNT }, () => 0.3)
+  );
   const [previewPlaying, setPreviewPlaying] = useState(false);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [previewProgress, setPreviewProgress] = useState(0);
+  const [peerProfileOpen, setPeerProfileOpen] = useState(false);
+
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recorderStreamRef = useRef<MediaStream | null>(null);
+  const recordAudioCtxRef = useRef<AudioContext | null>(null);
+  const waveRafRef = useRef<number | null>(null);
+  const capturedLevelsRef = useRef<number[]>([]);
   const voiceChunksRef = useRef<Blob[]>([]);
   const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const voiceActionRef = useRef<'preview' | 'send' | 'discard'>('preview');
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceStateRef = useRef(voiceState);
+  voiceStateRef.current = voiceState;
+  const micGestureRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    startedAt: number;
+    cancelled: boolean;
+    locked: boolean;
+    releasedEarly: boolean;
+  }>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startedAt: 0,
+    cancelled: false,
+    locked: false,
+    releasedEarly: false,
+  });
 
   const selectedConvo =
     conversations.find((c) => c.id === selectedConversationId) || null;
@@ -270,7 +495,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
             return aSec - bSec;
           });
         setMessages(list);
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        setTimeout(() => {
+          const el = messagesScrollRef.current;
+          if (el) {
+            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+          }
+        }, 60);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, msgPath)
     );
@@ -278,11 +508,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return () => unsub();
   }, [selectedConvo?.id, currentUser.uid]);
 
+  const stopLiveWaveformMeter = () => {
+    if (waveRafRef.current !== null) {
+      cancelAnimationFrame(waveRafRef.current);
+      waveRafRef.current = null;
+    }
+    if (recordAudioCtxRef.current) {
+      const ctx = recordAudioCtxRef.current;
+      recordAudioCtxRef.current = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
+    }
+  };
+
+  const resetGestureUi = () => {
+    micGestureRef.current.active = false;
+    micGestureRef.current.pointerId = null;
+    setDragCancelOffset(0);
+    setDragLockProgress(0);
+    setWillCancelOnRelease(false);
+    setWillLockOnMove(false);
+  };
+
   const cleanupVoiceSession = () => {
     if (voiceTimerRef.current) {
       clearInterval(voiceTimerRef.current);
       voiceTimerRef.current = null;
     }
+    stopLiveWaveformMeter();
+    resetGestureUi();
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       voiceActionRef.current = 'discard';
       try {
@@ -300,20 +555,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (recordedPreviewUrl) {
       URL.revokeObjectURL(recordedPreviewUrl);
     }
+    capturedLevelsRef.current = [];
     setRecordedPreviewUrl(null);
     setRecordedBlob(null);
     setPreviewPlaying(false);
+    setPreviewProgress(0);
     setVoiceSeconds(0);
+    setLiveWaveBars(Array.from({ length: 24 }, () => 0.18));
     setVoiceState('idle');
   };
 
   useEffect(() => {
+    setPeerProfileOpen(false);
     cleanupVoiceSession();
   }, [selectedConvo?.id]);
 
   useEffect(() => {
     return () => {
       if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
+      stopLiveWaveformMeter();
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         try {
           recorderRef.current.stop();
@@ -389,8 +649,52 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const startVoiceRecording = async () => {
-    if (sending || voiceState === 'recording') return;
+  const startLiveWaveformMeter = (stream: MediaStream) => {
+    stopLiveWaveformMeter();
+    const Ctx =
+      typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+    if (!Ctx) return;
+
+    try {
+      const ctx = new Ctx();
+      recordAudioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      analyser.smoothingTimeConstant = 0.65;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      let lastTick = 0;
+
+      const tick = (ts: number) => {
+        if (!recordAudioCtxRef.current) return;
+        if (ts - lastTick >= 55) {
+          lastTick = ts;
+          analyser.getByteTimeDomainData(data);
+          let peak = 0;
+          for (let i = 0; i < data.length; i++) {
+            const dev = Math.abs(data[i] - 128) / 128;
+            if (dev > peak) peak = dev;
+          }
+          const level = Math.min(1, Math.max(0.14, Math.pow(peak * 2.4, 0.72)));
+          capturedLevelsRef.current.push(level);
+          setLiveWaveBars((prev) => [...prev.slice(1), level]);
+        }
+        waveRafRef.current = requestAnimationFrame(tick);
+      };
+      waveRafRef.current = requestAnimationFrame(tick);
+    } catch {
+      // ignore if Web Audio analyser unavailable
+    }
+  };
+
+  const startVoiceRecording = async (initialMode: 'holding' | 'locked') => {
+    if (sending || voiceStateRef.current === 'holding' || voiceStateRef.current === 'locked') {
+      return;
+    }
     setSendError(null);
     if (
       typeof navigator === 'undefined' ||
@@ -398,11 +702,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
       typeof MediaRecorder === 'undefined'
     ) {
       setSendError('Audio recording is not supported in this browser.');
+      resetGestureUi();
       return;
     }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (micGestureRef.current.cancelled) {
+        stream.getTracks().forEach((t) => t.stop());
+        resetGestureUi();
+        return;
+      }
+
       recorderStreamRef.current = stream;
       const mimeType = pickAudioMimeType();
       const recorder = new MediaRecorder(stream, {
@@ -411,6 +722,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       });
 
       voiceChunksRef.current = [];
+      capturedLevelsRef.current = [];
       voiceActionRef.current = 'preview';
 
       recorder.ondataavailable = (ev) => {
@@ -424,6 +736,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           clearInterval(voiceTimerRef.current);
           voiceTimerRef.current = null;
         }
+        stopLiveWaveformMeter();
+        resetGestureUi();
         stream.getTracks().forEach((t) => t.stop());
         if (recorderStreamRef.current === stream) {
           recorderStreamRef.current = null;
@@ -432,11 +746,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
         const action = voiceActionRef.current;
         const chunks = voiceChunksRef.current;
+        const levels = capturedLevelsRef.current;
         voiceChunksRef.current = [];
+        capturedLevelsRef.current = [];
 
         if (action === 'discard' || chunks.length === 0) {
           setRecordedBlob(null);
           setVoiceSeconds(0);
+          setLiveWaveBars(Array.from({ length: 24 }, () => 0.18));
           setVoiceState('idle');
           return;
         }
@@ -446,6 +763,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
         if (action === 'send') {
           setVoiceSeconds(0);
+          setLiveWaveBars(Array.from({ length: 24 }, () => 0.18));
           setVoiceState('idle');
           void sendAudioBlob(blob);
           return;
@@ -457,13 +775,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
         const url = URL.createObjectURL(blob);
         setRecordedBlob(blob);
         setRecordedPreviewUrl(url);
+        setRecordedPeaks(downsampleLevels(levels, WAVEFORM_BAR_COUNT));
+        setPreviewProgress(0);
         setVoiceState('preview');
       };
 
       recorderRef.current = recorder;
-      recorder.start(250);
+      recorder.start(200);
+      startLiveWaveformMeter(stream);
       setVoiceSeconds(0);
-      setVoiceState('recording');
+      setLiveWaveBars(Array.from({ length: 24 }, () => 0.18));
+
+      const effectiveMode =
+        micGestureRef.current.locked || micGestureRef.current.releasedEarly
+          ? 'locked'
+          : initialMode;
+      setVoiceState(effectiveMode);
 
       const startedAt = Date.now();
       voiceTimerRef.current = setInterval(() => {
@@ -473,8 +800,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           voiceActionRef.current = 'preview';
           recorder.stop();
         }
-      }, 250);
+      }, 200);
     } catch {
+      resetGestureUi();
+      setVoiceState('idle');
       setSendError('Microphone permission was blocked. Allow mic access to send voice messages.');
     }
   };
@@ -486,6 +815,110 @@ export const ChatView: React.FC<ChatViewProps> = ({
     } else if (nextAction === 'discard') {
       cleanupVoiceSession();
     }
+  };
+
+  const handleMicPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (sending || voiceState !== 'idle') return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+
+    micGestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startedAt: Date.now(),
+      cancelled: false,
+      locked: false,
+      releasedEarly: false,
+    };
+    setDragCancelOffset(0);
+    setDragLockProgress(0);
+    setWillCancelOnRelease(false);
+    setWillLockOnMove(false);
+    void startVoiceRecording('holding');
+  };
+
+  const handleMicPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const g = micGestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId || g.locked || g.cancelled) return;
+
+    const dx = Math.min(0, e.clientX - g.startX);
+    const dy = Math.min(0, e.clientY - g.startY);
+
+    setDragCancelOffset(dx);
+    const cancelReady = dx <= CANCEL_DRAG_THRESHOLD_PX;
+    setWillCancelOnRelease(cancelReady);
+
+    const lockRatio = Math.min(1, Math.max(0, Math.abs(dy) / Math.abs(LOCK_DRAG_THRESHOLD_PX)));
+    setDragLockProgress(lockRatio);
+
+    if (dy <= LOCK_DRAG_THRESHOLD_PX && !cancelReady) {
+      g.locked = true;
+      g.active = false;
+      setWillLockOnMove(true);
+      setDragCancelOffset(0);
+      setDragLockProgress(1);
+      setVoiceState('locked');
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(18);
+      }
+    }
+  };
+
+  const handleMicPointerEnd = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    forceCancel = false
+  ) => {
+    const g = micGestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId) return;
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    const dx = Math.min(0, e.clientX - g.startX);
+    const elapsedMs = Date.now() - g.startedAt;
+    g.active = false;
+
+    if (g.locked) {
+      resetGestureUi();
+      return;
+    }
+
+    if (forceCancel || dx <= CANCEL_DRAG_THRESHOLD_PX) {
+      g.cancelled = true;
+      resetGestureUi();
+      if (recorderRef.current) {
+        stopVoiceRecording('discard');
+      } else {
+        cleanupVoiceSession();
+      }
+      return;
+    }
+
+    // Quick tap (< 380ms) switches cleanly into hands-free locked mode for convenience
+    if (!recorderRef.current || elapsedMs < 380) {
+      g.locked = true;
+      g.releasedEarly = true;
+      resetGestureUi();
+      if (recorderRef.current) {
+        setVoiceState('locked');
+      }
+      return;
+    }
+
+    // Held >= 380ms and released without cancel/lock -> send immediately (Instagram/Snapchat style)
+    resetGestureUi();
+    stopVoiceRecording('send');
   };
 
   const handleSendRecordedPreview = async () => {
@@ -517,7 +950,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row max-w-6xl w-full mx-auto pb-16 lg:pb-0 overflow-hidden">
+    <div
+      className={`flex-1 min-h-0 flex flex-col lg:flex-row max-w-6xl w-full mx-auto overflow-hidden ${
+        selectedConvo ? 'pb-0' : 'pb-16 lg:pb-0'
+      }`}
+    >
       {/* Conversations & New Friends Column */}
       <div
         className={`lg:w-[390px] lg:shrink-0 lg:border-r lg:border-white/[0.06] overflow-y-auto px-4 py-4 space-y-6 ${
@@ -694,35 +1131,46 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         ) : (
           <>
-            {/* Thread Header */}
-            <div className="h-16 px-4 border-b border-white/[0.06] flex items-center justify-between gap-3 bg-[#12141C]">
-              <div className="flex items-center gap-3 min-w-0">
+            {/* Thread Header (always pinned at top) */}
+            <div className="h-16 px-4 border-b border-white/[0.06] flex items-center justify-between gap-3 bg-[#12141C] shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => onSelectConversation(null)}
                   aria-label="Back to conversations"
-                  className="lg:hidden min-w-[44px] min-h-[44px] rounded-full bg-[#1B1E28] text-white flex items-center justify-center cursor-pointer"
+                  className="lg:hidden min-w-[44px] min-h-[44px] rounded-full bg-[#1B1E28] text-white flex items-center justify-center cursor-pointer shrink-0"
                 >
                   <ArrowLeft className="w-5 h-5" />
                 </button>
-                <div className="relative w-10 h-10 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
-                  {peerProfile?.photoUrl && (
-                    <img
-                      src={peerProfile.photoUrl}
-                      alt={peerProfile.displayName}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  )}
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-white truncate">
-                    {peerProfile?.displayName || 'Friend'}
-                  </p>
-                  <p className="text-xs text-zinc-400">
-                    {onlineUids.includes(peerUid) ? 'Online now' : 'Offline'}
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (peerProfile) setPeerProfileOpen(true);
+                  }}
+                  className="flex items-center gap-3 min-w-0 text-left rounded-2xl py-1 pr-2 hover:bg-white/[0.04] transition-colors cursor-pointer"
+                >
+                  <div className="relative w-10 h-10 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
+                    {peerProfile?.photoUrl && (
+                      <img
+                        src={peerProfile.photoUrl}
+                        alt={peerProfile.displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                    {onlineUids.includes(peerUid) && (
+                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#12141C]" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-white truncate">
+                      {peerProfile?.displayName || 'Friend'}
+                    </p>
+                    <p className="text-xs text-zinc-400 truncate">
+                      {onlineUids.includes(peerUid) ? 'Online now' : 'Tap to view profile'}
+                    </p>
+                  </div>
+                </button>
               </div>
 
               <div className="flex items-center gap-2 shrink-0 relative">
@@ -802,7 +1250,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
 
             {/* Messages Scroll Area */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+            <div
+              ref={messagesScrollRef}
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-3"
+            >
               {messages.map((msg) => {
                 const isMine = msg.senderId === currentUser.uid;
                 return (
@@ -835,7 +1286,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </div>
                 );
               })}
-              <div ref={bottomRef} />
             </div>
 
             {sendError && (
@@ -843,161 +1293,398 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
 
             {/* Composer */}
-            {voiceState === 'recording' ? (
-              <div className="p-3 border-t border-white/[0.06] bg-[#12141C] flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => stopVoiceRecording('discard')}
-                  aria-label="Cancel voice recording"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer shrink-0"
+            <div className="relative border-t border-white/[0.06] bg-[#12141C] shrink-0">
+              {/* Slide-up Lock pill shown while holding Mic */}
+              {voiceState === 'holding' && (
+                <div
+                  style={{
+                    transform: `translateY(${Math.round(-dragLockProgress * 12)}px)`,
+                  }}
+                  className={`pointer-events-none z-20 absolute right-3 bottom-full mb-3 flex flex-col items-center gap-1 px-2.5 py-2.5 rounded-full border shadow-xl transition-colors ${
+                    willLockOnMove || dragLockProgress > 0.75
+                      ? 'bg-violet-600 border-violet-300 text-white'
+                      : 'bg-[#1D202C]/95 border-white/15 text-zinc-200'
+                  }`}
                 >
-                  <Trash2 className="w-5 h-5" />
-                </button>
+                  <Lock className="w-4 h-4" />
+                  <ChevronUp className="w-3.5 h-3.5 opacity-80" />
+                </div>
+              )}
 
-                <div className="flex-1 min-h-[44px] px-4 rounded-full bg-[#1A1D26] border border-rose-500/35 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
+              {voiceState === 'locked' ? (
+                <div className="p-3 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => stopVoiceRecording('discard')}
+                    aria-label="Cancel voice recording"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                  >
+                    <Trash2 className="w-5 h-5" />
+                  </button>
+
+                  <div className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-full bg-[#1B1E2B] border border-violet-500/40 flex items-center gap-2.5">
                     <span className="relative flex h-2.5 w-2.5 shrink-0">
                       <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-75" />
                       <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500" />
                     </span>
-                    <span className="text-xs sm:text-sm font-medium text-white truncate">
-                      Recording voice...
+                    <span
+                      className={`font-mono-tabular text-xs font-bold shrink-0 ${
+                        voiceSeconds >= 50 ? 'text-amber-300' : 'text-white'
+                      }`}
+                    >
+                      {formatClock(voiceSeconds)}
                     </span>
+                    <div className="flex-1 min-w-0 h-6 flex items-center gap-[2.5px] overflow-hidden">
+                      {liveWaveBars.map((level, idx) => (
+                        <span
+                          key={idx}
+                          style={{ height: `${Math.round(level * 100)}%` }}
+                          className="flex-1 min-w-[2px] rounded-full bg-violet-400 transition-[height] duration-75"
+                        />
+                      ))}
+                    </div>
                   </div>
-                  <span className="font-mono-tabular text-xs font-semibold text-rose-300 shrink-0">
-                    {formatClock(voiceSeconds)} / {formatClock(MAX_VOICE_SECONDS)}
-                  </span>
-                </div>
 
-                <button
-                  type="button"
-                  onClick={() => stopVoiceRecording('preview')}
-                  aria-label="Stop and preview recording"
-                  title="Stop and preview"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#262A38] text-white flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <Square className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => stopVoiceRecording('send')}
-                  aria-label="Send voice message"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-emerald-400 hover:bg-emerald-300 text-zinc-950 flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
-            ) : voiceState === 'preview' && recordedPreviewUrl ? (
-              <div className="p-3 border-t border-white/[0.06] bg-[#12141C] flex items-center gap-2 shrink-0">
-                <audio
-                  ref={previewAudioRef}
-                  src={recordedPreviewUrl}
-                  onEnded={() => setPreviewPlaying(false)}
-                />
-                <button
-                  type="button"
-                  onClick={cleanupVoiceSession}
-                  aria-label="Discard voice recording"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <Trash2 className="w-5 h-5" />
-                </button>
-
-                <div className="flex-1 min-h-[44px] px-3.5 rounded-full bg-[#1A1D26] border border-violet-500/35 flex items-center justify-between gap-3">
                   <button
                     type="button"
-                    onClick={() => {
-                      const el = previewAudioRef.current;
-                      if (!el) return;
-                      if (previewPlaying) {
-                        el.pause();
-                        setPreviewPlaying(false);
-                      } else {
-                        el.play()
-                          .then(() => setPreviewPlaying(true))
-                          .catch(() => setPreviewPlaying(false));
-                      }
-                    }}
-                    className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-white cursor-pointer"
+                    onClick={() => stopVoiceRecording('preview')}
+                    aria-label="Pause and preview recording"
+                    title="Pause and preview"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#272B3A] text-zinc-100 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                   >
-                    {previewPlaying ? (
-                      <Pause className="w-4 h-4 text-violet-300" />
-                    ) : (
-                      <Play className="w-4 h-4 text-violet-300" />
-                    )}
-                    <span>{previewPlaying ? 'Pause preview' : 'Play voice clip'}</span>
+                    <Pause className="w-4 h-4" />
                   </button>
-                  <span className="font-mono-tabular text-xs font-semibold text-zinc-300">
-                    {formatClock(voiceSeconds)}
-                  </span>
+
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => stopVoiceRecording('send')}
+                    aria-label="Send voice message"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 shadow-lg shadow-violet-600/25 transition-colors"
+                  >
+                    <ArrowUp className="w-5 h-5" />
+                  </button>
                 </div>
-
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => void handleSendRecordedPreview()}
-                  aria-label="Send voice message"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-white hover:bg-zinc-200 text-zinc-950 flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
-            ) : (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void sendMessage(text);
-                }}
-                className="p-3 border-t border-white/[0.06] bg-[#12141C] flex items-center gap-2 shrink-0"
-              >
-                <label
-                  aria-label="Send photo"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <ImageIcon className="w-5 h-5" />
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handlePhotoUpload}
-                    className="hidden"
+              ) : voiceState === 'preview' && recordedPreviewUrl ? (
+                <div className="p-3 flex items-center gap-2">
+                  <audio
+                    ref={previewAudioRef}
+                    src={recordedPreviewUrl}
+                    onTimeUpdate={(e) => {
+                      const el = e.currentTarget;
+                      const dur =
+                        Number.isFinite(el.duration) && el.duration > 0
+                          ? el.duration
+                          : Math.max(1, voiceSeconds);
+                      setPreviewProgress(Math.min(1, el.currentTime / dur));
+                    }}
+                    onEnded={() => {
+                      setPreviewPlaying(false);
+                      setPreviewProgress(0);
+                    }}
                   />
-                </label>
+                  <button
+                    type="button"
+                    onClick={cleanupVoiceSession}
+                    aria-label="Discard voice recording"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                  >
+                    <Trash2 className="w-5 h-5" />
+                  </button>
 
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => void startVoiceRecording()}
-                  aria-label="Record voice message"
-                  title="Send audio message"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-200 flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
+                  <div className="flex-1 min-w-0 min-h-[44px] px-2.5 rounded-full bg-[#1B1E2B] border border-violet-500/40 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const el = previewAudioRef.current;
+                        if (!el) return;
+                        if (previewPlaying) {
+                          el.pause();
+                          setPreviewPlaying(false);
+                        } else {
+                          el.play()
+                            .then(() => setPreviewPlaying(true))
+                            .catch(() => setPreviewPlaying(false));
+                        }
+                      }}
+                      aria-label={previewPlaying ? 'Pause voice preview' : 'Play voice preview'}
+                      className="w-8 h-8 rounded-full bg-white text-violet-700 hover:bg-zinc-100 flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      {previewPlaying ? (
+                        <Pause className="w-4 h-4 fill-current" />
+                      ) : (
+                        <Play className="w-4 h-4 ml-0.5 fill-current" />
+                      )}
+                    </button>
+
+                    <div
+                      onClick={(e) => {
+                        const el = previewAudioRef.current;
+                        if (!el) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const frac = Math.min(
+                          1,
+                          Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width))
+                        );
+                        const dur =
+                          Number.isFinite(el.duration) && el.duration > 0
+                            ? el.duration
+                            : Math.max(1, voiceSeconds);
+                        el.currentTime = frac * dur;
+                        setPreviewProgress(frac);
+                      }}
+                      className="flex-1 min-w-0 h-6 flex items-center gap-[2.5px] cursor-pointer"
+                    >
+                      {recordedPeaks.map((amp, idx) => {
+                        const active = (idx + 0.5) / recordedPeaks.length <= previewProgress;
+                        return (
+                          <span
+                            key={idx}
+                            style={{ height: `${Math.round(amp * 100)}%` }}
+                            className={`flex-1 min-w-[2px] rounded-full transition-colors ${
+                              active ? 'bg-white' : 'bg-white/30'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    <span className="font-mono-tabular text-xs font-semibold text-zinc-200 pr-1.5 shrink-0">
+                      {formatClock(voiceSeconds)}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => void handleSendRecordedPreview()}
+                    aria-label="Send voice message"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 shadow-lg shadow-violet-600/25 transition-colors"
+                  >
+                    <ArrowUp className="w-5 h-5" />
+                  </button>
+                </div>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void sendMessage(text);
+                  }}
+                  className="p-3 flex items-center gap-2"
                 >
-                  <Mic className="w-5 h-5" />
-                </button>
+                  {voiceState === 'holding' ? (
+                    <div
+                      className={`flex-1 min-w-0 min-h-[44px] px-3.5 rounded-full border flex items-center justify-between gap-2.5 transition-colors ${
+                        willCancelOnRelease
+                          ? 'bg-rose-500/15 border-rose-500/50'
+                          : 'bg-[#1B1E2B] border-violet-500/45'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="relative flex h-2.5 w-2.5">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-75" />
+                          <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500" />
+                        </span>
+                        <span className="font-mono-tabular text-xs font-bold text-white">
+                          {formatClock(voiceSeconds)}
+                        </span>
+                      </div>
 
-                <input
-                  type="text"
-                  maxLength={1000}
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  placeholder="Write a message..."
-                  className="flex-1 min-w-0 min-h-[44px] px-4 rounded-full bg-[#1A1D26] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
-                />
+                      <div className="flex-1 min-w-0 h-6 flex items-center gap-[2px] overflow-hidden opacity-85">
+                        {liveWaveBars.slice(-16).map((level, idx) => (
+                          <span
+                            key={idx}
+                            style={{ height: `${Math.round(level * 100)}%` }}
+                            className={`flex-1 min-w-[2px] rounded-full transition-[height] duration-75 ${
+                              willCancelOnRelease ? 'bg-rose-400' : 'bg-violet-400'
+                            }`}
+                          />
+                        ))}
+                      </div>
 
-                <button
-                  type="submit"
-                  disabled={sending || !text.trim()}
-                  aria-label="Send message"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 disabled:opacity-40 cursor-pointer shrink-0"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </form>
-            )}
+                      <div
+                        style={{
+                          transform: `translateX(${Math.max(-36, Math.round(dragCancelOffset * 0.35))}px)`,
+                        }}
+                        className={`flex items-center gap-1 text-xs font-medium shrink-0 ${
+                          willCancelOnRelease ? 'text-rose-300' : 'text-zinc-400'
+                        }`}
+                      >
+                        {willCancelOnRelease ? (
+                          <>
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Release to cancel</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                            <span>Slide to cancel</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <label
+                        aria-label="Send photo"
+                        className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                      >
+                        <ImageIcon className="w-5 h-5" />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={handlePhotoUpload}
+                          className="hidden"
+                        />
+                      </label>
+
+                      <input
+                        type="text"
+                        maxLength={1000}
+                        value={text}
+                        onChange={(e) => setText(e.target.value)}
+                        placeholder="Message..."
+                        className="flex-1 min-w-0 min-h-[44px] px-4 rounded-full bg-[#1A1D26] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
+                      />
+                    </>
+                  )}
+
+                  {text.trim().length > 0 && voiceState === 'idle' ? (
+                    <button
+                      type="submit"
+                      disabled={sending}
+                      aria-label="Send message"
+                      className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
+                    >
+                      <ArrowUp className="w-5 h-5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onPointerDown={handleMicPointerDown}
+                      onPointerMove={handleMicPointerMove}
+                      onPointerUp={(e) => handleMicPointerEnd(e, false)}
+                      onPointerCancel={(e) => handleMicPointerEnd(e, true)}
+                      onContextMenu={(e) => e.preventDefault()}
+                      aria-label="Hold to record voice message, tap to lock"
+                      title="Hold to send · Tap to lock hands-free"
+                      className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 touch-none select-none transition-transform ${
+                        voiceState === 'holding'
+                          ? willCancelOnRelease
+                            ? 'bg-rose-500 text-white scale-110 shadow-lg shadow-rose-500/35'
+                            : 'bg-violet-600 text-white scale-[1.15] shadow-lg shadow-violet-500/40'
+                          : 'bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-100 active:scale-95'
+                      }`}
+                    >
+                      <Mic className="w-5 h-5" />
+                    </button>
+                  )}
+                </form>
+              )}
+            </div>
           </>
         )}
       </div>
+
+      {/* Peer Profile Quick Sheet */}
+      {peerProfileOpen && peerProfile && (
+        <div
+          onClick={() => setPeerProfileOpen(false)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-[#13151C] border border-white/10 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 max-h-[85dvh] overflow-y-auto shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <img
+                  src={peerProfile.photoUrl}
+                  alt={peerProfile.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-16 h-16 rounded-2xl object-cover shrink-0 bg-[#1D202A]"
+                />
+                <div className="min-w-0">
+                  <h3 className="font-display text-xl font-bold text-white truncate">
+                    {peerProfile.displayName}, {peerProfile.age}
+                  </h3>
+                  <p className="text-xs text-zinc-400 truncate">
+                    @{peerProfile.username}
+                    {peerProfile.location ? ` · ${peerProfile.location}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPeerProfileOpen(false)}
+                aria-label="Close profile"
+                className="min-w-[40px] min-h-[40px] rounded-full bg-[#1E212B] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {peerProfile.photos.length > 1 && (
+              <div className="grid grid-cols-3 gap-2">
+                {peerProfile.photos.slice(0, 3).map((p, idx) => (
+                  <img
+                    key={idx}
+                    src={p}
+                    alt={`${peerProfile.displayName} photo ${idx + 1}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full aspect-square rounded-xl object-cover bg-[#1D202A]"
+                  />
+                ))}
+              </div>
+            )}
+
+            <p className="text-sm text-zinc-300 leading-relaxed">
+              {peerProfile.bio || 'No bio added yet.'}
+            </p>
+
+            {peerProfile.interests.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {peerProfile.interests.map((tag) => (
+                  <span
+                    key={tag}
+                    className="px-2.5 py-1 rounded-full bg-[#1D202A] text-xs text-zinc-200"
+                  >
+                    {tag}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {!peerProfile.isStarter && (
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPeerProfileOpen(false);
+                    onStartDirectCall(peerProfile, 'audio');
+                  }}
+                  className="flex-1 min-h-[44px] rounded-full bg-[#1E212B] hover:bg-[#272B3A] text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Phone className="w-4 h-4" />
+                  <span>Audio call</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPeerProfileOpen(false);
+                    onStartDirectCall(peerProfile, 'video');
+                  }}
+                  className="flex-1 min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Video className="w-4 h-4" />
+                  <span>Video call</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

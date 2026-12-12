@@ -36,7 +36,6 @@ import {
   adoptOverlayHistory,
   clearOverlayHistoryOnUnmount,
   ensureOverlayHistoryActivated,
-  isOverlayHistoryActive,
   popOverlayHistoryIfActive,
   pushOverlayHistory,
 } from '../lib/callHistory';
@@ -68,6 +67,8 @@ interface LiveRoomModalProps {
   room: LiveRoomInfo;
   currentUser: PublicProfile;
   expandNonce?: number;
+  minimized: boolean;
+  onMinimizedChange: (minimized: boolean) => void;
   callBarHost?: HTMLElement | null;
   chatMessages: RoomChatMessage[];
   floatingReactions: FloatingReaction[];
@@ -205,6 +206,8 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   room,
   currentUser,
   expandNonce,
+  minimized,
+  onMinimizedChange,
   callBarHost,
   chatMessages,
   floatingReactions,
@@ -267,7 +270,6 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   const [chatInput, setChatInput] = useState('');
   const [expandedStage, setExpandedStage] = useState(false);
   const [selectedBubbleUid, setSelectedBubbleUid] = useState<string | null>(null);
-  const [minimized, setMinimized] = useState(false);
   const [confirmMiniCloseOpen, setConfirmMiniCloseOpen] = useState(false);
   const [miniPos, setMiniPos] = useState<{ x: number; y: number } | null>(null);
 
@@ -277,7 +279,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
   const roomRef = useRef(room);
   roomRef.current = room;
-  const minimizedRef = useRef(false);
+  const minimizedRef = useRef(minimized);
   minimizedRef.current = minimized;
   const notifRequestedRef = useRef(false);
   const miniCardRef = useRef<HTMLDivElement | null>(null);
@@ -315,29 +317,21 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     if (expandNonce) {
       minimizedRef.current = false;
       pushOverlayHistory('live', room.id);
-      setMinimized(false);
+      onMinimizedChange(false);
     }
-  }, [expandNonce, room.id]);
+  }, [expandNonce, room.id, onMinimizedChange]);
 
   useEffect(() => {
-    if (!minimized) {
+    if (minimized) {
+      setSettingsOpen(false);
+      setGamePickerOpen(false);
+    } else {
       adoptOverlayHistory('live', 'pending_live', room.id);
     }
   }, [minimized, room.id]);
 
   useEffect(() => {
-    const handleBackNavigation = () => {
-      if (!minimizedRef.current && !isOverlayHistoryActive(room.id)) {
-        minimizedRef.current = true;
-        setSettingsOpen(false);
-        setMinimized(true);
-      }
-    };
-    window.addEventListener('popstate', handleBackNavigation);
-    window.addEventListener('hashchange', handleBackNavigation);
     return () => {
-      window.removeEventListener('popstate', handleBackNavigation);
-      window.removeEventListener('hashchange', handleBackNavigation);
       clearOverlayHistoryOnUnmount(room.id);
     };
   }, [room.id]);
@@ -383,15 +377,16 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
       void requestCallNotificationPermission();
     }
     setSettingsOpen(false);
+    setGamePickerOpen(false);
     minimizedRef.current = true;
-    setMinimized(true);
+    onMinimizedChange(true);
     popOverlayHistoryIfActive(room.id);
   };
 
   const expandFromMini = () => {
     minimizedRef.current = false;
     pushOverlayHistory('live', room.id);
-    setMinimized(false);
+    onMinimizedChange(false);
   };
 
   const getLocalStreamRoles = (): Record<string, 'camera' | 'screen'> => {

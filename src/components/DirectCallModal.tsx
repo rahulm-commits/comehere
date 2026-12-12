@@ -20,7 +20,6 @@ import { acquireCameraStreamForFacing } from '../lib/camera';
 import {
   clearOverlayHistoryOnUnmount,
   ensureOverlayHistoryActivated,
-  isOverlayHistoryActive,
   popOverlayHistoryIfActive,
   pushOverlayHistory,
 } from '../lib/callHistory';
@@ -155,20 +154,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   }, [minimized, callState.callId]);
 
   useEffect(() => {
-    const handleBackNavigation = () => {
-      if (!minimizedRef.current && !isOverlayHistoryActive(callState.callId)) {
-        minimizedRef.current = true;
-        onMinimizedChange(true);
-      }
-    };
-    window.addEventListener('popstate', handleBackNavigation);
-    window.addEventListener('hashchange', handleBackNavigation);
     return () => {
-      window.removeEventListener('popstate', handleBackNavigation);
-      window.removeEventListener('hashchange', handleBackNavigation);
       clearOverlayHistoryOnUnmount(callState.callId);
     };
-  }, [callState.callId, onMinimizedChange]);
+  }, [callState.callId]);
 
   const getLocalStreamRoles = (): Record<string, 'camera' | 'screen'> => {
     const roles: Record<string, 'camera' | 'screen'> = {};
