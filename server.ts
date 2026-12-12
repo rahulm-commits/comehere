@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -22,6 +23,8 @@ import type {
   AdminOverviewPayload,
   PlatoGameId,
   PlatoGameState,
+  RoomBanEntry,
+  RoomChatBanEntry,
 } from './src/types.ts';
 import { CarromArenaManager } from './server/carromArena.ts';
 import {
@@ -32,6 +35,8 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const PROFILE_VIDEOS_DIR = path.resolve(__dirname, 'uploads', 'profile-videos');
+fs.mkdirSync(PROFILE_VIDEOS_DIR, { recursive: true });
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -72,6 +77,9 @@ interface LiveRoom {
   chat: RoomChatMessage[];
   game: PlatoGameState | null;
   botTimer?: ReturnType<typeof setTimeout> | null;
+  bannedFromLive: Map<string, RoomBanEntry>;
+  chatBans: Map<string, RoomChatBanEntry>;
+  chatBanTimers: Map<string, ReturnType<typeof setTimeout>>;
 }
 
 interface StandaloneGameSession {
@@ -121,7 +129,66 @@ const bannedUsers = new Map<string, string>();
 const mutedChatUsers = new Set<string>();
 const adminFeed: AdminFeedEvent[] = [];
 
+function pruneExpiredChatBans(room: LiveRoom): boolean {
+  const now = Date.now();
+  let changed = false;
+  for (const [uid, entry] of room.chatBans.entries()) {
+    if (entry.expiresAt !== null && entry.expiresAt <= now) {
+      room.chatBans.delete(uid);
+      const timer = room.chatBanTimers.get(uid);
+      if (timer) {
+        clearTimeout(timer);
+        room.chatBanTimers.delete(uid);
+      }
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function clearRoomModerationTimers(room: LiveRoom) {
+  for (const timer of room.chatBanTimers.values()) {
+    clearTimeout(timer);
+  }
+  room.chatBanTimers.clear();
+}
+
+function resolveUserMetaForRoom(
+  room: LiveRoom,
+  targetUid: string,
+  fallback?: { displayName?: unknown; username?: unknown; photoUrl?: unknown }
+): { displayName: string; username: string; photoUrl: string } {
+  const inRoom = room.participants.get(targetUid);
+  if (inRoom) {
+    return {
+      displayName: inRoom.displayName,
+      username: inRoom.username,
+      photoUrl: inRoom.photoUrl,
+    };
+  }
+  for (const c of clients.values()) {
+    if (c.uid === targetUid) {
+      return {
+        displayName: c.displayName,
+        username: c.username,
+        photoUrl: c.photoUrl,
+      };
+    }
+  }
+  const chatMsg = [...room.chat].reverse().find((m) => m.uid === targetUid);
+  const existingBan = room.bannedFromLive.get(targetUid) || room.chatBans.get(targetUid);
+  return {
+    displayName:
+      String(fallback?.displayName || chatMsg?.displayName || existingBan?.displayName || 'User').slice(0, 60),
+    username:
+      String(fallback?.username || existingBan?.username || 'user').slice(0, 32),
+    photoUrl:
+      String(fallback?.photoUrl || chatMsg?.photoUrl || existingBan?.photoUrl || '').slice(0, 350000),
+  };
+}
+
 function serializeRoom(room: LiveRoom, includePrivateDetails = false) {
+  pruneExpiredChatBans(room);
   return {
     id: room.id,
     hostUid: room.hostUid,
@@ -129,7 +196,13 @@ function serializeRoom(room: LiveRoom, includePrivateDetails = false) {
     mode: room.mode,
     isBoosted: room.isBoosted,
     isPrivate: room.isPrivate,
-    ...(includePrivateDetails ? { accessCode: room.accessCode } : {}),
+    ...(includePrivateDetails
+      ? {
+          accessCode: room.accessCode,
+          bannedFromLive: Array.from(room.bannedFromLive.values()),
+          chatBans: Array.from(room.chatBans.values()),
+        }
+      : {}),
     createdAt: room.createdAt,
     participantCount: room.participants.size,
     participants: Array.from(room.participants.values()),
@@ -342,6 +415,7 @@ function leaveCurrentRoom(client: ConnectedClient) {
 
   if (room.participants.size === 0) {
     clearRoomBotTimer(room);
+    clearRoomModerationTimers(room);
     liveRooms.delete(roomId);
   } else {
     if (room.hostUid === client.uid) {
@@ -491,6 +565,113 @@ async function startServer() {
     res.json({ tables: carromArena.getPublicTables() });
   });
 
+  app.post(
+    '/api/profile/video',
+    express.raw({ type: ['video/*', 'application/octet-stream'], limit: '26mb' }),
+    async (req, res) => {
+      const rawAuth = String(req.headers.authorization || '');
+      const token = rawAuth.replace(/^Bearer\s+/i, '').trim();
+      const decoded = await verifyFirebaseUserToken(token);
+      if (!decoded?.uid) {
+        res.status(401).json({ error: 'Authentication required to post a profile video.' });
+        return;
+      }
+
+      const body = req.body;
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        res.status(400).json({ error: 'Empty video payload.' });
+        return;
+      }
+      if (body.length > 25 * 1024 * 1024) {
+        res.status(413).json({ error: 'Video must be 25 MB or smaller.' });
+        return;
+      }
+
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      const origName = String(req.headers['x-video-filename'] || '').toLowerCase();
+      let ext = 'mp4';
+      if (contentType.includes('webm') || origName.endsWith('.webm')) {
+        ext = 'webm';
+      } else if (contentType.includes('quicktime') || origName.endsWith('.mov')) {
+        ext = 'mov';
+      } else if (contentType.includes('ogg') || origName.endsWith('.ogv')) {
+        ext = 'ogv';
+      }
+
+      const safeUid = decoded.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+      if (!safeUid) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+
+      try {
+        const existingFiles = await fs.promises.readdir(PROFILE_VIDEOS_DIR);
+        await Promise.all(
+          existingFiles
+            .filter((f) => f.startsWith(`${safeUid}_`))
+            .map((f) => fs.promises.unlink(path.join(PROFILE_VIDEOS_DIR, f)).catch(() => {}))
+        );
+
+        const filename = `${safeUid}_${Date.now()}.${ext}`;
+        const destPath = path.join(PROFILE_VIDEOS_DIR, filename);
+        await fs.promises.writeFile(destPath, body);
+        res.json({ ok: true, videoUrl: `/api/media/videos/${filename}` });
+      } catch (err) {
+        console.error('Failed to store profile video:', err);
+        res.status(500).json({ error: 'Failed to save video on server.' });
+      }
+    }
+  );
+
+  app.delete('/api/profile/video', async (req, res) => {
+    const rawAuth = String(req.headers.authorization || '');
+    const token = rawAuth.replace(/^Bearer\s+/i, '').trim();
+    const decoded = await verifyFirebaseUserToken(token);
+    if (!decoded?.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const safeUid = decoded.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    try {
+      const existingFiles = await fs.promises.readdir(PROFILE_VIDEOS_DIR);
+      await Promise.all(
+        existingFiles
+          .filter((f) => f.startsWith(`${safeUid}_`))
+          .map((f) => fs.promises.unlink(path.join(PROFILE_VIDEOS_DIR, f)).catch(() => {}))
+      );
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: true });
+    }
+  });
+
+  app.get('/api/media/videos/:filename', (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_-]+\.(mp4|webm|mov|ogv)$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid media filename.' });
+      return;
+    }
+    const fullPath = path.join(PROFILE_VIDEOS_DIR, filename);
+    if (!fs.existsSync(fullPath)) {
+      res.status(404).json({ error: 'Video not found.' });
+      return;
+    }
+    const mimeByExt: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mov': 'video/quicktime',
+      '.ogv': 'video/ogg',
+    };
+    const ext = path.extname(filename).toLowerCase();
+    res.sendFile(fullPath, {
+      headers: {
+        'Content-Type': mimeByExt[ext] || 'video/mp4',
+        'Cache-Control': 'public, max-age=86400',
+      },
+    });
+  });
+
   app.get('/api/admin/overview', async (req, res) => {
     const authResult = await verifyAdminBearerHeader(req.headers.authorization);
     if (!authResult.ok) {
@@ -520,6 +701,7 @@ async function startServer() {
         return;
       }
       clearRoomBotTimer(room);
+      clearRoomModerationTimers(room);
       broadcastToRoom(roomId, { type: 'room:ended', roomId });
       for (const c of clients.values()) {
         if (c.roomId === roomId) {
@@ -909,6 +1091,9 @@ async function startServer() {
           chat: [],
           game: null,
           botTimer: null,
+          bannedFromLive: new Map(),
+          chatBans: new Map(),
+          chatBanTimers: new Map(),
         };
 
         const hostParticipant: RoomParticipant = {
@@ -991,6 +1176,10 @@ async function startServer() {
         const room = liveRooms.get(roomId);
         if (!room) {
           sendJson(ws, { type: 'room:error', error: 'This live room has ended.' });
+          return;
+        }
+        if (room.bannedFromLive.has(client.uid)) {
+          sendJson(ws, { type: 'room:error', error: 'You are banned from this live room.' });
           return;
         }
         if (room.isPrivate) {
@@ -1130,6 +1319,7 @@ async function startServer() {
         const room = liveRooms.get(roomId);
         if (!room || room.hostUid !== client.uid) return;
         clearRoomBotTimer(room);
+        clearRoomModerationTimers(room);
         broadcastToRoom(roomId, { type: 'room:ended', roomId });
         for (const c of clients.values()) {
           if (c.roomId === roomId) c.roomId = null;
@@ -1189,6 +1379,201 @@ async function startServer() {
           room: serializeRoom(room, true),
         });
         broadcastRoomsSync();
+        return;
+      }
+
+      if (type === 'room:ban') {
+        const roomId = client.roomId;
+        const targetUid = String(msg.targetUid || '').trim();
+        if (!roomId || !targetUid || targetUid === client.uid) return;
+        const room = liveRooms.get(roomId);
+        if (!room || room.hostUid !== client.uid) return;
+
+        const meta = resolveUserMetaForRoom(room, targetUid, msg);
+        room.bannedFromLive.set(targetUid, {
+          uid: targetUid,
+          displayName: meta.displayName,
+          username: meta.username,
+          photoUrl: meta.photoUrl,
+          bannedAt: Date.now(),
+        });
+
+        const wasInRoom = room.participants.has(targetUid);
+        room.participants.delete(targetUid);
+        room.allowedUids.delete(targetUid);
+        for (const c of clients.values()) {
+          if (c.uid === targetUid && c.roomId === roomId) {
+            c.roomId = null;
+          }
+        }
+        if (room.game && removePlatoPlayer(room.game, targetUid)) {
+          broadcastRoomGame(room);
+          scheduleBotMoveIfNeeded(room);
+        }
+        if (wasInRoom) {
+          sendToUser(targetUid, {
+            type: 'room:kicked',
+            roomId,
+            reason: `You were banned from "${room.title}".`,
+          });
+          broadcastToRoom(roomId, {
+            type: 'room:peer-left',
+            roomId,
+            uid: targetUid,
+            room: serializeRoom(room, true),
+          });
+        } else {
+          broadcastToRoom(roomId, {
+            type: 'room:state',
+            roomId,
+            room: serializeRoom(room, true),
+          });
+        }
+        broadcastRoomsSync();
+        sendJson(ws, {
+          type: 'room:notice',
+          roomId,
+          text: `${meta.displayName} was banned from the live.`,
+        });
+        return;
+      }
+
+      if (type === 'room:unban') {
+        const roomId = client.roomId;
+        const targetUid = String(msg.targetUid || '').trim();
+        if (!roomId || !targetUid) return;
+        const room = liveRooms.get(roomId);
+        if (!room || room.hostUid !== client.uid) return;
+
+        const existing = room.bannedFromLive.get(targetUid);
+        if (!existing) return;
+        room.bannedFromLive.delete(targetUid);
+        broadcastToRoom(roomId, {
+          type: 'room:state',
+          roomId,
+          room: serializeRoom(room, true),
+        });
+        sendToUser(targetUid, {
+          type: 'room:notice',
+          roomId,
+          text: `You were unbanned from "${room.title}".`,
+        });
+        sendJson(ws, {
+          type: 'room:notice',
+          roomId,
+          text: `${existing.displayName} was unbanned from the live.`,
+        });
+        return;
+      }
+
+      if (type === 'room:chat-ban') {
+        const roomId = client.roomId;
+        const targetUid = String(msg.targetUid || '').trim();
+        const mode: '5m' | 'forever' = msg.mode === 'forever' ? 'forever' : '5m';
+        if (!roomId || !targetUid || targetUid === client.uid) return;
+        const room = liveRooms.get(roomId);
+        if (!room || room.hostUid !== client.uid) return;
+
+        const oldTimer = room.chatBanTimers.get(targetUid);
+        if (oldTimer) {
+          clearTimeout(oldTimer);
+          room.chatBanTimers.delete(targetUid);
+        }
+
+        const meta = resolveUserMetaForRoom(room, targetUid, msg);
+        const bannedAt = Date.now();
+        const expiresAt = mode === '5m' ? bannedAt + 5 * 60 * 1000 : null;
+
+        room.chatBans.set(targetUid, {
+          uid: targetUid,
+          displayName: meta.displayName,
+          username: meta.username,
+          photoUrl: meta.photoUrl,
+          mode,
+          bannedAt,
+          expiresAt,
+        });
+
+        if (mode === '5m') {
+          const timer = setTimeout(() => {
+            room.chatBanTimers.delete(targetUid);
+            if (liveRooms.get(roomId) !== room) return;
+            const current = room.chatBans.get(targetUid);
+            if (!current || current.bannedAt !== bannedAt) return;
+            room.chatBans.delete(targetUid);
+            broadcastToRoom(roomId, {
+              type: 'room:state',
+              roomId,
+              room: serializeRoom(room, true),
+            });
+            sendToUser(targetUid, {
+              type: 'room:notice',
+              roomId,
+              text: `Your 5-minute chat ban in "${room.title}" ended.`,
+            });
+          }, 5 * 60 * 1000);
+          room.chatBanTimers.set(targetUid, timer);
+        }
+
+        broadcastToRoom(roomId, {
+          type: 'room:state',
+          roomId,
+          room: serializeRoom(room, true),
+        });
+        sendToUser(targetUid, {
+          type: 'room:notice',
+          roomId,
+          text:
+            mode === 'forever'
+              ? `You were banned from chatting forever in "${room.title}".`
+              : `You were banned from chatting for 5 minutes in "${room.title}".`,
+        });
+        sendJson(ws, {
+          type: 'room:notice',
+          roomId,
+          text:
+            mode === 'forever'
+              ? `${meta.displayName} was banned from chatting forever.`
+              : `${meta.displayName} was banned from chatting for 5 minutes.`,
+        });
+        return;
+      }
+
+      if (type === 'room:chat-unban') {
+        const roomId = client.roomId;
+        const targetUid = String(msg.targetUid || '').trim();
+        const modeFilter = msg.mode === '5m' || msg.mode === 'forever' ? msg.mode : null;
+        if (!roomId || !targetUid) return;
+        const room = liveRooms.get(roomId);
+        if (!room || room.hostUid !== client.uid) return;
+
+        pruneExpiredChatBans(room);
+        const existing = room.chatBans.get(targetUid);
+        if (!existing) return;
+        if (modeFilter && existing.mode !== modeFilter) return;
+
+        const timer = room.chatBanTimers.get(targetUid);
+        if (timer) {
+          clearTimeout(timer);
+          room.chatBanTimers.delete(targetUid);
+        }
+        room.chatBans.delete(targetUid);
+
+        broadcastToRoom(roomId, {
+          type: 'room:state',
+          roomId,
+          room: serializeRoom(room, true),
+        });
+        sendToUser(targetUid, {
+          type: 'room:notice',
+          roomId,
+          text: `You can now chat again in "${room.title}".`,
+        });
+        sendJson(ws, {
+          type: 'room:notice',
+          roomId,
+          text: `${existing.displayName}'s chat ban was lifted.`,
+        });
         return;
       }
 
@@ -1332,6 +1717,34 @@ async function startServer() {
         if (!roomId) return;
         const room = liveRooms.get(roomId);
         if (!room) return;
+        if (pruneExpiredChatBans(room)) {
+          broadcastToRoom(roomId, {
+            type: 'room:state',
+            roomId,
+            room: serializeRoom(room, true),
+          });
+        }
+        const activeChatBan = room.chatBans.get(client.uid);
+        if (activeChatBan) {
+          if (activeChatBan.mode === 'forever') {
+            sendJson(ws, {
+              type: 'room:error',
+              error: 'You are banned from chatting forever in this live.',
+            });
+          } else {
+            const remSec = Math.max(
+              1,
+              Math.ceil(((activeChatBan.expiresAt || Date.now()) - Date.now()) / 1000)
+            );
+            const mins = Math.floor(remSec / 60);
+            const secs = remSec % 60;
+            sendJson(ws, {
+              type: 'room:error',
+              error: `You are banned from chatting (${mins}:${String(secs).padStart(2, '0')} remaining).`,
+            });
+          }
+          return;
+        }
         const text = String(msg.text || '').trim().slice(0, 300);
         if (!text) return;
 

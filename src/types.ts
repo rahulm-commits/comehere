@@ -13,6 +13,7 @@ export interface PublicProfile {
   socialPlatform: SocialPlatform;
   photoUrl: string;
   photos: string[];
+  videoUrl?: string;
   interests: string[];
   isDiscoverable: boolean;
   isBoosted: boolean;
@@ -112,6 +113,24 @@ export interface LiveRoomGameSummary {
   playerCount: number;
 }
 
+export interface RoomBanEntry {
+  uid: string;
+  displayName: string;
+  username: string;
+  photoUrl: string;
+  bannedAt: number;
+}
+
+export interface RoomChatBanEntry {
+  uid: string;
+  displayName: string;
+  username: string;
+  photoUrl: string;
+  mode: '5m' | 'forever';
+  bannedAt: number;
+  expiresAt: number | null;
+}
+
 export interface LiveRoomInfo {
   id: string;
   hostUid: string;
@@ -124,6 +143,8 @@ export interface LiveRoomInfo {
   participantCount: number;
   participants: RoomParticipant[];
   game?: LiveRoomGameSummary | null;
+  bannedFromLive?: RoomBanEntry[];
+  chatBans?: RoomChatBanEntry[];
 }
 
 export interface RoomChatMessage {

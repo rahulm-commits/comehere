@@ -11,12 +11,14 @@ import {
   Phone,
   PhoneOff,
   RefreshCw,
+  Sparkles,
   Video,
   VideoOff,
   Volume2,
   X,
 } from 'lucide-react';
 import { acquireCameraStreamForFacing } from '../lib/camera';
+import { createLensPipeline, LENS_OPTIONS, LensId, LensPipeline } from '../lib/videoLenses';
 import {
   clearOverlayHistoryOnUnmount,
   ensureOverlayHistoryActivated,
@@ -93,6 +95,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(callState.mode === 'video');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [selectedLens, setSelectedLens] = useState<LensId>('none');
+  const [lensMenuOpen, setLensMenuOpen] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [stageShareOpen, setStageShareOpen] = useState(false);
   const [stageShareIssue, setStageShareIssue] = useState<ScreenCaptureIssue>(null);
@@ -113,6 +117,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const miniVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const rawStreamRef = useRef<MediaStream | null>(null);
+  const lensPipelineRef = useRef<LensPipeline | null>(null);
+  const selectedLensRef = useRef<LensId>('none');
+  selectedLensRef.current = selectedLens;
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenCleanupRef = useRef<(() => void) | null>(null);
@@ -161,6 +169,37 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       clearOverlayHistoryOnUnmount(callState.callId);
     };
   }, [callState.callId]);
+
+  const buildOutboundStream = (raw: MediaStream, lens: LensId): MediaStream => {
+    const audioTracks = raw.getAudioTracks();
+    const rawVideoTracks = raw.getVideoTracks();
+    if (rawVideoTracks.length === 0) {
+      if (lensPipelineRef.current) {
+        lensPipelineRef.current.destroy();
+        lensPipelineRef.current = null;
+      }
+      return new MediaStream(audioTracks);
+    }
+    if (lens === 'none') {
+      if (lensPipelineRef.current) {
+        lensPipelineRef.current.destroy();
+        lensPipelineRef.current = null;
+      }
+      return new MediaStream([...audioTracks, rawVideoTracks[0]]);
+    }
+    if (!lensPipelineRef.current) {
+      const pipeline = createLensPipeline(new MediaStream([rawVideoTracks[0]]), lens);
+      if (pipeline) {
+        lensPipelineRef.current = pipeline;
+        return new MediaStream([...audioTracks, pipeline.track]);
+      }
+    } else {
+      lensPipelineRef.current.setLens(lens);
+      lensPipelineRef.current.setSourceStream(new MediaStream([rawVideoTracks[0]]));
+      return new MediaStream([...audioTracks, lensPipelineRef.current.track]);
+    }
+    return new MediaStream([...audioTracks, rawVideoTracks[0]]);
+  };
 
   const getLocalStreamRoles = (): Record<string, 'camera' | 'screen'> => {
     const roles: Record<string, 'camera' | 'screen'> = {};
@@ -435,8 +474,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       }
 
       if (stream) {
-        localStreamRef.current = stream;
-        setLocalStreamState(stream);
+        rawStreamRef.current = stream;
+        const outbound = buildOutboundStream(stream, selectedLensRef.current);
+        localStreamRef.current = outbound;
+        setLocalStreamState(outbound);
         setMicOn(stream.getAudioTracks().length > 0);
         setCamOn(stream.getVideoTracks().length > 0 && callState.mode === 'video');
       }
@@ -599,6 +640,9 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   useEffect(() => {
     return () => {
       void clearOngoingCallNotification();
+      lensPipelineRef.current?.destroy();
+      lensPipelineRef.current = null;
+      rawStreamRef.current?.getTracks().forEach((t) => t.stop());
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
       screenStreamRef.current?.getTracks().forEach((t) => t.stop());
       screenCleanupRef.current?.();
@@ -614,16 +658,17 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   };
 
   const toggleMic = async () => {
-    if (!localStreamRef.current || localStreamRef.current.getAudioTracks().length === 0) {
+    if (!rawStreamRef.current || rawStreamRef.current.getAudioTracks().length === 0) {
       try {
         const audio = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (!localStreamRef.current) {
-          localStreamRef.current = audio;
-          setLocalStreamState(audio);
+        if (!rawStreamRef.current) {
+          rawStreamRef.current = audio;
         } else {
-          audio.getAudioTracks().forEach((t) => localStreamRef.current!.addTrack(t));
-          setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+          audio.getAudioTracks().forEach((t) => rawStreamRef.current!.addTrack(t));
         }
+        const outbound = buildOutboundStream(rawStreamRef.current, selectedLensRef.current);
+        localStreamRef.current = outbound;
+        setLocalStreamState(outbound);
         setMicOn(true);
         await sendOffer();
       } catch {
@@ -632,31 +677,34 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       return;
     }
     const next = !micOn;
-    localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next));
+    rawStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next));
+    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = next));
     setMicOn(next);
   };
 
   const toggleCam = async () => {
-    if (!localStreamRef.current || localStreamRef.current.getVideoTracks().length === 0) {
+    if (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0) {
       try {
         const vid = await navigator.mediaDevices.getUserMedia({ video: { facingMode } });
-        const videoTrack = vid.getVideoTracks()[0];
-        if (!videoTrack) return;
-        if (!localStreamRef.current) {
-          localStreamRef.current = vid;
-          setLocalStreamState(vid);
+        const rawVideoTrack = vid.getVideoTracks()[0];
+        if (!rawVideoTrack) return;
+        if (!rawStreamRef.current) {
+          rawStreamRef.current = vid;
         } else {
-          localStreamRef.current.addTrack(videoTrack);
-          setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+          rawStreamRef.current.addTrack(rawVideoTrack);
         }
+        const outbound = buildOutboundStream(rawStreamRef.current, selectedLensRef.current);
+        localStreamRef.current = outbound;
+        setLocalStreamState(outbound);
+        const outboundTrack = outbound.getVideoTracks()[0] || rawVideoTrack;
         setCamOn(true);
         const pc = pcRef.current;
         if (pc) {
           const existingVideoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
           if (existingVideoSender) {
-            await existingVideoSender.replaceTrack(videoTrack);
+            await existingVideoSender.replaceTrack(outboundTrack);
           } else {
-            pc.addTrack(videoTrack, localStreamRef.current);
+            pc.addTrack(outboundTrack, outbound);
             await sendOffer();
           }
         }
@@ -666,20 +714,22 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       return;
     }
     const next = !camOn;
-    localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
+    rawStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
+    localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = next));
+    if (!next) setLensMenuOpen(false);
     setCamOn(next);
   };
 
   const reverseCamera = async () => {
     if (!camOn) return;
     const nextFacing = facingMode === 'user' ? 'environment' : 'user';
-    const currentVideoTrack = localStreamRef.current?.getVideoTracks()[0];
+    const currentVideoTrack = rawStreamRef.current?.getVideoTracks()[0];
     const currentDeviceId = currentVideoTrack?.getSettings?.().deviceId;
 
     const result = await acquireCameraStreamForFacing(nextFacing, currentDeviceId, () => {
-      const oldTracks = localStreamRef.current?.getVideoTracks() || [];
+      const oldTracks = rawStreamRef.current?.getVideoTracks() || [];
       oldTracks.forEach((t) => {
-        localStreamRef.current?.removeTrack(t);
+        rawStreamRef.current?.removeTrack(t);
         t.stop();
       });
     });
@@ -689,32 +739,58 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       return;
     }
 
-    const remainingOldTracks = (localStreamRef.current?.getVideoTracks() || []).filter(
+    const remainingOldTracks = (rawStreamRef.current?.getVideoTracks() || []).filter(
       (t) => t.id !== result.track.id
     );
     remainingOldTracks.forEach((t) => {
-      localStreamRef.current?.removeTrack(t);
+      rawStreamRef.current?.removeTrack(t);
       t.stop();
     });
 
-    if (!localStreamRef.current) {
-      localStreamRef.current = new MediaStream([result.track]);
+    if (!rawStreamRef.current) {
+      rawStreamRef.current = new MediaStream([result.track]);
     } else {
-      localStreamRef.current.addTrack(result.track);
+      rawStreamRef.current.addTrack(result.track);
     }
-    setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+    const outbound = buildOutboundStream(rawStreamRef.current, selectedLensRef.current);
+    localStreamRef.current = outbound;
+    setLocalStreamState(outbound);
     setFacingMode(result.facing);
 
+    const activeTrack = outbound.getVideoTracks()[0] || result.track;
     const pc = pcRef.current;
     if (pc) {
+      const screenTrackIds = new Set(screenStreamRef.current?.getTracks().map((t) => t.id) || []);
       const sender = pc
         .getSenders()
-        .find((s) => s.track?.kind === 'video' || !s.track);
+        .find((s) => (s.track?.kind === 'video' && !screenTrackIds.has(s.track.id)) || !s.track);
       if (sender) {
-        await sender.replaceTrack(result.track);
+        await sender.replaceTrack(activeTrack);
       } else {
-        pc.addTrack(result.track, localStreamRef.current);
+        pc.addTrack(activeTrack, outbound);
         await sendOffer();
+      }
+    }
+  };
+
+  const selectLens = async (lens: LensId) => {
+    setSelectedLens(lens);
+    selectedLensRef.current = lens;
+    if (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0) {
+      return;
+    }
+    const outbound = buildOutboundStream(rawStreamRef.current, lens);
+    localStreamRef.current = outbound;
+    setLocalStreamState(outbound);
+    const activeTrack = outbound.getVideoTracks()[0] || null;
+    const pc = pcRef.current;
+    if (pc && activeTrack) {
+      const screenTrackIds = new Set(screenStreamRef.current?.getTracks().map((t) => t.id) || []);
+      const sender = pc
+        .getSenders()
+        .find((s) => s.track?.kind === 'video' && !screenTrackIds.has(s.track.id));
+      if (sender) {
+        await sender.replaceTrack(activeTrack).catch(() => {});
       }
     }
   };
@@ -1150,6 +1226,55 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
               </div>
             )}
 
+            {camOn && lensMenuOpen && (
+              <div className="absolute bottom-24 left-1/2 -translate-x-1/2 z-30 w-[94vw] max-w-md p-3 rounded-3xl bg-[#13151E]/95 backdrop-blur-xl border border-white/15 shadow-2xl space-y-2">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Camera Filters</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLensMenuOpen(false)}
+                    className="w-6 h-6 rounded-full bg-white/10 text-zinc-300 flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                  {LENS_OPTIONS.map((lens) => {
+                    const active = selectedLens === lens.id;
+                    return (
+                      <button
+                        key={lens.id}
+                        type="button"
+                        onClick={() => void selectLens(lens.id)}
+                        className={`shrink-0 min-h-[40px] px-3 py-1 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-white text-zinc-950 border-white'
+                            : 'bg-[#1A1D28] text-zinc-200 border-white/10 hover:bg-[#242838]'
+                        }`}
+                      >
+                        <span className="text-sm leading-none">{lens.emoji}</span>
+                        <span className="flex flex-col items-start leading-tight text-left">
+                          <span>{lens.label}</span>
+                          {lens.subtitle && (
+                            <span
+                              className={`text-[9px] font-medium ${
+                                active ? 'text-zinc-600' : 'text-zinc-400'
+                              }`}
+                            >
+                              {lens.subtitle}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {camOn && localStreamState && (
               <video
                 ref={localVideoRef}
@@ -1163,7 +1288,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
             )}
           </div>
 
-          <div className="h-20 border-t border-white/10 bg-[#10121A] flex items-center justify-center gap-3 sm:gap-4 px-4 shrink-0">
+          <div className="h-20 border-t border-white/10 bg-[#10121A] flex items-center justify-center gap-2.5 sm:gap-4 px-4 shrink-0">
             <button
               type="button"
               onClick={() => void toggleMic()}
@@ -1194,6 +1319,22 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                 className="w-12 h-12 rounded-full bg-[#1D202C] text-white flex items-center justify-center cursor-pointer"
               >
                 <RefreshCw className="w-5 h-5" />
+              </button>
+            )}
+
+            {camOn && (
+              <button
+                type="button"
+                onClick={() => setLensMenuOpen((v) => !v)}
+                aria-label="Camera filters"
+                title="Filters (Elegance by K Tanay)"
+                className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer ${
+                  lensMenuOpen || selectedLens !== 'none'
+                    ? 'bg-white text-zinc-950'
+                    : 'bg-[#1D202C] text-white'
+                }`}
+              >
+                <Sparkles className="w-5 h-5" />
               </button>
             )}
 

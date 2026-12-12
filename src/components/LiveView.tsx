@@ -8,6 +8,7 @@ import {
   MonitorUp,
   Radio,
   RefreshCw,
+  Sparkles,
   Users,
   Video,
   VideoOff,
@@ -15,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { acquireCameraStreamForFacing, CameraFacing } from '../lib/camera';
+import { getLensPreviewCssFilter, LENS_OPTIONS, LensId } from '../lib/videoLenses';
 import { LiveRoomInfo, PlatoGameId, PublicProfile } from '../types';
 import { getPlatoGameMeta, PLATO_GAMES_CATALOG } from './games/catalog';
 
@@ -29,6 +31,7 @@ interface LiveViewProps {
     isPrivate: boolean;
     camOn: boolean;
     micOn: boolean;
+    lens: LensId;
   }) => void;
   onJoinLive: (room: LiveRoomInfo) => void;
   onPlayPlatoGame: (gameId: PlatoGameId) => void;
@@ -55,6 +58,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
   const [micOn, setMicOn] = useState(true);
   const [facingMode, setFacingMode] = useState<CameraFacing>('user');
   const [appliedFacingMode, setAppliedFacingMode] = useState<CameraFacing>('user');
+  const [selectedLens, setSelectedLens] = useState<LensId>('none');
   const [previewNotice, setPreviewNotice] = useState<string | null>(null);
   const [hasPreviewStream, setHasPreviewStream] = useState(false);
 
@@ -158,6 +162,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
       isPrivate,
       camOn,
       micOn,
+      lens: selectedLens,
     });
   };
 
@@ -409,7 +414,11 @@ export const LiveView: React.FC<LiveViewProps> = ({
               autoPlay
               playsInline
               muted
-              className={`absolute inset-0 w-full h-full object-cover ${
+              style={{
+                filter:
+                  selectedLens === 'none' ? undefined : getLensPreviewCssFilter(selectedLens),
+              }}
+              className={`absolute inset-0 w-full h-full object-cover transition-[filter] duration-200 ${
                 appliedFacingMode === 'user' ? 'scale-x-[-1]' : ''
               }`}
             />
@@ -517,6 +526,44 @@ export const LiveView: React.FC<LiveViewProps> = ({
               placeholder={`Enter title (${currentUser.displayName}'s Live)`}
               className="w-full min-h-[48px] px-4 rounded-2xl bg-black/55 backdrop-blur-md border border-white/20 text-sm text-white placeholder:text-zinc-300/80 focus:outline-none focus:border-white"
             />
+
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span>Camera Filters</span>
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                {LENS_OPTIONS.map((lens) => {
+                  const active = selectedLens === lens.id;
+                  return (
+                    <button
+                      key={lens.id}
+                      type="button"
+                      onClick={() => setSelectedLens(lens.id)}
+                      className={`shrink-0 min-h-[40px] px-3 py-1 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border backdrop-blur-md transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white text-zinc-950 border-white'
+                          : 'bg-black/55 text-zinc-100 border-white/15 hover:bg-black/75'
+                      }`}
+                    >
+                      <span className="text-sm leading-none">{lens.emoji}</span>
+                      <span className="flex flex-col items-start leading-tight text-left">
+                        <span>{lens.label}</span>
+                        {lens.subtitle && (
+                          <span
+                            className={`text-[9px] font-medium ${
+                              active ? 'text-zinc-600' : 'text-zinc-300/80'
+                            }`}
+                          >
+                            {lens.subtitle}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div className="flex items-center gap-2.5">
               <button

@@ -53,12 +53,12 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
   onClose,
 }) => {
   const [selectedUids, setSelectedUids] = useState<string[]>([]);
-  const [ochoMaxPlayers, setOchoMaxPlayers] = useState<number>(8);
-  const [carromMaxPlayers, setCarromMaxPlayers] = useState<2 | 4>(2);
+  const [pendingSizeGame, setPendingSizeGame] = useState<'carroms' | 'ocho' | null>(null);
 
   useEffect(() => {
     if (open) {
       setSelectedUids(currentUid ? [currentUid] : []);
+      setPendingSizeGame(null);
     }
   }, [open, currentUid]);
 
@@ -72,6 +72,16 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
     );
   };
 
+  const launchGame = (gameId: PlatoGameId, maxPlayers?: number) => {
+    onSelectGame(
+      gameId,
+      isHost && selectedUids.length > 0 ? selectedUids : undefined,
+      maxPlayers
+    );
+    setPendingSizeGame(null);
+    onClose();
+  };
+
   return (
     <div className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="w-full sm:max-w-xl bg-[#131620] border border-white/12 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 max-h-[86dvh] flex flex-col shadow-2xl">
@@ -81,11 +91,19 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
               <Gamepad2 className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-display text-lg font-bold text-white">Plato Games</h3>
+              <h3 className="font-display text-lg font-bold text-white">
+                {pendingSizeGame === 'carroms'
+                  ? 'Carroms · Select Players'
+                  : pendingSizeGame === 'ocho'
+                    ? 'Ocho · Select Players'
+                    : 'Plato Games'}
+              </h3>
               <p className="text-xs text-zinc-400">
-                {isHost && otherParticipants.length > 0
-                  ? 'Select live players below or let anyone tap Join'
-                  : 'Pick a game — live viewers can tap Join or play vs Bot'}
+                {pendingSizeGame
+                  ? 'Choose how many players for this match'
+                  : isHost && otherParticipants.length > 0
+                    ? 'Select live players below or let anyone tap Join'
+                    : 'Pick a game — live viewers can tap Join or play vs Bot'}
               </p>
             </div>
           </div>
@@ -139,101 +157,92 @@ export const PlatoGamePickerModal: React.FC<PlatoGamePickerModalProps> = ({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 shrink-0">
-          <div className="px-3 py-2 rounded-2xl bg-[#181C28] border border-white/10 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-white">Carrom Table</p>
-              <p className="text-[11px] text-zinc-400">2P or 4P teams</p>
-            </div>
-            <div className="flex items-center gap-1 p-1 rounded-xl bg-[#10131C] border border-white/10 shrink-0">
-              {([2, 4] as const).map((seats) => (
+        {pendingSizeGame ? (
+          <div className="space-y-4 py-2">
+            {pendingSizeGame === 'carroms' ? (
+              <div className="grid grid-cols-2 gap-3">
+                {([2, 4] as const).map((seats) => (
+                  <button
+                    key={seats}
+                    type="button"
+                    onClick={() => launchGame('carroms', seats)}
+                    className="p-4 rounded-2xl bg-gradient-to-br from-teal-500/20 to-amber-500/15 bg-[#181C28] border border-white/15 hover:border-white/40 text-left space-y-1 transition-colors cursor-pointer"
+                  >
+                    <p className="font-display text-lg font-bold text-white">{seats} Players</p>
+                    <p className="text-xs text-zinc-300">
+                      {seats === 2 ? '1v1 Classic Carroms' : '2v2 Doubles Teams'}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-4 gap-2.5">
+                {[2, 3, 4, 5, 6, 7, 8].map((seats) => (
+                  <button
+                    key={seats}
+                    type="button"
+                    onClick={() => launchGame('ocho', seats)}
+                    className="min-h-[56px] rounded-2xl bg-gradient-to-br from-violet-500/20 to-pink-500/15 bg-[#181C28] border border-white/15 hover:border-white/40 text-white font-display font-bold text-base flex flex-col items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <span>{seats}</span>
+                    <span className="text-[10px] font-normal text-zinc-300">Players</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setPendingSizeGame(null)}
+              className="w-full min-h-[42px] rounded-full bg-[#1E2230] hover:bg-[#272C3E] text-zinc-200 text-xs font-semibold cursor-pointer"
+            >
+              Back to all games
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2.5 overflow-y-auto pr-1 pb-2">
+            {PLATO_GAMES_CATALOG.map((g) => {
+              const isActive = g.id === activeGameId;
+              return (
                 <button
-                  key={seats}
+                  key={g.id}
                   type="button"
-                  onClick={() => setCarromMaxPlayers(seats)}
-                  className={`min-w-[36px] h-7 px-2 rounded-lg text-xs font-bold font-mono-tabular whitespace-nowrap transition-colors cursor-pointer ${
-                    carromMaxPlayers === seats
-                      ? 'bg-white text-zinc-950'
-                      : 'text-zinc-300 hover:text-white'
+                  onClick={() => {
+                    if (g.id === 'carroms' || g.id === 'ocho') {
+                      setPendingSizeGame(g.id);
+                      return;
+                    }
+                    launchGame(g.id);
+                  }}
+                  className={`text-left p-3.5 rounded-2xl border transition-colors cursor-pointer flex flex-col gap-1.5 ${
+                    isActive
+                      ? 'bg-white text-zinc-950 border-white'
+                      : `bg-gradient-to-br ${g.accentBg} bg-[#181C28] border-white/10 hover:border-white/25 text-white`
                   }`}
                 >
-                  {seats}P
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="px-3 py-2 rounded-2xl bg-[#181C28] border border-white/10 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-white">Ocho Size</p>
-              <p className="text-[11px] text-zinc-400">2–8 players</p>
-            </div>
-            <div className="flex items-center gap-0.5 p-1 rounded-xl bg-[#10131C] border border-white/10 shrink-0">
-              {[2, 3, 4, 5, 6, 7, 8].map((seats) => (
-                <button
-                  key={seats}
-                  type="button"
-                  onClick={() => setOchoMaxPlayers(seats)}
-                  className={`min-w-[24px] h-7 px-1 rounded-lg text-xs font-bold font-mono-tabular whitespace-nowrap transition-colors cursor-pointer ${
-                    ochoMaxPlayers === seats
-                      ? 'bg-white text-zinc-950'
-                      : 'text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  {seats}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2.5 overflow-y-auto pr-1 pb-2">
-          {PLATO_GAMES_CATALOG.map((g) => {
-            const isActive = g.id === activeGameId;
-            return (
-              <button
-                key={g.id}
-                type="button"
-                onClick={() => {
-                  onSelectGame(
-                    g.id,
-                    isHost && selectedUids.length > 0 ? selectedUids : undefined,
-                    g.id === 'carroms'
-                      ? carromMaxPlayers
-                      : g.id === 'ocho'
-                        ? ochoMaxPlayers
-                        : undefined
-                  );
-                  onClose();
-                }}
-                className={`text-left p-3.5 rounded-2xl border transition-colors cursor-pointer flex flex-col gap-1.5 ${
-                  isActive
-                    ? 'bg-white text-zinc-950 border-white'
-                    : `bg-gradient-to-br ${g.accentBg} bg-[#181C28] border-white/10 hover:border-white/25 text-white`
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xl">{g.badgeIcon}</span>
-                  <span
-                    className={`text-[10px] font-semibold ${
-                      isActive ? 'text-zinc-600' : 'text-zinc-400'
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xl">{g.badgeIcon}</span>
+                    <span
+                      className={`text-[10px] font-semibold ${
+                        isActive ? 'text-zinc-600' : 'text-zinc-400'
+                      }`}
+                    >
+                      {g.playersLabel}
+                    </span>
+                  </div>
+                  <p className="font-display text-sm font-bold leading-tight">{g.name}</p>
+                  <p
+                    className={`text-[11px] leading-snug line-clamp-2 ${
+                      isActive ? 'text-zinc-700' : 'text-zinc-300'
                     }`}
                   >
-                    {g.playersLabel}
-                  </span>
-                </div>
-                <p className="font-display text-sm font-bold leading-tight">{g.name}</p>
-                <p
-                  className={`text-[11px] leading-snug line-clamp-2 ${
-                    isActive ? 'text-zinc-700' : 'text-zinc-300'
-                  }`}
-                >
-                  {g.tagline}
-                </p>
-              </button>
-            );
-          })}
-        </div>
+                    {g.tagline}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

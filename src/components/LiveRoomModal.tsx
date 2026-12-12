@@ -4,7 +4,9 @@ import {
   ArrowDownCircle,
   ArrowLeft,
   ArrowUpCircle,
+  Ban,
   Check,
+  Clock,
   Eye,
   Flag,
   Gamepad2,
@@ -14,6 +16,7 @@ import {
   LogOut,
   Maximize2,
   MessageCircle,
+  MessageSquareOff,
   Mic,
   MicOff,
   Minimize2,
@@ -24,6 +27,7 @@ import {
   Send,
   Settings,
   Share2,
+  ShieldCheck,
   Sparkles,
   UserPlus,
   UserX,
@@ -69,6 +73,7 @@ import { PlatoGamePickerModal, PlatoGameStage } from './games/PlatoGameStage';
 interface LiveRoomModalProps {
   room: LiveRoomInfo;
   currentUser: PublicProfile;
+  initialLens?: LensId;
   expandNonce?: number;
   minimized: boolean;
   onMinimizedChange: (minimized: boolean) => void;
@@ -87,6 +92,17 @@ interface LiveRoomModalProps {
   onPullUpWatcher: (targetUid: string) => void;
   onMoveToWatcher: (targetUid: string) => void;
   onKickParticipant: (targetUid: string) => void;
+  onBanParticipant: (
+    targetUid: string,
+    meta?: { displayName?: string; username?: string; photoUrl?: string }
+  ) => void;
+  onUnbanParticipant: (targetUid: string) => void;
+  onBanParticipantChat: (
+    targetUid: string,
+    mode: '5m' | 'forever',
+    meta?: { displayName?: string; username?: string; photoUrl?: string }
+  ) => void;
+  onUnbanParticipantChat: (targetUid: string, mode?: '5m' | 'forever') => void;
   onEndRoom: (roomId: string) => void;
   onMuteParticipant: (targetUid: string, muted: boolean) => void;
   onUpdateRoomTitle: (title: string) => void;
@@ -208,6 +224,7 @@ function getSpotlightStripGridClass(count: number): string {
 export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   room,
   currentUser,
+  initialLens = 'none',
   expandNonce,
   minimized,
   onMinimizedChange,
@@ -221,6 +238,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   onPullUpWatcher,
   onMoveToWatcher,
   onKickParticipant,
+  onBanParticipant,
+  onUnbanParticipant,
+  onBanParticipantChat,
+  onUnbanParticipantChat,
   onEndRoom,
   onMuteParticipant,
   onUpdateRoomTitle,
@@ -257,14 +278,22 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   const [camOn, setCamOn] = useState(myParticipant?.camOn ?? false);
   const [micOn, setMicOn] = useState(myParticipant?.micOn ?? false);
   const [facingMode, setFacingMode] = useState<CameraFacing>('user');
-  const [selectedLens, setSelectedLens] = useState<LensId>('none');
+  const [selectedLens, setSelectedLens] = useState<LensId>(initialLens);
   const [screenSharing, setScreenSharing] = useState(false);
   const [screenAudioOn, setScreenAudioOn] = useState(false);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
   const [overlayMode, setOverlayMode] = useState<'clean' | 'chat' | 'people'>('chat');
+  const [peopleTab, setPeopleTab] = useState<'active' | 'banned'>('active');
   const [panelSubView, setPanelSubView] = useState<'main' | 'invite' | 'report'>('main');
+  const [moderationTarget, setModerationTarget] = useState<{
+    uid: string;
+    displayName: string;
+    username: string;
+    photoUrl: string;
+  } | null>(null);
+  const [nowTs, setNowTs] = useState(() => Date.now());
   const [invitedUids, setInvitedUids] = useState<string[]>([]);
   const [titleDraft, setTitleDraft] = useState(room.title);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -302,7 +331,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   const localScreenRef = useRef<MediaStream | null>(null);
   const screenCleanupRef = useRef<(() => void) | null>(null);
   const lensPipelineRef = useRef<LensPipeline | null>(null);
-  const selectedLensRef = useRef<LensId>('none');
+  const selectedLensRef = useRef<LensId>(initialLens);
   selectedLensRef.current = selectedLens;
   const facingModeRef = useRef<CameraFacing>('user');
   facingModeRef.current = facingMode;
@@ -1174,8 +1203,58 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
   const hasVideoGrid = videoStageParticipants.length > 0 || Boolean(spotlightScreenStream);
 
+  const bannedFromLive = room.bannedFromLive || [];
+  const activeChatBans = (room.chatBans || []).filter(
+    (b) => b.mode === 'forever' || b.expiresAt === null || b.expiresAt > nowTs
+  );
+  const fiveMinChatBans = activeChatBans.filter((b) => b.mode === '5m');
+  const foreverChatBans = activeChatBans.filter((b) => b.mode === 'forever');
+  const bannedPeopleCount = new Set([
+    ...bannedFromLive.map((b) => b.uid),
+    ...activeChatBans.map((b) => b.uid),
+  ]).size;
+  const myChatBan = activeChatBans.find((b) => b.uid === currentUser.uid) || null;
+
+  useEffect(() => {
+    if (fiveMinChatBans.length === 0 && !myChatBan) return;
+    setNowTs(Date.now());
+    const id = setInterval(() => setNowTs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [fiveMinChatBans.length, Boolean(myChatBan)]);
+
+  const formatBanRemaining = (expiresAt: number | null) => {
+    if (expiresAt === null) return '';
+    const remSec = Math.max(0, Math.ceil((expiresAt - nowTs) / 1000));
+    const m = Math.floor(remSec / 60);
+    const s = remSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  const openCommenterModal = (m: RoomChatMessage) => {
+    if (!m.uid || m.uid === 'moderator') return;
+    const p = room.participants.find((part) => part.uid === m.uid);
+    const liveBan = bannedFromLive.find((b) => b.uid === m.uid);
+    const cBan = activeChatBans.find((b) => b.uid === m.uid);
+    setModerationTarget({
+      uid: m.uid,
+      displayName: p?.displayName || liveBan?.displayName || cBan?.displayName || m.displayName,
+      username: p?.username || liveBan?.username || cBan?.username || 'user',
+      photoUrl: p?.photoUrl || liveBan?.photoUrl || cBan?.photoUrl || m.photoUrl,
+    });
+  };
+
+  const openParticipantModal = (p: RoomParticipant) => {
+    setModerationTarget({
+      uid: p.uid,
+      displayName: p.displayName,
+      username: p.username,
+      photoUrl: p.photoUrl,
+    });
+  };
+
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (myChatBan) return;
     const clean = chatInput.trim();
     if (!clean) return;
     onSendChat(clean);
@@ -1722,15 +1801,24 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                   ) : (
                     chatMessages.map((m) => {
                       const isMine = m.uid === currentUser.uid;
+                      const clickable = Boolean(m.uid && m.uid !== 'moderator');
                       return (
-                        <div key={m.id} className="flex items-start gap-2 text-xs">
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={!clickable}
+                          onClick={() => openCommenterModal(m)}
+                          className={`w-full text-left flex items-start gap-2 text-xs ${
+                            clickable ? 'cursor-pointer group' : 'cursor-default'
+                          }`}
+                        >
                           <img
                             src={m.photoUrl || currentUser.photoUrl}
                             alt={m.displayName}
                             referrerPolicy="no-referrer"
-                            className="w-6 h-6 rounded-full object-cover shrink-0 mt-0.5"
+                            className="w-6 h-6 rounded-full object-cover shrink-0 mt-0.5 ring-1 ring-white/10 group-hover:ring-white/40"
                           />
-                          <div className="min-w-0 flex-1 bg-white/[0.05] rounded-2xl px-2.5 py-1.5">
+                          <div className="min-w-0 flex-1 bg-white/[0.05] group-hover:bg-white/[0.1] rounded-2xl px-2.5 py-1.5 transition-colors">
                             <span
                               className={`font-bold mr-1.5 ${
                                 isMine ? 'text-violet-300' : 'text-zinc-200'
@@ -1740,34 +1828,45 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                             </span>
                             <span className="text-zinc-100 break-words">{m.text}</span>
                           </div>
-                        </div>
+                        </button>
                       );
                     })
                   )}
                   <div ref={gameChatEndRef} />
                 </div>
 
-                <form
-                  onSubmit={handleChatSubmit}
-                  className="p-2.5 border-t border-white/[0.08] flex items-center gap-2 shrink-0"
-                >
-                  <input
-                    type="text"
-                    maxLength={300}
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Message in live..."
-                    className="flex-1 min-w-0 min-h-[38px] px-3.5 rounded-full bg-[#191C26] border border-white/10 text-xs text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!chatInput.trim()}
-                    aria-label="Send live message"
-                    className="min-w-[38px] min-h-[38px] rounded-full bg-white text-zinc-950 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                {myChatBan ? (
+                  <div className="p-2.5 border-t border-white/[0.08] bg-rose-500/15 text-rose-200 text-xs flex items-center gap-2 shrink-0">
+                    <MessageSquareOff className="w-4 h-4 shrink-0 text-rose-300" />
+                    <span className="truncate">
+                      {myChatBan.mode === 'forever'
+                        ? 'You are banned from chatting forever in this live.'
+                        : `Chat banned · ${formatBanRemaining(myChatBan.expiresAt)} remaining`}
+                    </span>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handleChatSubmit}
+                    className="p-2.5 border-t border-white/[0.08] flex items-center gap-2 shrink-0"
                   >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
+                    <input
+                      type="text"
+                      maxLength={300}
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      placeholder="Message in live..."
+                      className="flex-1 min-w-0 min-h-[38px] px-3.5 rounded-full bg-[#191C26] border border-white/10 text-xs text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!chatInput.trim()}
+                      aria-label="Send live message"
+                      className="min-w-[38px] min-h-[38px] rounded-full bg-white text-zinc-950 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </form>
+                )}
               </div>
             )}
           </div>
@@ -2024,23 +2123,32 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         {overlayMode === 'chat' && !roomGame && (
           <div className="pointer-events-none absolute left-3 right-16 bottom-3 z-20 flex flex-col justify-end gap-2 max-h-[38dvh]">
             <div className="pointer-events-auto overflow-y-auto no-scrollbar space-y-1.5 pr-1">
-              {chatMessages.map((m) => (
-                <div
-                  key={m.id}
-                  className="inline-flex items-start gap-2 max-w-full px-3 py-1.5 rounded-2xl bg-black/40 backdrop-blur-sm text-xs text-white"
-                >
-                  <img
-                    src={m.photoUrl || currentUser.photoUrl}
-                    alt={m.displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-5 h-5 rounded-full object-cover shrink-0 mt-0.5"
-                  />
-                  <div className="min-w-0 leading-snug">
-                    <span className="font-bold text-zinc-100 mr-1.5">{m.displayName}</span>
-                    <span className="text-zinc-100/95 break-words">{m.text}</span>
+              {chatMessages.map((m) => {
+                const clickable = Boolean(m.uid && m.uid !== 'moderator');
+                return (
+                  <div key={m.id} className="flex justify-start">
+                    <button
+                      type="button"
+                      disabled={!clickable}
+                      onClick={() => openCommenterModal(m)}
+                      className={`inline-flex items-start gap-2 max-w-full px-3 py-1.5 rounded-2xl bg-black/45 backdrop-blur-sm text-left text-xs text-white transition-colors ${
+                        clickable ? 'hover:bg-black/65 cursor-pointer' : 'cursor-default'
+                      }`}
+                    >
+                      <img
+                        src={m.photoUrl || currentUser.photoUrl}
+                        alt={m.displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-5 h-5 rounded-full object-cover shrink-0 mt-0.5"
+                      />
+                      <div className="min-w-0 leading-snug">
+                        <span className="font-bold text-zinc-100 mr-1.5">{m.displayName}</span>
+                        <span className="text-zinc-100/95 break-words">{m.text}</span>
+                      </div>
+                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
               <div ref={floatingChatEndRef} />
             </div>
 
@@ -2261,203 +2369,443 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
           </div>
         ) : (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            {/* Upper Half: Streamers & Watchers List with Kick Out + Host Mute */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 border-b border-white/[0.08]">
-              {!isOnStage && (
-                <div className="p-2.5 rounded-2xl bg-[#181B25]/90 border border-white/[0.06] flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-zinc-300">Want to join stage?</span>
-                  <button
-                    type="button"
-                    onClick={() => onRaiseHand(!hasRaisedHand)}
-                    className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer shrink-0 ${
-                      hasRaisedHand
-                        ? 'bg-amber-300 text-zinc-950'
-                        : 'bg-white text-zinc-950'
-                    }`}
-                  >
-                    <Hand className="w-3.5 h-3.5" />
-                    <span>{hasRaisedHand ? 'Raised' : 'Raise'}</span>
-                  </button>
-                </div>
-              )}
-
-              <div className="space-y-1.5">
-                <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
-                  Streamers ({stageParticipants.length})
-                </div>
-                {stageParticipants.map((p) => {
-                  const isMe = p.uid === currentUser.uid;
-                  return (
-                    <div
-                      key={p.uid}
-                      className="p-2 rounded-2xl bg-[#181B25]/85 flex items-center justify-between gap-2"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <img
-                          src={p.photoUrl || currentUser.photoUrl}
-                          alt={p.displayName}
-                          referrerPolicy="no-referrer"
-                          className="w-8 h-8 rounded-full object-cover shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-white truncate">
-                            {p.displayName} {isMe ? '(You)' : ''}
-                            {p.uid === room.hostUid ? ' · Host' : ''}
-                          </p>
-                          <p className="text-[10px] text-zinc-400 truncate">
-                            {p.camOn ? 'Cam on' : 'Cam off'} · {p.micOn ? 'Mic on' : 'Muted'}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {!isMe && !friendUids.has(p.uid) && !p.uid.startsWith('community_') && (
-                          <button
-                            type="button"
-                            onClick={() => onAddParticipantFriend(p)}
-                            aria-label={`Add ${p.displayName}`}
-                            className="w-7 h-7 rounded-full bg-white text-zinc-950 flex items-center justify-center cursor-pointer"
-                          >
-                            <UserPlus className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {isHost && !isMe && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => onMuteParticipant(p.uid, p.micOn)}
-                              title={p.micOn ? 'Mute participant' : 'Unmute participant'}
-                              aria-label={p.micOn ? `Mute ${p.displayName}` : `Unmute ${p.displayName}`}
-                              className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
-                                p.micOn
-                                  ? 'bg-[#242838] hover:bg-amber-400 hover:text-zinc-950 text-zinc-200'
-                                  : 'bg-rose-600 text-white'
-                              }`}
-                            >
-                              {p.micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onMoveToWatcher(p.uid)}
-                              title="Move to watchers"
-                              aria-label={`Move ${p.displayName} to watchers`}
-                              className="w-7 h-7 rounded-full bg-[#242838] hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 flex items-center justify-center cursor-pointer"
-                            >
-                              <ArrowDownCircle className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onKickParticipant(p.uid)}
-                              title="Kick out of live"
-                              aria-label={`Kick ${p.displayName}`}
-                              className="w-7 h-7 rounded-full bg-rose-600/80 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
-                            >
-                              <UserX className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        )}
-                        {isMe && (
-                          <button
-                            type="button"
-                            onClick={() => onKickParticipant(currentUser.uid)}
-                            title="Kick yourself out of live"
-                            className="h-7 px-2.5 rounded-full bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
-                          >
-                            <LogOut className="w-3 h-3" />
-                            <span>Kick out</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+            {isHost && (
+              <div className="px-3 pt-2.5 pb-1.5 border-b border-white/[0.06] grid grid-cols-2 gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPeopleTab('active')}
+                  className={`min-h-[34px] px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                    peopleTab === 'active'
+                      ? 'bg-white text-zinc-950'
+                      : 'bg-[#181B25] text-zinc-300 hover:bg-[#222634]'
+                  }`}
+                >
+                  <span>In Live</span>
+                  <span className="font-mono-tabular text-[11px]">({room.participants.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPeopleTab('banned')}
+                  className={`min-h-[34px] px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                    peopleTab === 'banned'
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-[#181B25] text-zinc-300 hover:bg-[#222634]'
+                  }`}
+                >
+                  <Ban className="w-3.5 h-3.5 shrink-0" />
+                  <span>Banned</span>
+                  <span className="font-mono-tabular text-[11px]">({bannedPeopleCount})</span>
+                </button>
               </div>
+            )}
 
-              <div className="space-y-1.5">
-                <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
-                  Watchers ({watchers.length})
-                </div>
-                {watchers.length === 0 ? (
-                  <p className="text-[11px] text-zinc-500 text-center py-2">
-                    No watchers yet
-                  </p>
+            {isHost && peopleTab === 'banned' ? (
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-4 border-b border-white/[0.08]">
+                {bannedPeopleCount === 0 ? (
+                  <div className="text-center py-8 space-y-1.5">
+                    <ShieldCheck className="w-7 h-7 text-zinc-500 mx-auto" />
+                    <p className="text-xs font-semibold text-zinc-300">No banned people</p>
+                    <p className="text-[11px] text-zinc-500">
+                      Anyone banned from this live or from chatting will appear here to unban.
+                    </p>
+                  </div>
                 ) : (
-                  [...watchers]
-                    .sort((a, b) => Number(b.handRaised) - Number(a.handRaised))
-                    .map((w) => {
-                      const isMe = w.uid === currentUser.uid;
-                      return (
-                        <div
-                          key={w.uid}
-                          className="p-2 rounded-2xl bg-[#181B25]/85 flex items-center justify-between gap-2"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <img
-                              src={w.photoUrl || currentUser.photoUrl}
-                              alt={w.displayName}
-                              referrerPolicy="no-referrer"
-                              className="w-8 h-8 rounded-full object-cover shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-white truncate">
-                                {w.displayName} {isMe ? '(You)' : ''}
-                              </p>
-                              <p className="text-[10px] text-zinc-400 truncate">
-                                {w.handRaised ? '✋ Hand raised' : 'Watching'}
-                              </p>
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
+                        Banned from Live ({bannedFromLive.length})
+                      </div>
+                      {bannedFromLive.length === 0 ? (
+                        <p className="text-[11px] text-zinc-500 px-1">None</p>
+                      ) : (
+                        bannedFromLive.map((b) => (
+                          <div
+                            key={`live_ban_${b.uid}`}
+                            onClick={() => onUnbanParticipant(b.uid)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onUnbanParticipant(b.uid);
+                              }
+                            }}
+                            className="p-2 rounded-2xl bg-[#181B25]/85 hover:bg-[#212534] border border-rose-500/20 flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <img
+                                src={b.photoUrl || currentUser.photoUrl}
+                                alt={b.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-8 h-8 rounded-full object-cover shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-white truncate">
+                                  {b.displayName}
+                                </p>
+                                <p className="text-[10px] text-rose-300 truncate">
+                                  Banned from live · Tap to unban
+                                </p>
+                              </div>
                             </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onUnbanParticipant(b.uid);
+                              }}
+                              className="h-7 px-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-[10px] cursor-pointer shrink-0"
+                            >
+                              Unban
+                            </button>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {!isMe && !friendUids.has(w.uid) && !w.uid.startsWith('community_') && (
-                              <button
-                                type="button"
-                                onClick={() => onAddParticipantFriend(w)}
-                                aria-label={`Add ${w.displayName}`}
-                                className="w-7 h-7 rounded-full bg-white text-zinc-950 flex items-center justify-center cursor-pointer"
-                              >
-                                <UserPlus className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                            {isHost && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => onPullUpWatcher(w.uid)}
-                                  className="h-7 px-2.5 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-[10px] flex items-center gap-1 cursor-pointer"
-                                >
-                                  <ArrowUpCircle className="w-3 h-3" />
-                                  <span>Pull up</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onKickParticipant(w.uid)}
-                                  title="Kick out of live"
-                                  aria-label={`Kick ${w.displayName}`}
-                                  className="w-7 h-7 rounded-full bg-rose-600/80 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
-                                >
-                                  <UserX className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
-                            {isMe && (
-                              <button
-                                type="button"
-                                onClick={() => onKickParticipant(currentUser.uid)}
-                                title="Kick yourself out of live"
-                                className="h-7 px-2.5 rounded-full bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
-                              >
-                                <LogOut className="w-3 h-3" />
-                                <span>Kick out</span>
-                              </button>
-                            )}
+                        ))
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
+                        Chat Banned · 5 Minutes ({fiveMinChatBans.length})
+                      </div>
+                      {fiveMinChatBans.length === 0 ? (
+                        <p className="text-[11px] text-zinc-500 px-1">None</p>
+                      ) : (
+                        fiveMinChatBans.map((b) => (
+                          <div
+                            key={`chat_5m_${b.uid}`}
+                            onClick={() => onUnbanParticipantChat(b.uid, '5m')}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onUnbanParticipantChat(b.uid, '5m');
+                              }
+                            }}
+                            className="p-2 rounded-2xl bg-[#181B25]/85 hover:bg-[#212534] border border-amber-400/20 flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <img
+                                src={b.photoUrl || currentUser.photoUrl}
+                                alt={b.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-8 h-8 rounded-full object-cover shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-white truncate">
+                                  {b.displayName}
+                                </p>
+                                <p className="text-[10px] text-amber-300 truncate font-mono-tabular">
+                                  5m chat ban · {formatBanRemaining(b.expiresAt)} left
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onUnbanParticipantChat(b.uid, '5m');
+                              }}
+                              className="h-7 px-2.5 rounded-full bg-amber-300 hover:bg-amber-200 text-zinc-950 font-semibold text-[10px] cursor-pointer shrink-0"
+                            >
+                              Unban
+                            </button>
                           </div>
-                        </div>
-                      );
-                    })
+                        ))
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
+                        Chat Banned · Forever ({foreverChatBans.length})
+                      </div>
+                      {foreverChatBans.length === 0 ? (
+                        <p className="text-[11px] text-zinc-500 px-1">None</p>
+                      ) : (
+                        foreverChatBans.map((b) => (
+                          <div
+                            key={`chat_forever_${b.uid}`}
+                            onClick={() => onUnbanParticipantChat(b.uid, 'forever')}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onUnbanParticipantChat(b.uid, 'forever');
+                              }
+                            }}
+                            className="p-2 rounded-2xl bg-[#181B25]/85 hover:bg-[#212534] border border-rose-500/20 flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <img
+                                src={b.photoUrl || currentUser.photoUrl}
+                                alt={b.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-8 h-8 rounded-full object-cover shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-white truncate">
+                                  {b.displayName}
+                                </p>
+                                <p className="text-[10px] text-rose-300 truncate">
+                                  Chat banned forever · Tap to unban
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onUnbanParticipantChat(b.uid, 'forever');
+                              }}
+                              className="h-7 px-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-[10px] cursor-pointer shrink-0"
+                            >
+                              Unban
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </>
                 )}
               </div>
-            </div>
+            ) : (
+              /* Upper Half: Streamers & Watchers List with Kick Out + Ban + Host Mute */
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 border-b border-white/[0.08]">
+                {!isOnStage && (
+                  <div className="p-2.5 rounded-2xl bg-[#181B25]/90 border border-white/[0.06] flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-zinc-300">Want to join stage?</span>
+                    <button
+                      type="button"
+                      onClick={() => onRaiseHand(!hasRaisedHand)}
+                      className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer shrink-0 ${
+                        hasRaisedHand
+                          ? 'bg-amber-300 text-zinc-950'
+                          : 'bg-white text-zinc-950'
+                      }`}
+                    >
+                      <Hand className="w-3.5 h-3.5" />
+                      <span>{hasRaisedHand ? 'Raised' : 'Raise'}</span>
+                    </button>
+                  </div>
+                )}
 
-            {/* Lower Half: Streamers & Watchers Chat Section */}
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
+                    Streamers ({stageParticipants.length})
+                  </div>
+                  {stageParticipants.map((p) => {
+                    const isMe = p.uid === currentUser.uid;
+                    return (
+                      <div
+                        key={p.uid}
+                        className="p-2 rounded-2xl bg-[#181B25]/85 flex items-center justify-between gap-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openParticipantModal(p)}
+                          className="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer"
+                        >
+                          <img
+                            src={p.photoUrl || currentUser.photoUrl}
+                            alt={p.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-8 h-8 rounded-full object-cover shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">
+                              {p.displayName} {isMe ? '(You)' : ''}
+                              {p.uid === room.hostUid ? ' · Host' : ''}
+                            </p>
+                            <p className="text-[10px] text-zinc-400 truncate">
+                              {p.camOn ? 'Cam on' : 'Cam off'} · {p.micOn ? 'Mic on' : 'Muted'}
+                            </p>
+                          </div>
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!isMe && !friendUids.has(p.uid) && !p.uid.startsWith('community_') && (
+                            <button
+                              type="button"
+                              onClick={() => onAddParticipantFriend(p)}
+                              aria-label={`Add ${p.displayName}`}
+                              className="w-7 h-7 rounded-full bg-white text-zinc-950 flex items-center justify-center cursor-pointer"
+                            >
+                              <UserPlus className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {isHost && !isMe && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onMuteParticipant(p.uid, p.micOn)}
+                                title={p.micOn ? 'Mute participant' : 'Unmute participant'}
+                                aria-label={p.micOn ? `Mute ${p.displayName}` : `Unmute ${p.displayName}`}
+                                className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                                  p.micOn
+                                    ? 'bg-[#242838] hover:bg-amber-400 hover:text-zinc-950 text-zinc-200'
+                                    : 'bg-rose-600 text-white'
+                                }`}
+                              >
+                                {p.micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onMoveToWatcher(p.uid)}
+                                title="Move to watchers"
+                                aria-label={`Move ${p.displayName} to watchers`}
+                                className="w-7 h-7 rounded-full bg-[#242838] hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 flex items-center justify-center cursor-pointer"
+                              >
+                                <ArrowDownCircle className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onKickParticipant(p.uid)}
+                                title="Kick out of live"
+                                aria-label={`Kick ${p.displayName}`}
+                                className="w-7 h-7 rounded-full bg-amber-500/80 hover:bg-amber-400 text-zinc-950 flex items-center justify-center cursor-pointer"
+                              >
+                                <UserX className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onBanParticipant(p.uid, {
+                                    displayName: p.displayName,
+                                    username: p.username,
+                                    photoUrl: p.photoUrl,
+                                  })
+                                }
+                                title="Ban from live"
+                                aria-label={`Ban ${p.displayName} from live`}
+                                className="w-7 h-7 rounded-full bg-rose-600/85 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {isMe && (
+                            <button
+                              type="button"
+                              onClick={() => onKickParticipant(currentUser.uid)}
+                              title="Kick yourself out of live"
+                              className="h-7 px-2.5 rounded-full bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+                            >
+                              <LogOut className="w-3 h-3" />
+                              <span>Kick out</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
+                    Watchers ({watchers.length})
+                  </div>
+                  {watchers.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500 text-center py-2">
+                      No watchers yet
+                    </p>
+                  ) : (
+                    [...watchers]
+                      .sort((a, b) => Number(b.handRaised) - Number(a.handRaised))
+                      .map((w) => {
+                        const isMe = w.uid === currentUser.uid;
+                        return (
+                          <div
+                            key={w.uid}
+                            className="p-2 rounded-2xl bg-[#181B25]/85 flex items-center justify-between gap-2"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openParticipantModal(w)}
+                              className="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer"
+                            >
+                              <img
+                                src={w.photoUrl || currentUser.photoUrl}
+                                alt={w.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-8 h-8 rounded-full object-cover shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-white truncate">
+                                  {w.displayName} {isMe ? '(You)' : ''}
+                                </p>
+                                <p className="text-[10px] text-zinc-400 truncate">
+                                  {w.handRaised ? '✋ Hand raised' : 'Watching'}
+                                </p>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {!isMe && !friendUids.has(w.uid) && !w.uid.startsWith('community_') && (
+                                <button
+                                  type="button"
+                                  onClick={() => onAddParticipantFriend(w)}
+                                  aria-label={`Add ${w.displayName}`}
+                                  className="w-7 h-7 rounded-full bg-white text-zinc-950 flex items-center justify-center cursor-pointer"
+                                >
+                                  <UserPlus className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {isHost && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onPullUpWatcher(w.uid)}
+                                    className="h-7 px-2.5 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-[10px] flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <ArrowUpCircle className="w-3 h-3" />
+                                    <span>Pull up</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onKickParticipant(w.uid)}
+                                    title="Kick out of live"
+                                    aria-label={`Kick ${w.displayName}`}
+                                    className="w-7 h-7 rounded-full bg-amber-500/80 hover:bg-amber-400 text-zinc-950 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <UserX className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onBanParticipant(w.uid, {
+                                        displayName: w.displayName,
+                                        username: w.username,
+                                        photoUrl: w.photoUrl,
+                                      })
+                                    }
+                                    title="Ban from live"
+                                    aria-label={`Ban ${w.displayName} from live`}
+                                    className="w-7 h-7 rounded-full bg-rose-600/85 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Ban className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                              {isMe && (
+                                <button
+                                  type="button"
+                                  onClick={() => onKickParticipant(currentUser.uid)}
+                                  title="Kick yourself out of live"
+                                  className="h-7 px-2.5 rounded-full bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <LogOut className="w-3 h-3" />
+                                  <span>Kick out</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Lower Half: Streamers & Watchers Chat Section (Clickable Comments) */}
             <div className="h-[34%] min-h-[115px] flex flex-col">
               <div className="px-3 py-1.5 flex items-center justify-between border-b border-white/[0.06] shrink-0">
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2470,12 +2818,23 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                     No messages yet
                   </p>
                 ) : (
-                  chatMessages.map((m) => (
-                    <div key={m.id} className="text-xs leading-snug">
-                      <span className="font-bold text-zinc-200 mr-1.5">{m.displayName}:</span>
-                      <span className="text-zinc-300 break-words">{m.text}</span>
-                    </div>
-                  ))
+                  chatMessages.map((m) => {
+                    const clickable = Boolean(m.uid && m.uid !== 'moderator');
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={!clickable}
+                        onClick={() => openCommenterModal(m)}
+                        className={`w-full text-left text-xs leading-snug rounded-lg px-1.5 py-0.5 transition-colors ${
+                          clickable ? 'hover:bg-white/[0.06] cursor-pointer' : 'cursor-default'
+                        }`}
+                      >
+                        <span className="font-bold text-zinc-200 mr-1.5">{m.displayName}:</span>
+                        <span className="text-zinc-300 break-words">{m.text}</span>
+                      </button>
+                    );
+                  })
                 )}
                 <div ref={panelChatEndRef} />
               </div>
@@ -2604,8 +2963,19 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                           : 'bg-[#1A1D28] text-zinc-200 border-white/10 hover:bg-[#242838]'
                       }`}
                     >
-                      <span className="text-base">{lens.emoji}</span>
-                      <span>{lens.label}</span>
+                      <span className="text-base leading-none">{lens.emoji}</span>
+                      <span className="flex flex-col items-start leading-tight text-left">
+                        <span>{lens.label}</span>
+                        {lens.subtitle && (
+                          <span
+                            className={`text-[9px] font-medium ${
+                              active ? 'text-zinc-600' : 'text-zinc-400'
+                            }`}
+                          >
+                            {lens.subtitle}
+                          </span>
+                        )}
+                      </span>
                     </button>
                   );
                 })}
@@ -2660,25 +3030,36 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
       {/* Bottom Bar: Common Live Chat Input + Hand Raise + Settings Gear (Hidden in Clean Uninterrupted Mode) */}
       {overlayMode !== 'clean' && (
         <footer className="h-16 px-2.5 sm:px-4 border-t border-white/[0.08] bg-[#10121A]/90 backdrop-blur-md flex items-center gap-2 shrink-0 z-30">
-          <form onSubmit={handleChatSubmit} className="flex-1 flex items-center gap-2 min-w-0">
-            <input
-              type="text"
-              maxLength={300}
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Message in live..."
-              className="flex-1 min-w-0 min-h-[42px] px-4 rounded-full bg-[#191C26] border border-white/10 text-xs sm:text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
-            />
-            {chatInput.trim().length > 0 && (
-              <button
-                type="submit"
-                aria-label="Send message"
-                className="min-w-[42px] min-h-[42px] rounded-full bg-white text-zinc-950 flex items-center justify-center cursor-pointer shrink-0"
-              >
-                <Send className="w-4 h-4" />
-              </button>
-            )}
-          </form>
+          {myChatBan ? (
+            <div className="flex-1 min-w-0 min-h-[42px] px-4 rounded-full bg-rose-500/15 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-2">
+              <MessageSquareOff className="w-4 h-4 shrink-0 text-rose-300" />
+              <span className="truncate">
+                {myChatBan.mode === 'forever'
+                  ? 'You are banned from chatting forever in this live.'
+                  : `Chat banned · ${formatBanRemaining(myChatBan.expiresAt)} remaining`}
+              </span>
+            </div>
+          ) : (
+            <form onSubmit={handleChatSubmit} className="flex-1 flex items-center gap-2 min-w-0">
+              <input
+                type="text"
+                maxLength={300}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Message in live..."
+                className="flex-1 min-w-0 min-h-[42px] px-4 rounded-full bg-[#191C26] border border-white/10 text-xs sm:text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
+              />
+              {chatInput.trim().length > 0 && (
+                <button
+                  type="submit"
+                  aria-label="Send message"
+                  className="min-w-[42px] min-h-[42px] rounded-full bg-white text-zinc-950 flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              )}
+            </form>
+          )}
 
           <button
             type="button"
@@ -2821,6 +3202,188 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         }}
         onClose={() => setGamePickerOpen(false)}
       />
+
+      {moderationTarget && (() => {
+        const target = moderationTarget;
+        const isSelf = target.uid === currentUser.uid;
+        const inRoomParticipant = room.participants.find((p) => p.uid === target.uid) || null;
+        const isBannedLive = bannedFromLive.some((b) => b.uid === target.uid);
+        const targetChatBan = activeChatBans.find((b) => b.uid === target.uid) || null;
+        const is5mChatBanned = targetChatBan?.mode === '5m';
+        const isForeverChatBanned = targetChatBan?.mode === 'forever';
+        const isFriend = friendUids.has(target.uid);
+        const targetParticipantPayload: RoomParticipant = inRoomParticipant || {
+          uid: target.uid,
+          displayName: target.displayName,
+          username: target.username,
+          photoUrl: target.photoUrl,
+          role: 'watcher',
+          handRaised: false,
+          camOn: false,
+          micOn: false,
+          screenSharing: false,
+          audioSharing: false,
+          joinedAt: Date.now(),
+        };
+        const meta = {
+          displayName: target.displayName,
+          username: target.username,
+          photoUrl: target.photoUrl,
+        };
+
+        return (
+          <div
+            onClick={() => setModerationTarget(null)}
+            className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-sm w-full bg-[#13151E] border border-white/15 rounded-3xl p-5 space-y-4 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <img
+                    src={target.photoUrl || currentUser.photoUrl}
+                    alt={target.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-full object-cover ring-2 ring-white/15 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base font-bold text-white truncate">
+                      {target.displayName} {isSelf ? '(You)' : ''}
+                    </h3>
+                    <p className="text-xs text-zinc-400 truncate">
+                      @{target.username} · {inRoomParticipant ? 'In Live' : 'Left Live'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModerationTarget(null)}
+                  aria-label="Close profile actions"
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {(isBannedLive || targetChatBan) && (
+                <div className="flex flex-wrap gap-1.5">
+                  {isBannedLive && (
+                    <span className="px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/35 text-[11px] font-semibold text-rose-200">
+                      Banned from Live
+                    </span>
+                  )}
+                  {is5mChatBanned && (
+                    <span className="px-2.5 py-1 rounded-full bg-amber-400/20 border border-amber-400/35 text-[11px] font-semibold text-amber-200 font-mono-tabular">
+                      Chat banned 5m ({formatBanRemaining(targetChatBan?.expiresAt ?? null)})
+                    </span>
+                  )}
+                  {isForeverChatBanned && (
+                    <span className="px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/35 text-[11px] font-semibold text-rose-200">
+                      Chat banned forever
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                {!isSelf && !isFriend && !target.uid.startsWith('community_') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAddParticipantFriend(targetParticipantPayload);
+                      setModerationTarget(null);
+                    }}
+                    className="w-full min-h-[42px] px-4 rounded-2xl bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    <span>Add Friend</span>
+                  </button>
+                )}
+
+                {isHost && !isSelf && (
+                  <div className="space-y-2 pt-1 border-t border-white/[0.08]">
+                    {inRoomParticipant && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onKickParticipant(target.uid);
+                          setModerationTarget(null);
+                        }}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <UserX className="w-4 h-4" />
+                        <span>Kick Out of Live</span>
+                      </button>
+                    )}
+
+                    {isBannedLive ? (
+                      <button
+                        type="button"
+                        onClick={() => onUnbanParticipant(target.uid)}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Unban from Live</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onBanParticipant(target.uid, meta)}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-rose-600/85 hover:bg-rose-500 text-white font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Ban className="w-4 h-4" />
+                        <span>Ban from Live</span>
+                      </button>
+                    )}
+
+                    {is5mChatBanned ? (
+                      <button
+                        type="button"
+                        onClick={() => onUnbanParticipantChat(target.uid, '5m')}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Unban 5-Minute Chat Ban</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onBanParticipantChat(target.uid, '5m', meta)}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-[#1C202E] hover:bg-amber-500/25 border border-white/10 text-amber-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Clock className="w-4 h-4" />
+                        <span>Ban from Chatting (5 Minutes)</span>
+                      </button>
+                    )}
+
+                    {isForeverChatBanned ? (
+                      <button
+                        type="button"
+                        onClick={() => onUnbanParticipantChat(target.uid, 'forever')}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Unban Forever Chat Ban</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onBanParticipantChat(target.uid, 'forever', meta)}
+                        className="w-full min-h-[42px] px-4 rounded-2xl bg-[#1C202E] hover:bg-rose-500/25 border border-white/10 text-rose-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <MessageSquareOff className="w-4 h-4" />
+                        <span>Ban from Chatting (Forever)</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </>
   );
 };

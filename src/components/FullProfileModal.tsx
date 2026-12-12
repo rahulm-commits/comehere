@@ -3,13 +3,17 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Film,
   Flag,
   Instagram,
   MapPin,
   MessageCircle,
   Phone,
+  Play,
   Sparkles,
   Video,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { PublicProfile } from '../types';
@@ -18,6 +22,7 @@ interface FullProfileModalProps {
   profile: PublicProfile;
   isOnline?: boolean;
   onClose: () => void;
+  onMessage?: (peer: PublicProfile) => void;
   onStartDirectCall?: (peer: PublicProfile, mode: 'video' | 'audio') => void;
   onReportProfile?: (reason: string) => Promise<void> | void;
 }
@@ -26,6 +31,7 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
   profile,
   isOnline = false,
   onClose,
+  onMessage,
   onStartDirectCall,
   onReportProfile,
 }) => {
@@ -37,20 +43,32 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
     return raw.length > 0 ? raw : [profile.photoUrl].filter(Boolean);
   }, [profile.photoUrl, profile.photos]);
 
+  const mediaItems = useMemo(() => {
+    const list: { type: 'photo' | 'video'; url: string }[] = photos.map((url) => ({
+      type: 'photo',
+      url,
+    }));
+    if (profile.videoUrl && profile.videoUrl.trim()) {
+      list.unshift({ type: 'video', url: profile.videoUrl.trim() });
+    }
+    return list;
+  }, [photos, profile.videoUrl]);
+
   const [photoIdx, setPhotoIdx] = useState(0);
+  const [videoMuted, setVideoMuted] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportDone, setReportDone] = useState(false);
   const touchStartXRef = useRef<number | null>(null);
 
-  const safeIdx = Math.min(photoIdx, Math.max(0, photos.length - 1));
-  const currentPhoto = photos[safeIdx] || profile.photoUrl;
+  const safeIdx = Math.min(photoIdx, Math.max(0, mediaItems.length - 1));
+  const currentMedia = mediaItems[safeIdx] || null;
 
   const goPrev = () => {
     setPhotoIdx((i) => (i > 0 ? i - 1 : i));
   };
 
   const goNext = () => {
-    setPhotoIdx((i) => (i < photos.length - 1 ? i + 1 : i));
+    setPhotoIdx((i) => (i < mediaItems.length - 1 ? i + 1 : i));
   };
 
   return (
@@ -117,13 +135,36 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
             }}
             className="relative aspect-[3/4] sm:aspect-[4/4.6] w-full bg-[#151822] overflow-hidden select-none"
           >
-            {currentPhoto ? (
-              <img
-                src={currentPhoto}
-                alt={`${profile.displayName} photo ${safeIdx + 1}`}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
+            {currentMedia ? (
+              currentMedia.type === 'video' ? (
+                <>
+                  <video
+                    key={currentMedia.url}
+                    src={currentMedia.url}
+                    autoPlay
+                    loop
+                    playsInline
+                    muted={videoMuted}
+                    controls
+                    className="w-full h-full object-cover bg-black"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setVideoMuted((v) => !v)}
+                    aria-label={videoMuted ? 'Unmute video' : 'Mute video'}
+                    className="absolute top-6 right-3 z-20 w-9 h-9 rounded-full bg-black/65 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer"
+                  >
+                    {videoMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                </>
+              ) : (
+                <img
+                  src={currentMedia.url}
+                  alt={`${profile.displayName} photo ${safeIdx + 1}`}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              )
             ) : (
               <div className="w-full h-full flex items-center justify-center text-4xl font-bold text-zinc-500">
                 {profile.displayName.slice(0, 1).toUpperCase()}
@@ -131,13 +172,13 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
             )}
 
             {/* Top Progress Segments */}
-            {photos.length > 1 && (
+            {mediaItems.length > 1 && (
               <div className="absolute top-3 inset-x-3 z-10 flex items-center gap-1.5">
-                {photos.map((_, idx) => (
+                {mediaItems.map((_, idx) => (
                   <button
                     key={idx}
                     type="button"
-                    aria-label={`View photo ${idx + 1}`}
+                    aria-label={`View media ${idx + 1}`}
                     onClick={() => setPhotoIdx(idx)}
                     className={`h-1 flex-1 rounded-full transition-colors cursor-pointer ${
                       idx === safeIdx ? 'bg-white' : 'bg-white/35'
@@ -147,13 +188,13 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
               </div>
             )}
 
-            {/* Tap Left / Right Zones */}
-            {photos.length > 1 && (
+            {/* Tap Left / Right Zones (skip for video controls area) */}
+            {mediaItems.length > 1 && currentMedia?.type !== 'video' && (
               <>
                 <button
                   type="button"
                   onClick={goPrev}
-                  aria-label="Previous photo"
+                  aria-label="Previous media"
                   className="absolute inset-y-0 left-0 w-1/3 z-10 flex items-center justify-start pl-2 opacity-0 hover:opacity-100 transition-opacity cursor-pointer"
                 >
                   {safeIdx > 0 && (
@@ -165,10 +206,10 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                 <button
                   type="button"
                   onClick={goNext}
-                  aria-label="Next photo"
+                  aria-label="Next media"
                   className="absolute inset-y-0 right-0 w-1/3 z-10 flex items-center justify-end pr-2 opacity-0 hover:opacity-100 transition-opacity cursor-pointer"
                 >
-                  {safeIdx < photos.length - 1 && (
+                  {safeIdx < mediaItems.length - 1 && (
                     <span className="w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center">
                       <ChevronRight className="w-5 h-5" />
                     </span>
@@ -180,6 +221,12 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
             {/* Bottom Gradient Title */}
             <div className="pointer-events-none absolute inset-x-0 bottom-0 p-5 bg-gradient-to-t from-[#090A0F] via-[#090A0F]/65 to-transparent">
               <div className="flex items-center gap-2 mb-1">
+                {currentMedia?.type === 'video' && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-black/60 border border-white/20 text-white text-[11px] font-bold">
+                    <Film className="w-3 h-3 text-violet-300" />
+                    Profile Video
+                  </span>
+                )}
                 {isOnline && (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold">
                     <span className="w-2 h-2 rounded-full bg-emerald-400" />
@@ -209,24 +256,31 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
             </div>
           </div>
 
-          {/* Photo Thumbnails Strip */}
-          {photos.length > 1 && (
+          {/* Media Thumbnails Strip */}
+          {mediaItems.length > 1 && (
             <div className="px-4 pt-3 flex items-center gap-2 overflow-x-auto no-scrollbar">
-              {photos.map((url, idx) => (
+              {mediaItems.map((item, idx) => (
                 <button
-                  key={`${url.slice(0, 32)}_${idx}`}
+                  key={`${item.url.slice(0, 32)}_${idx}`}
                   type="button"
                   onClick={() => setPhotoIdx(idx)}
-                  className={`w-16 h-16 rounded-xl overflow-hidden shrink-0 border-2 transition cursor-pointer ${
+                  className={`relative w-16 h-16 rounded-xl overflow-hidden shrink-0 border-2 transition cursor-pointer ${
                     idx === safeIdx ? 'border-white scale-[1.03]' : 'border-transparent opacity-65 hover:opacity-95'
                   }`}
                 >
-                  <img
-                    src={url}
-                    alt={`${profile.displayName} thumbnail ${idx + 1}`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
+                  {item.type === 'video' ? (
+                    <div className="w-full h-full bg-[#1C2030] flex flex-col items-center justify-center text-white gap-0.5">
+                      <Play className="w-5 h-5 fill-white" />
+                      <span className="text-[9px] font-bold uppercase tracking-wide">Video</span>
+                    </div>
+                  ) : (
+                    <img
+                      src={item.url}
+                      alt={`${profile.displayName} thumbnail ${idx + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  )}
                 </button>
               ))}
             </div>
@@ -327,7 +381,10 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
         <div className="max-w-lg mx-auto flex items-center gap-2.5">
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              onClose();
+              onMessage?.(profile);
+            }}
             className="flex-1 min-h-[44px] rounded-full bg-[#1D212F] hover:bg-[#262B3D] text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
           >
             <MessageCircle className="w-4 h-4" />

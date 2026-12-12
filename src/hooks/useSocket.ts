@@ -30,6 +30,7 @@ interface SocketCallbacks {
   onMovedToWatcher?: (roomId: string) => void;
   onHostMuted?: (roomId: string, muted: boolean) => void;
   onKickedFromRoom?: (roomId: string, reason: string) => void;
+  onRoomNotice?: (roomId: string, text: string) => void;
   onRoomInvite?: (invite: LiveRoomInvite) => void;
   onCarromInvite?: (invite: CarromInvite) => void;
   onStandaloneGameInvite?: (invite: StandaloneGameInvite) => void;
@@ -211,6 +212,11 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           callbacksRef.current.onRoomEnded?.(roomId);
         } else if (type === 'room:error') {
           setRoomError(String(data.error || 'Could not join live room'));
+        } else if (type === 'room:notice') {
+          callbacksRef.current.onRoomNotice?.(
+            String(data.roomId || ''),
+            String(data.text || '')
+          );
         } else if (type === 'room:chat') {
           const msg = data.message as RoomChatMessage;
           setRoomChat((prev) => {
@@ -372,6 +378,24 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   );
 
   const kickParticipant = useCallback((targetUid: string) => send({ type: 'room:kick', targetUid }), [send]);
+  const banParticipant = useCallback(
+    (targetUid: string, meta?: { displayName?: string; username?: string; photoUrl?: string }) =>
+      send({ type: 'room:ban', targetUid, ...meta }),
+    [send]
+  );
+  const unbanParticipant = useCallback((targetUid: string) => send({ type: 'room:unban', targetUid }), [send]);
+  const banParticipantChat = useCallback(
+    (
+      targetUid: string,
+      mode: '5m' | 'forever',
+      meta?: { displayName?: string; username?: string; photoUrl?: string }
+    ) => send({ type: 'room:chat-ban', targetUid, mode, ...meta }),
+    [send]
+  );
+  const unbanParticipantChat = useCallback(
+    (targetUid: string, mode?: '5m' | 'forever') => send({ type: 'room:chat-unban', targetUid, mode }),
+    [send]
+  );
   const muteParticipant = useCallback((targetUid: string, muted: boolean) => send({ type: 'room:mute-participant', targetUid, muted }), [send]);
   const updateRoomTitle = useCallback((title: string) => send({ type: 'room:update-title', title }), [send]);
   const updateRoomPrivacy = useCallback((isPrivate: boolean) => send({ type: 'room:update-privacy', isPrivate }), [send]);
@@ -552,6 +576,10 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     leaveRoom,
     endRoom,
     kickParticipant,
+    banParticipant,
+    unbanParticipant,
+    banParticipantChat,
+    unbanParticipantChat,
     muteParticipant,
     updateRoomTitle,
     updateRoomPrivacy,

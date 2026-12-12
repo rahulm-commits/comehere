@@ -17,6 +17,7 @@ import {
   Phone,
   Play,
   Reply,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -391,6 +392,7 @@ interface ChatViewProps {
   onStartDirectCall: (peer: PublicProfile, mode: 'video' | 'audio') => void;
   onOpenConversationWith: (peer: PublicProfile) => Promise<void>;
   onEnsureConversation?: (otherUid: string, initialMsg?: string) => Promise<string | null>;
+  onOpenSearch?: () => void;
   onReportConversation?: (
     targetUid: string,
     conversationId: string,
@@ -469,6 +471,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onStartDirectCall,
   onOpenConversationWith,
   onEnsureConversation,
+  onOpenSearch,
   onReportConversation,
 }) => {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
@@ -1510,6 +1513,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2 shrink-0 relative">
+                {onOpenSearch && (
+                  <button
+                    type="button"
+                    onClick={onOpenSearch}
+                    aria-label="Search people and live rooms"
+                    title="Search people or live rooms"
+                    className="lg:hidden min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <Search className="w-4 h-4" />
+                  </button>
+                )}
                 {peerProfile && !peerProfile.isStarter && (
                   <>
                     <button

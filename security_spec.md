@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants
 1. **PII Isolation**: User email addresses and Knect boost coin balances reside exclusively in `/usersPrivate/{userId}`, readable and writable only by `request.auth.uid == userId`.
-2. **Public Profile Ownership**: A user can only create or update `/publicProfiles/{userId}` where `userId == request.auth.uid` and `data.uid == request.auth.uid`.
+2. **Public Profile Ownership**: A user can only create or update `/publicProfiles/{userId}` where `userId == request.auth.uid` and `data.uid == request.auth.uid`, with optional `videoUrl` bounded to `<= 2048` characters.
 3. **Reaction Integrity**: Reactions can only be created with `fromUid == request.auth.uid`, `revealed == false`, and `status == 'pending'`. Only the recipient (`toUid == request.auth.uid`) may reveal or accept/dismiss a reaction.
 4. **Friendship State Integrity**: Friend requests can only be initiated by `requesterId == request.auth.uid` with `status == 'pending'`. Only the `recipientId` may accept or decline, and `declined` is terminal on update.
 5. **Conversation & Message Master Gate**: Messages can only be read or created by participants of the parent `/conversations/{conversationId}` document, with `senderId == request.auth.uid` and server-verified `createdAt == request.time`. Message updates are strictly scoped to: (a) sender editing their own non-deleted text message within 1 hour of `createdAt`, (b) sender deleting their own message for everyone within 1 hour of `createdAt` (clearing payload and setting `deletedForEveryone: true`), (c) a participant hiding a message for themselves only via `hiddenForUids` without removing other participants' entries, or (d) verified admins.

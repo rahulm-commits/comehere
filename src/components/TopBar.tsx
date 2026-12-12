@@ -72,14 +72,17 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onOpenSearch}
-          aria-label="Search people and live rooms"
-          className="min-w-[44px] min-h-[44px] rounded-full bg-[#191B22] hover:bg-[#232630] text-zinc-100 flex items-center justify-center transition-colors cursor-pointer"
-        >
-          <Search className="w-4 h-4" />
-        </button>
+        {activeTab !== 'swipe' && (
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-label="Search people and live rooms"
+            className="min-w-[44px] min-h-[44px] sm:px-3.5 rounded-full bg-[#191B22] hover:bg-[#232630] text-zinc-100 flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0"
+          >
+            <Search className="w-4 h-4" />
+            <span className="hidden sm:inline text-xs font-medium text-zinc-300">Search</span>
+          </button>
+        )}
 
         <button
           type="button"

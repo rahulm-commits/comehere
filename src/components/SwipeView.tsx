@@ -2,6 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Eye,
+  EyeOff,
+  Film,
   Heart,
   Home,
   MoreVertical,
@@ -9,6 +12,8 @@ import {
   RotateCcw,
   Send,
   Sparkles,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { PublicProfile, ReactionKind } from '../types';
@@ -25,6 +30,8 @@ interface SwipeViewProps {
   onResetPasses: () => void;
   filterOpen: boolean;
   onCloseFilter: () => void;
+  isProfileHidden?: boolean;
+  onToggleProfileVisibility?: () => Promise<void> | void;
 }
 
 export const SwipeView: React.FC<SwipeViewProps> = ({
@@ -36,11 +43,14 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
   onResetPasses,
   filterOpen,
   onCloseFilter,
+  isProfileHidden = false,
+  onToggleProfileVisibility,
 }) => {
   const [minAge, setMinAge] = useState(18);
   const [maxAge, setMaxAge] = useState(45);
   const [interestFilter, setInterestFilter] = useState('');
   const [photoIndex, setPhotoIndex] = useState(0);
+  const [videoMuted, setVideoMuted] = useState(true);
   const [messageText, setMessageText] = useState('');
   const [sendingReaction, setSendingReaction] = useState(false);
   const [showBioDrawer, setShowBioDrawer] = useState(false);
@@ -86,7 +96,16 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
       ? current.photos
       : [current.photoUrl]
     : [];
-  const activePhoto = currentPhotos[photoIndex % Math.max(1, currentPhotos.length)] || '';
+  const currentMediaItems: { type: 'photo' | 'video'; url: string }[] = current
+    ? [
+        ...(current.videoUrl ? [{ type: 'video' as const, url: current.videoUrl }] : []),
+        ...currentPhotos.map((url) => ({ type: 'photo' as const, url })),
+      ]
+    : [];
+  const activeMedia =
+    currentMediaItems[photoIndex % Math.max(1, currentMediaItems.length)] || null;
+  const activePhoto =
+    (activeMedia?.type === 'photo' ? activeMedia.url : currentPhotos[0]) || '';
   const nextPhoto = nextProfile
     ? nextProfile.photos[0] || nextProfile.photoUrl
     : '';
@@ -233,6 +252,32 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
         </div>
       )}
 
+      {onToggleProfileVisibility && (
+        <div className="w-full max-w-[430px] lg:max-w-5xl flex items-center justify-end mb-2.5">
+          <button
+            type="button"
+            onClick={() => void onToggleProfileVisibility()}
+            className={`min-h-[36px] px-3.5 rounded-full border text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
+              isProfileHidden
+                ? 'bg-amber-400/15 border-amber-300/45 text-amber-200 hover:bg-amber-400/25'
+                : 'bg-[#151822] border-white/10 text-zinc-300 hover:bg-[#1E2230] hover:text-white'
+            }`}
+          >
+            {isProfileHidden ? (
+              <>
+                <EyeOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>Profile Hidden in Swipe · Tap to Show</span>
+              </>
+            ) : (
+              <>
+                <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Hide my profile in Swipe</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {!current ? (
         <div className="max-w-md w-full bg-[#14161D] border border-white/10 rounded-3xl p-8 text-center space-y-4">
           <div className="w-14 h-14 rounded-2xl bg-[#1E212C] mx-auto flex items-center justify-center">
@@ -370,16 +415,16 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                   }
 
                   setDragOffset(0);
-                  if (g.maxMove < 10 && currentPhotos.length > 1) {
+                  if (g.maxMove < 10 && currentMediaItems.length > 1) {
                     const relY = e.clientY - g.rectTop;
                     const relX = e.clientX - g.rectLeft;
                     if (relY < g.rectHeight * 0.68) {
                       if (relX < g.rectWidth * 0.5) {
                         setPhotoIndex(
-                          (prev) => (prev - 1 + currentPhotos.length) % currentPhotos.length
+                          (prev) => (prev - 1 + currentMediaItems.length) % currentMediaItems.length
                         );
                       } else {
-                        setPhotoIndex((prev) => (prev + 1) % currentPhotos.length);
+                        setPhotoIndex((prev) => (prev + 1) % currentMediaItems.length);
                       }
                     }
                   }
@@ -403,30 +448,60 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                 style={cardStyle}
                 className="relative w-full h-full rounded-[28px] overflow-hidden bg-[#161820] border border-white/10 shadow-2xl select-none touch-none will-change-transform"
               >
-                <img
-                  src={activePhoto}
-                  alt={current.displayName}
-                  referrerPolicy="no-referrer"
-                  draggable={false}
-                  className="w-full h-full object-cover pointer-events-none"
-                />
+                {activeMedia?.type === 'video' ? (
+                  <video
+                    key={activeMedia.url}
+                    src={activeMedia.url}
+                    autoPlay
+                    loop
+                    playsInline
+                    muted={videoMuted}
+                    className="w-full h-full object-cover pointer-events-none bg-black"
+                  />
+                ) : (
+                  <img
+                    src={activePhoto}
+                    alt={current.displayName}
+                    referrerPolicy="no-referrer"
+                    draggable={false}
+                    className="w-full h-full object-cover pointer-events-none"
+                  />
+                )}
 
-              {/* Multi-photo Story Progress Bars */}
+              {/* Multi-media Story Progress Bars */}
               <div className="absolute top-3 left-3 right-3 z-20 flex items-center gap-1.5">
-                {currentPhotos.map((_, idx) => (
+                {currentMediaItems.map((_, idx) => (
                   <button
                     key={idx}
                     type="button"
-                    aria-label={`Photo ${idx + 1}`}
+                    aria-label={`Slide ${idx + 1}`}
                     onClick={() => setPhotoIndex(idx)}
                     className={`h-1 flex-1 rounded-full transition-colors cursor-pointer ${
-                      idx === photoIndex % currentPhotos.length
+                      idx === photoIndex % Math.max(1, currentMediaItems.length)
                         ? 'bg-white'
                         : 'bg-white/35 hover:bg-white/60'
                     }`}
                   />
                 ))}
               </div>
+
+              {/* Video badge + sound toggle */}
+              {activeMedia?.type === 'video' && (
+                <div className="absolute top-6 left-3 z-20 flex items-center gap-1.5">
+                  <span className="px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-sm text-white text-[11px] font-semibold flex items-center gap-1">
+                    <Film className="w-3.5 h-3.5 text-violet-300" />
+                    Video
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setVideoMuted((v) => !v)}
+                    aria-label={videoMuted ? 'Unmute video' : 'Mute video'}
+                    className="w-9 h-9 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center hover:bg-black/75 cursor-pointer"
+                  >
+                    {videoMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                </div>
+              )}
 
               {/* Top-right 3-dot bio trigger */}
               <button
@@ -624,13 +699,13 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                   @{current.username} · {current.location || 'Worldwide'}
                 </p>
               </div>
-              {currentPhotos.length > 1 && (
+              {currentMediaItems.length > 1 && (
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() =>
                       setPhotoIndex(
-                        (prev) => (prev - 1 + currentPhotos.length) % currentPhotos.length
+                        (prev) => (prev - 1 + currentMediaItems.length) % currentMediaItems.length
                       )
                     }
                     className="w-9 h-9 rounded-full bg-[#1D202A] hover:bg-[#272B38] text-zinc-200 flex items-center justify-center cursor-pointer"
@@ -639,7 +714,7 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPhotoIndex((prev) => (prev + 1) % currentPhotos.length)}
+                    onClick={() => setPhotoIndex((prev) => (prev + 1) % currentMediaItems.length)}
                     className="w-9 h-9 rounded-full bg-[#1D202A] hover:bg-[#272B38] text-zinc-200 flex items-center justify-center cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -760,6 +835,30 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                 className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#1A1D26] border border-white/10 text-sm text-white"
               />
             </label>
+
+            {onToggleProfileVisibility && (
+              <button
+                type="button"
+                onClick={() => void onToggleProfileVisibility()}
+                className={`w-full min-h-[46px] px-4 rounded-2xl border flex items-center justify-between text-xs font-semibold transition-colors cursor-pointer ${
+                  isProfileHidden
+                    ? 'bg-amber-400/15 border-amber-300/40 text-amber-200'
+                    : 'bg-[#1A1D26] border-white/10 text-zinc-200 hover:bg-[#222634]'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  {isProfileHidden ? (
+                    <EyeOff className="w-4 h-4 text-amber-300" />
+                  ) : (
+                    <Eye className="w-4 h-4 text-emerald-400" />
+                  )}
+                  <span>Hide my profile in Swipe</span>
+                </span>
+                <span className="text-[11px] font-bold">
+                  {isProfileHidden ? 'HIDDEN' : 'VISIBLE'}
+                </span>
+              </button>
+            )}
 
             <div className="flex gap-3">
               <button

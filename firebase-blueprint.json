@@ -28,6 +28,7 @@
         "socialPlatform": { "type": "string", "enum": ["instagram", "snapchat", "none"] },
         "photoUrl": { "type": "string", "maxLength": 350000 },
         "photos": { "type": "array", "description": "Up to 5 profile photo URLs or paths" },
+        "videoUrl": { "type": "string", "maxLength": 2048, "description": "Optional profile video URL" },
         "interests": { "type": "array", "description": "Up to 8 interest tags" },
         "isDiscoverable": { "type": "boolean" },
         "isBoosted": { "type": "boolean" },

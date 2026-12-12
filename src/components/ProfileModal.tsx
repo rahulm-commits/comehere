@@ -1,7 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { signOut } from 'firebase/auth';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { Camera, Check, Eye, EyeOff, LogOut, Plus, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  Eye,
+  EyeOff,
+  Film,
+  LogOut,
+  Plus,
+  Square,
+  Trash2,
+  Upload,
+  Video,
+  X,
+} from 'lucide-react';
 import {
   auth,
   compressImageFileToDataUrl,
@@ -17,6 +29,25 @@ interface ProfileModalProps {
   email: string;
   onClose: () => void;
   onUpdated: (updated: PublicProfile) => void;
+}
+
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+const MAX_RECORD_SECONDS = 30;
+
+function pickVideoRecorderMime(): string {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+    'video/mp4',
+  ];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return '';
 }
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
@@ -35,10 +66,238 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [photos, setPhotos] = useState<string[]>(
     profile.photos.length > 0 ? profile.photos : [profile.photoUrl]
   );
+  const [videoUrl, setVideoUrl] = useState(profile.videoUrl || '');
+  const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [videoNotice, setVideoNotice] = useState<string | null>(null);
+
+  const [recordingMode, setRecordingMode] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+
   const [isDiscoverable, setIsDiscoverable] = useState(profile.isDiscoverable);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const recordStreamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopRecorderStream = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    recorderRef.current = null;
+    if (recordStreamRef.current) {
+      recordStreamRef.current.getTracks().forEach((t) => t.stop());
+      recordStreamRef.current = null;
+    }
+    if (previewVideoRef.current) {
+      previewVideoRef.current.srcObject = null;
+    }
+    setIsRecording(false);
+    setRecordingMode(false);
+    setRecordSeconds(0);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopRecorderStream();
+    };
+  }, []);
+
+  const uploadProfileVideoBlob = async (blob: Blob, filename: string) => {
+    if (blob.size === 0) {
+      setError('Selected video is empty.');
+      return;
+    }
+    if (blob.size > MAX_VIDEO_BYTES) {
+      setError('Video must be 25 MB or smaller.');
+      return;
+    }
+
+    setUploadingVideo(true);
+    setError(null);
+    setVideoNotice(null);
+
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        setError('Please sign in again before posting a video.');
+        return;
+      }
+
+      const resp = await fetch('/api/profile/video', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': blob.type || 'video/webm',
+          'X-Video-Filename': filename,
+        },
+        body: blob,
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        videoUrl?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.videoUrl) {
+        setError(data.error || 'Could not upload profile video.');
+        return;
+      }
+
+      await updateDoc(doc(db, 'publicProfiles', profile.uid), {
+        videoUrl: data.videoUrl,
+        updatedAt: serverTimestamp(),
+      });
+      setVideoUrl(data.videoUrl);
+      onUpdated({
+        ...profile,
+        displayName,
+        username,
+        age,
+        location,
+        bio,
+        socialHandle,
+        socialPlatform,
+        photoUrl: photos[0] || profile.photoUrl,
+        photos,
+        videoUrl: data.videoUrl,
+        isDiscoverable,
+      });
+      setVideoNotice('Video posted to your profile!');
+      setTimeout(() => setVideoNotice(null), 2600);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to post video.');
+    } finally {
+      setUploadingVideo(false);
+    }
+  };
+
+  const handleVideoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('video/')) {
+      setError('Please select a valid video file (MP4, WebM, MOV).');
+      return;
+    }
+    await uploadProfileVideoBlob(file, file.name);
+  };
+
+  const handleRemoveVideo = async () => {
+    setUploadingVideo(true);
+    setError(null);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (token) {
+        await fetch('/api/profile/video', {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+      }
+      await updateDoc(doc(db, 'publicProfiles', profile.uid), {
+        videoUrl: '',
+        updatedAt: serverTimestamp(),
+      });
+      setVideoUrl('');
+      onUpdated({
+        ...profile,
+        videoUrl: '',
+      });
+      setVideoNotice('Profile video removed.');
+      setTimeout(() => setVideoNotice(null), 2000);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `publicProfiles/${profile.uid}`);
+    } finally {
+      setUploadingVideo(false);
+    }
+  };
+
+  const openCameraRecorder = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setError('Video recording is not supported on this browser. Please upload a video file instead.');
+      return;
+    }
+    setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 1280 } },
+        audio: true,
+      });
+      recordStreamRef.current = stream;
+      setRecordingMode(true);
+      setTimeout(() => {
+        if (previewVideoRef.current) {
+          previewVideoRef.current.srcObject = stream;
+          previewVideoRef.current.play().catch(() => {});
+        }
+      }, 40);
+    } catch {
+      setError('Camera/mic permission is required to record a profile video.');
+    }
+  };
+
+  const startClipRecording = () => {
+    const stream = recordStreamRef.current;
+    if (!stream) return;
+    const mimeType = pickVideoRecorderMime();
+    const chunks: Blob[] = [];
+    recordChunksRef.current = chunks;
+
+    const recorder = mimeType
+      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_500_000 })
+      : new MediaRecorder(stream);
+    recorderRef.current = recorder;
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    recorder.onstop = () => {
+      const recordedChunks = recordChunksRef.current;
+      recordChunksRef.current = [];
+      const finalType = recorder.mimeType || mimeType || 'video/webm';
+      const blob = new Blob(recordedChunks, { type: finalType });
+      stopRecorderStream();
+      if (blob.size > 0) {
+        const ext = finalType.includes('mp4') ? 'mp4' : 'webm';
+        void uploadProfileVideoBlob(blob, `profile_clip.${ext}`);
+      }
+    };
+
+    recorder.start(250);
+    setIsRecording(true);
+    setRecordSeconds(0);
+    recordTimerRef.current = setInterval(() => {
+      setRecordSeconds((prev) => {
+        if (prev + 1 >= MAX_RECORD_SECONDS) {
+          if (recorderRef.current && recorderRef.current.state === 'recording') {
+            recorderRef.current.stop();
+          }
+          return MAX_RECORD_SECONDS;
+        }
+        return prev + 1;
+      });
+    }, 1000);
+  };
+
+  const finishClipRecording = () => {
+    if (recorderRef.current && recorderRef.current.state === 'recording') {
+      recorderRef.current.stop();
+    } else {
+      stopRecorderStream();
+    }
+  };
 
   const handleAddPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -77,6 +336,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       socialPlatform: socialHandle.trim() ? socialPlatform : ('none' as SocialPlatform),
       photoUrl: photos[0] || profile.photoUrl,
       photos,
+      videoUrl: videoUrl.trim().slice(0, 2048),
       interests: profile.interests,
       isDiscoverable,
       isBoosted: profile.isBoosted,
@@ -112,7 +372,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              stopRecorderStream();
+              onClose();
+            }}
             aria-label="Close profile"
             className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] text-zinc-200 flex items-center justify-center hover:bg-[#252938] cursor-pointer"
           >
@@ -162,6 +425,119 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </label>
               )}
             </div>
+          </div>
+
+          {/* Profile Video Section */}
+          <div className="rounded-2xl bg-[#1A1D26] border border-white/[0.08] p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Film className="w-4 h-4 text-violet-300" />
+                <span className="text-xs font-semibold text-white">Profile Video</span>
+              </div>
+              {videoNotice && (
+                <span className="text-[11px] font-medium text-emerald-300">{videoNotice}</span>
+              )}
+            </div>
+
+            {recordingMode ? (
+              <div className="space-y-2.5">
+                <div className="relative rounded-2xl overflow-hidden bg-black aspect-[4/3]">
+                  <video
+                    ref={previewVideoRef}
+                    muted
+                    playsInline
+                    className="w-full h-full object-cover -scale-x-100"
+                  />
+                  {isRecording && (
+                    <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-rose-600 text-white text-[11px] font-mono font-bold flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                      {recordSeconds}s / {MAX_RECORD_SECONDS}s
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={stopRecorderStream}
+                    className="min-h-[40px] px-4 rounded-full bg-[#242836] text-zinc-300 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  {isRecording ? (
+                    <button
+                      type="button"
+                      onClick={finishClipRecording}
+                      className="flex-1 min-h-[40px] rounded-full bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-white" />
+                      <span>Stop &amp; Post Video</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={startClipRecording}
+                      className="flex-1 min-h-[40px] rounded-full bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Video className="w-4 h-4" />
+                      <span>Start Recording</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {videoUrl && (
+                  <div className="relative rounded-2xl overflow-hidden bg-black aspect-video">
+                    <video
+                      src={videoUrl}
+                      controls
+                      playsInline
+                      loop
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingVideo}
+                      onClick={() => void handleRemoveVideo()}
+                      aria-label="Remove profile video"
+                      className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/75 hover:bg-rose-600 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <label
+                    className={`flex-1 min-h-[40px] px-3 rounded-full bg-[#242836] hover:bg-[#2E3345] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      uploadingVideo ? 'opacity-50 pointer-events-none' : ''
+                    }`}
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{uploadingVideo ? 'Posting video...' : videoUrl ? 'Replace Video' : 'Upload Video'}</span>
+                    <input
+                      type="file"
+                      accept="video/mp4,video/webm,video/quicktime,video/*"
+                      disabled={uploadingVideo}
+                      onChange={handleVideoFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={uploadingVideo}
+                    onClick={() => void openCameraRecorder()}
+                    className="min-h-[40px] px-3.5 rounded-full bg-violet-600/20 hover:bg-violet-600/35 border border-violet-400/30 text-violet-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span>Record</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  Post a video up to 25 MB (MP4, WebM, MOV) or record a 30s intro clip.
+                </p>
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -253,8 +629,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             className="w-full min-h-[44px] px-4 rounded-2xl bg-[#1A1D26] flex items-center justify-between text-sm text-zinc-200 cursor-pointer"
           >
             <span className="flex items-center gap-2.5">
-              {isDiscoverable ? <Eye className="w-4 h-4 text-emerald-400" /> : <EyeOff className="w-4 h-4 text-zinc-400" />}
-              <span>Show me in Discover & Fast Add</span>
+              {isDiscoverable ? (
+                <Eye className="w-4 h-4 text-emerald-400" />
+              ) : (
+                <EyeOff className="w-4 h-4 text-zinc-400" />
+              )}
+              <span>Show me in Discover &amp; Fast Add</span>
             </span>
             <span className="text-xs font-semibold text-zinc-400">
               {isDiscoverable ? 'Visible' : 'Hidden'}
@@ -268,8 +648,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           <div className="flex items-center gap-3 pt-2">
             <button
               type="submit"
-              disabled={saving}
-              className="flex-1 min-h-[46px] rounded-full bg-white text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-zinc-200 transition-colors cursor-pointer"
+              disabled={saving || uploadingVideo}
+              className="flex-1 min-h-[46px] rounded-full bg-white text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-zinc-200 transition-colors cursor-pointer disabled:opacity-50"
             >
               {savedNotice ? (
                 <>

@@ -21,6 +21,7 @@ import { ChatView } from './components/ChatView';
 import { DirectCallModal } from './components/DirectCallModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FriendsView } from './components/FriendsView';
+import { FullProfileModal } from './components/FullProfileModal';
 import { LiveRoomModal } from './components/LiveRoomModal';
 import { LiveView } from './components/LiveView';
 import { getPlatoGameMeta } from './components/games/catalog';
@@ -28,7 +29,7 @@ import { StandaloneGameModal } from './components/games/StandaloneGameModal';
 import { ProfileModal } from './components/ProfileModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReactionsView } from './components/ReactionsView';
-import { CoinsModal, SearchModal } from './components/SearchAndCoinsModals';
+import { CoinsModal, SearchModal, SectionSearchBar } from './components/SearchAndCoinsModals';
 import { SwipeView } from './components/SwipeView';
 import { TopBar } from './components/TopBar';
 import { useSocket } from './hooks/useSocket';
@@ -52,6 +53,7 @@ import {
   submitModerationReport,
   subscribeUserBanStatus,
 } from './lib/moderationStore';
+import type { LensId } from './lib/videoLenses';
 import {
   ConversationRecord,
   FriendshipRecord,
@@ -80,6 +82,7 @@ function MainApp() {
   const [activeTab, setActiveTab] = useState<TabId>('swipe');
   const [swipeFilterOpen, setSwipeFilterOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [viewedSearchProfile, setViewedSearchProfile] = useState<PublicProfile | null>(null);
   const [coinsOpen, setCoinsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -104,6 +107,7 @@ function MainApp() {
   const [roomToast, setRoomToast] = useState<string | null>(null);
   const [liveExpandNonce, setLiveExpandNonce] = useState(0);
   const [liveMinimized, setLiveMinimized] = useState(false);
+  const [liveInitialLens, setLiveInitialLens] = useState<LensId>('none');
   const [installBannerDismissed, setInstallBannerDismissed] = useState(() => {
     try {
       return sessionStorage.getItem('knect_install_banner_dismissed') === '1';
@@ -183,6 +187,11 @@ function MainApp() {
     },
     onKickedFromRoom: (_roomId, reason) => {
       setRoomToast(reason);
+      setTimeout(() => setRoomToast(null), 4000);
+    },
+    onRoomNotice: (_roomId, text) => {
+      if (!text) return;
+      setRoomToast(text);
       setTimeout(() => setRoomToast(null), 4000);
     },
     onRoomInvite: (invite) => {
@@ -282,6 +291,7 @@ function MainApp() {
     standaloneGame: socket.standaloneGame,
     adminOpen,
     profileOpen,
+    viewedSearchProfile,
     coinsOpen,
     searchOpen,
     swipeFilterOpen,
@@ -297,6 +307,7 @@ function MainApp() {
     standaloneGame: socket.standaloneGame,
     adminOpen,
     profileOpen,
+    viewedSearchProfile,
     coinsOpen,
     searchOpen,
     swipeFilterOpen,
@@ -333,6 +344,8 @@ function MainApp() {
         setLiveMinimized(true);
       } else if (st.standaloneGame) {
         socket.leaveStandaloneGame();
+      } else if (st.viewedSearchProfile) {
+        setViewedSearchProfile(null);
       } else if (st.adminOpen) {
         setAdminOpen(false);
       } else if (st.profileOpen) {
@@ -1018,6 +1031,21 @@ function MainApp() {
     }
   };
 
+  const handleToggleDiscoverable = async () => {
+    if (!profile) return;
+    const next = !profile.isDiscoverable;
+    setProfile({ ...profile, isDiscoverable: next });
+    try {
+      await updateDoc(doc(db, 'publicProfiles', profile.uid), {
+        isDiscoverable: next,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      setProfile({ ...profile, isDiscoverable: !next });
+      handleFirestoreError(err, OperationType.UPDATE, `publicProfiles/${profile.uid}`);
+    }
+  };
+
   const handleOpenChatWithFriend = async (friend: PublicProfile) => {
     const convId = await ensureConversation(friend.uid, 'Say hi!');
     if (convId) {
@@ -1153,6 +1181,29 @@ function MainApp() {
           />
         )}
 
+        {activeTab !== 'swipe' && !inMobileChatThread && (
+          <SectionSearchBar
+            profiles={[...firestoreProfiles, ...COMMUNITY_PROFILES]}
+            liveRooms={socket.liveRooms}
+            currentUid={profile.uid}
+            onlineUids={socket.onlineUids}
+            friendUids={friendUids}
+            onAddFriend={handleSendFriendRequest}
+            onJoinRoom={(room) => {
+              pushOverlayHistory('live', room.id);
+              void requestCallNotificationPermission();
+              if (socket.activeRoom?.id === room.id) {
+                setLiveExpandNonce((n) => n + 1);
+              } else {
+                socket.joinRoom(room.id);
+              }
+            }}
+            onViewProfile={(p) => setViewedSearchProfile(p)}
+            onOpenChat={handleOpenChatWithFriend}
+            onOpenFullSearch={() => setSearchOpen(true)}
+          />
+        )}
+
         {activeTab === 'swipe' && (
           <SwipeView
             profiles={discoverDeck}
@@ -1163,6 +1214,8 @@ function MainApp() {
             onResetPasses={() => void handleResetPasses()}
             filterOpen={swipeFilterOpen}
             onCloseFilter={() => setSwipeFilterOpen(false)}
+            isProfileHidden={!profile.isDiscoverable}
+            onToggleProfileVisibility={handleToggleDiscoverable}
           />
         )}
 
@@ -1185,6 +1238,7 @@ function MainApp() {
             onStartDirectCall={handleStartDirectCall}
             onOpenConversationWith={handleOpenChatWithFriend}
             onEnsureConversation={ensureConversation}
+            onOpenSearch={() => setSearchOpen(true)}
             onReportConversation={async (targetUid, conversationId, summary, reason) => {
               await submitModerationReport({
                 reporterUid: profile.uid,
@@ -1235,6 +1289,7 @@ function MainApp() {
             onStartLive={(opts) => {
               pushOverlayHistory('live', 'pending_live');
               void requestCallNotificationPermission();
+              setLiveInitialLens(opts.lens || 'none');
               socket.createRoom({
                 title: opts.title,
                 mode: 'video',
@@ -1252,6 +1307,7 @@ function MainApp() {
               if (socket.activeRoom?.id === room.id) {
                 setLiveExpandNonce((n) => n + 1);
               } else {
+                setLiveInitialLens('none');
                 socket.joinRoom(room.id);
               }
             }}
@@ -1402,6 +1458,7 @@ function MainApp() {
           key={socket.activeRoom.id}
           room={socket.activeRoom}
           currentUser={profile}
+          initialLens={liveInitialLens}
           expandNonce={liveExpandNonce}
           minimized={liveMinimized}
           onMinimizedChange={setLiveMinimized}
@@ -1415,6 +1472,10 @@ function MainApp() {
           onPullUpWatcher={socket.pullUpWatcher}
           onMoveToWatcher={socket.moveToWatcher}
           onKickParticipant={socket.kickParticipant}
+          onBanParticipant={socket.banParticipant}
+          onUnbanParticipant={socket.unbanParticipant}
+          onBanParticipantChat={socket.banParticipantChat}
+          onUnbanParticipantChat={socket.unbanParticipantChat}
           onEndRoom={socket.endRoom}
           onMuteParticipant={socket.muteParticipant}
           onUpdateRoomTitle={socket.updateRoomTitle}
@@ -1565,6 +1626,9 @@ function MainApp() {
         <SearchModal
           profiles={[...firestoreProfiles, ...COMMUNITY_PROFILES]}
           liveRooms={socket.liveRooms}
+          currentUid={profile.uid}
+          onlineUids={socket.onlineUids}
+          friendUids={friendUids}
           onClose={() => setSearchOpen(false)}
           onAddFriend={handleSendFriendRequest}
           onJoinRoom={(room) => {
@@ -1575,6 +1639,28 @@ function MainApp() {
             } else {
               socket.joinRoom(room.id);
             }
+          }}
+          onViewProfile={(p) => setViewedSearchProfile(p)}
+          onOpenChat={handleOpenChatWithFriend}
+        />
+      )}
+
+      {viewedSearchProfile && (
+        <FullProfileModal
+          profile={viewedSearchProfile}
+          isOnline={socket.onlineUids.includes(viewedSearchProfile.uid)}
+          onClose={() => setViewedSearchProfile(null)}
+          onMessage={(p) => void handleOpenChatWithFriend(p)}
+          onStartDirectCall={handleStartDirectCall}
+          onReportProfile={async (reason) => {
+            await submitModerationReport({
+              reporterUid: profile.uid,
+              targetUid: viewedSearchProfile.uid,
+              category: 'profile',
+              contextId: viewedSearchProfile.uid,
+              contextSummary: `Profile of ${viewedSearchProfile.displayName}`,
+              reason,
+            });
           }}
         />
       )}

@@ -1,5 +1,6 @@
 export type LensId =
   | 'none'
+  | 'elegance'
   | 'glow'
   | 'noir'
   | 'cyber'
@@ -11,11 +12,13 @@ export type LensId =
 export interface LensOption {
   id: LensId;
   label: string;
+  subtitle?: string;
   emoji: string;
 }
 
 export const LENS_OPTIONS: LensOption[] = [
   { id: 'none', label: 'Off', emoji: '🚫' },
+  { id: 'elegance', label: 'Elegance', subtitle: 'by K Tanay', emoji: '💎' },
   { id: 'glow', label: 'Glow', emoji: '✨' },
   { id: 'shades', label: 'Shades', emoji: '🕶️' },
   { id: 'crown', label: 'Crown', emoji: '👑' },
@@ -24,6 +27,27 @@ export const LENS_OPTIONS: LensOption[] = [
   { id: 'vhs', label: 'Retro', emoji: '📼' },
   { id: 'noir', label: 'Noir', emoji: '🎞️' },
 ];
+
+export function getLensPreviewCssFilter(lens: LensId): string {
+  switch (lens) {
+    case 'elegance':
+      return 'brightness(1.1) contrast(1.04) saturate(1.14) sepia(0.06)';
+    case 'glow':
+      return 'brightness(1.08) saturate(1.22) contrast(1.03)';
+    case 'noir':
+      return 'grayscale(1) contrast(1.32) brightness(1.04)';
+    case 'cyber':
+      return 'saturate(1.45) contrast(1.18) hue-rotate(14deg)';
+    case 'vhs':
+      return 'sepia(0.28) saturate(1.15) contrast(1.1)';
+    case 'hearts':
+      return 'brightness(1.06) saturate(1.18)';
+    case 'crown':
+      return 'brightness(1.07) saturate(1.15)';
+    default:
+      return 'none';
+  }
+}
 
 export interface LensPipeline {
   track: MediaStreamTrack;
@@ -53,8 +77,28 @@ export function createLensPipeline(
     return null;
   }
 
+  const bloomCanvas = document.createElement('canvas');
+  bloomCanvas.width = 240;
+  bloomCanvas.height = 320;
+  const bloomCtx = bloomCanvas.getContext('2d');
+
   let currentLens: LensId = initialLens;
   let tick = 0;
+
+  const drawSparkle = (cx: number, cy: number, r: number, alpha: number) => {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#fff9f2';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r);
+    ctx.quadraticCurveTo(cx + r * 0.18, cy - r * 0.18, cx + r, cy);
+    ctx.quadraticCurveTo(cx + r * 0.18, cy + r * 0.18, cx, cy + r);
+    ctx.quadraticCurveTo(cx - r * 0.18, cy + r * 0.18, cx - r, cy);
+    ctx.quadraticCurveTo(cx - r * 0.18, cy - r * 0.18, cx, cy - r);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  };
 
   const drawFrame = () => {
     tick += 1;
@@ -69,7 +113,9 @@ export function createLensPipeline(
     const h = canvas.height;
 
     ctx.save();
-    if (currentLens === 'glow') {
+    if (currentLens === 'elegance') {
+      ctx.filter = 'brightness(1.1) contrast(1.04) saturate(1.14) sepia(0.06)';
+    } else if (currentLens === 'glow') {
       ctx.filter = 'brightness(1.08) saturate(1.22) contrast(1.03)';
     } else if (currentLens === 'noir') {
       ctx.filter = 'grayscale(1) contrast(1.32) brightness(1.04)';
@@ -93,7 +139,47 @@ export function createLensPipeline(
     }
     ctx.restore();
 
-    if (currentLens === 'glow') {
+    if (currentLens === 'elegance') {
+      // Elegance by K Tanay: soft porcelain beauty bloom, warm rose-champagne radiance & subtle editorial glints
+      if (bloomCtx && video.readyState >= 2) {
+        const bw = Math.max(120, Math.round(w * 0.35));
+        const bh = Math.max(160, Math.round(h * 0.35));
+        if (bloomCanvas.width !== bw || bloomCanvas.height !== bh) {
+          bloomCanvas.width = bw;
+          bloomCanvas.height = bh;
+        }
+        bloomCtx.save();
+        bloomCtx.filter = 'blur(5px) brightness(1.15) saturate(1.16)';
+        bloomCtx.drawImage(video, 0, 0, bw, bh);
+        bloomCtx.restore();
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = 0.24;
+        ctx.drawImage(bloomCanvas, 0, 0, w, h);
+        ctx.restore();
+      }
+
+      // Luminous center lift & soft warm-peach editorial vignette
+      const grad = ctx.createRadialGradient(w * 0.5, h * 0.44, w * 0.14, w * 0.5, h * 0.5, w * 0.85);
+      grad.addColorStop(0, 'rgba(255, 236, 224, 0.12)');
+      grad.addColorStop(0.55, 'rgba(248, 206, 214, 0.05)');
+      grad.addColorStop(1, 'rgba(24, 14, 28, 0.22)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      // Delicate corner star glints
+      const spots = [
+        { x: w * 0.14, y: h * 0.2, phase: 0, size: w * 0.024 },
+        { x: w * 0.86, y: h * 0.24, phase: 1.8, size: w * 0.02 },
+        { x: w * 0.18, y: h * 0.78, phase: 3.1, size: w * 0.018 },
+        { x: w * 0.84, y: h * 0.74, phase: 4.5, size: w * 0.022 },
+      ];
+      for (const s of spots) {
+        const pulse = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(tick * 0.06 + s.phase));
+        drawSparkle(s.x, s.y, s.size, pulse);
+      }
+    } else if (currentLens === 'glow') {
       const grad = ctx.createRadialGradient(w / 2, h / 2, w * 0.25, w / 2, h / 2, w * 0.78);
       grad.addColorStop(0, 'rgba(255, 215, 160, 0.06)');
       grad.addColorStop(1, 'rgba(255, 130, 175, 0.24)');
