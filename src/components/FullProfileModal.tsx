@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -16,11 +16,13 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { formatCompactLastSeen, getTimestampMs } from '../lib/presence';
 import { PublicProfile } from '../types';
 
 interface FullProfileModalProps {
   profile: PublicProfile;
   isOnline?: boolean;
+  lastSeenMs?: number | null;
   onClose: () => void;
   onMessage?: (peer: PublicProfile) => void;
   onStartDirectCall?: (peer: PublicProfile, mode: 'video' | 'audio') => void;
@@ -30,6 +32,7 @@ interface FullProfileModalProps {
 export const FullProfileModal: React.FC<FullProfileModalProps> = ({
   profile,
   isOnline = false,
+  lastSeenMs,
   onClose,
   onMessage,
   onStartDirectCall,
@@ -58,7 +61,18 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
   const [videoMuted, setVideoMuted] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportDone, setReportDone] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const touchStartXRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const effectiveLastSeenMs = lastSeenMs ?? getTimestampMs(profile.lastSeenAt);
+  const lastSeenLabel = !isOnline ? formatCompactLastSeen(effectiveLastSeenMs, nowMs) : null;
 
   const safeIdx = Math.min(photoIdx, Math.max(0, mediaItems.length - 1));
   const currentMedia = mediaItems[safeIdx] || null;
@@ -89,7 +103,24 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
           <p className="font-display text-sm font-bold text-white truncate">
             {profile.displayName}
           </p>
-          <p className="text-[11px] text-zinc-400 truncate">@{profile.username}</p>
+          <div className="flex items-center justify-center gap-1.5 text-[11px] text-zinc-400 truncate">
+            <span>@{profile.username}</span>
+            {isOnline ? (
+              <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
+                <span>·</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                <span>Online</span>
+              </span>
+            ) : (
+              lastSeenLabel && (
+                <span className="inline-flex items-center gap-1 text-zinc-200 font-semibold">
+                  <span>·</span>
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                  <span>{lastSeenLabel}</span>
+                </span>
+              )
+            )}
+          </div>
         </div>
 
         {onReportProfile ? (
@@ -227,11 +258,18 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                     Profile Video
                   </span>
                 )}
-                {isOnline && (
+                {isOnline ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold">
                     <span className="w-2 h-2 rounded-full bg-emerald-400" />
                     Online
                   </span>
+                ) : (
+                  lastSeenLabel && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/55 border border-white/15 text-zinc-100 text-[11px] font-semibold">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                      {lastSeenLabel}
+                    </span>
+                  )
                 )}
                 {profile.isBoosted && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/25 border border-violet-400/40 text-violet-200 text-[11px] font-bold">

@@ -63,8 +63,6 @@ import {
 } from '../types';
 import {
   canUseNativeScreenShare,
-  classifyScreenShareError,
-  requestNativeDisplayMedia,
   ScreenCaptureIssue,
   StageShareModal,
 } from './StageShareModal';
@@ -1158,24 +1156,13 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     await renegotiateAllPeers();
   };
 
-  const startScreenShare = async () => {
+  const startScreenShare = () => {
     if (!isOnStage) {
       setMediaNotice('Waiting for host to pull you up before sharing screen.');
       return;
     }
-    if (!canUseNativeScreenShare()) {
-      setStageShareIssue('unsupported');
-      setStageShareOpen(true);
-      return;
-    }
-    try {
-      const displayStream = await requestNativeDisplayMedia();
-      setStageShareIssue(null);
-      await attachScreenStream(displayStream);
-    } catch (err) {
-      setStageShareIssue(classifyScreenShareError(err));
-      setStageShareOpen(true);
-    }
+    setStageShareIssue(canUseNativeScreenShare() ? null : 'unsupported');
+    setStageShareOpen(true);
   };
 
   const remoteSharer = stageParticipants.find(

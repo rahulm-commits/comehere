@@ -18,6 +18,7 @@ import {
   startPlatoLobbyGame,
 } from './server/platoGames.ts';
 import type {
+  AdminDirectCallSnapshot,
   AdminFeedEvent,
   AdminLiveRoomSnapshot,
   AdminOverviewPayload,
@@ -121,10 +122,29 @@ const VALID_PLATO_GAMES: PlatoGameId[] = [
   'wordguess',
 ];
 
+interface ActiveDirectCall {
+  callId: string;
+  callerUid: string;
+  callerName: string;
+  callerPhoto: string;
+  calleeUid: string;
+  calleeName: string;
+  calleePhoto: string;
+  mode: 'video' | 'audio';
+  status: 'ringing' | 'active';
+  startedAt: number;
+  acceptedAt: number | null;
+  chat: RoomChatMessage[];
+  ringTimer?: ReturnType<typeof setTimeout> | null;
+}
+
 const clients = new Map<WebSocket, ConnectedClient>();
 const userSockets = new Map<string, Set<WebSocket>>();
+const lastSeenByUid = new Map<string, number>();
+const socketAlive = new WeakMap<WebSocket, boolean>();
 const liveRooms = new Map<string, LiveRoom>();
 const standaloneGames = new Map<string, StandaloneGameSession>();
+const activeCalls = new Map<string, ActiveDirectCall>();
 const bannedUsers = new Map<string, string>();
 const mutedChatUsers = new Set<string>();
 const adminFeed: AdminFeedEvent[] = [];
@@ -243,8 +263,27 @@ function broadcastRoomsSync() {
 }
 
 function broadcastPresence() {
+  const now = Date.now();
+  for (const [uid, socks] of userSockets.entries()) {
+    for (const sock of Array.from(socks)) {
+      if (sock.readyState !== WebSocket.OPEN) {
+        socks.delete(sock);
+        clients.delete(sock);
+      }
+    }
+    if (socks.size === 0) {
+      userSockets.delete(uid);
+      if (!lastSeenByUid.has(uid)) {
+        lastSeenByUid.set(uid, now);
+      }
+    }
+  }
   const onlineUsers = Array.from(userSockets.keys());
-  broadcastAll({ type: 'presence:sync', onlineUids: onlineUsers });
+  broadcastAll({
+    type: 'presence:sync',
+    onlineUids: onlineUsers,
+    lastSeenByUid: Object.fromEntries(lastSeenByUid.entries()),
+  });
 }
 
 function sendToUser(uid: string, payload: unknown) {
@@ -326,16 +365,104 @@ function buildAdminOverview(): AdminOverviewPayload {
         : null,
     }));
 
+  const callsSnapshot: AdminDirectCallSnapshot[] = Array.from(activeCalls.values())
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .map((c) => ({
+      callId: c.callId,
+      callerUid: c.callerUid,
+      callerName: c.callerName,
+      callerPhoto: c.callerPhoto,
+      calleeUid: c.calleeUid,
+      calleeName: c.calleeName,
+      calleePhoto: c.calleePhoto,
+      mode: c.mode,
+      status: c.status,
+      startedAt: c.startedAt,
+      acceptedAt: c.acceptedAt,
+      chat: c.chat.slice(-80),
+    }));
+
   const carromSnap = carromArena.getAdminSnapshot();
   return {
     onlineUsers: Array.from(uniqueUsers.values()),
     liveRooms: roomsSnapshot,
     carromMatches: carromSnap.matches,
+    activeCalls: callsSnapshot,
     queueCount: carromSnap.queueCount,
     feed: adminFeed.slice(0, 200),
     bannedUids: Object.fromEntries(bannedUsers.entries()),
     mutedUids: Array.from(mutedChatUsers.values()),
   };
+}
+
+function getConnectedUserSummary(uid: string): { displayName: string; photoUrl: string } | null {
+  const socks = userSockets.get(uid);
+  if (!socks) return null;
+  for (const ws of socks) {
+    const c = clients.get(ws);
+    if (c) return { displayName: c.displayName, photoUrl: c.photoUrl };
+  }
+  return null;
+}
+
+function clearCallRingTimer(call: ActiveDirectCall) {
+  if (call.ringTimer) {
+    clearTimeout(call.ringTimer);
+    call.ringTimer = null;
+  }
+}
+
+function hasOnlineSocket(uid: string): boolean {
+  const socks = userSockets.get(uid);
+  if (!socks) return false;
+  for (const ws of socks) {
+    if (ws.readyState === WebSocket.OPEN) return true;
+  }
+  return false;
+}
+
+function terminateCallsForUser(uid: string, reason: string, notifyTargetToo = false) {
+  let changed = false;
+  for (const [callId, call] of activeCalls.entries()) {
+    if (call.callerUid !== uid && call.calleeUid !== uid) continue;
+    clearCallRingTimer(call);
+    const otherUid = call.callerUid === uid ? call.calleeUid : call.callerUid;
+    sendToUser(otherUid, {
+      type: 'call:end',
+      fromUid: uid,
+      fromName: call.callerUid === uid ? call.callerName : call.calleeName,
+      fromPhoto: '',
+      callId,
+      mode: call.mode,
+      reason,
+    });
+    if (notifyTargetToo) {
+      sendToUser(uid, {
+        type: 'call:end',
+        fromUid: 'moderator',
+        fromName: 'Moderator',
+        fromPhoto: '',
+        callId,
+        mode: call.mode,
+        reason,
+      });
+    }
+    activeCalls.delete(callId);
+    pushAdminFeed({
+      id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'call_lifecycle',
+      channelId: callId,
+      channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+      uid,
+      displayName: call.callerUid === uid ? call.callerName : call.calleeName,
+      text: `Call ended (${reason})`,
+      createdAt: Date.now(),
+    });
+    changed = true;
+  }
+  if (changed) {
+    broadcastAdminOverview();
+  }
 }
 
 function broadcastAdminOverview() {
@@ -869,6 +996,84 @@ async function startServer() {
       return;
     }
 
+    if (action === 'call:end') {
+      const callId = String(body.callId || '');
+      const reason = String(body.reason || 'Ended by moderator').slice(0, 140);
+      const call = activeCalls.get(callId);
+      if (!call) {
+        res.status(404).json({ error: 'Active call not found' });
+        return;
+      }
+      clearCallRingTimer(call);
+      sendToUser(call.callerUid, {
+        type: 'call:end',
+        fromUid: 'moderator',
+        fromName: 'Moderator',
+        fromPhoto: '',
+        callId: call.callId,
+        mode: call.mode,
+        reason,
+      });
+      sendToUser(call.calleeUid, {
+        type: 'call:end',
+        fromUid: 'moderator',
+        fromName: 'Moderator',
+        fromPhoto: '',
+        callId: call.callId,
+        mode: call.mode,
+        reason,
+      });
+      activeCalls.delete(callId);
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: callId,
+        channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Terminated ${call.mode} call (${reason})`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
+    if (action === 'call:announce') {
+      const callId = String(body.callId || '');
+      const text = String(body.text || '').trim().slice(0, 240);
+      const call = activeCalls.get(callId);
+      if (!call || !text) {
+        res.status(400).json({ error: 'Valid callId and text required' });
+        return;
+      }
+      const modMsg: RoomChatMessage = {
+        id: `cmod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        uid: 'moderator',
+        displayName: 'Moderator Notice',
+        photoUrl: '',
+        text,
+        createdAt: Date.now(),
+      };
+      call.chat.push(modMsg);
+      if (call.chat.length > 120) call.chat.shift();
+      sendToUser(call.callerUid, { type: 'call:chat', callId, message: modMsg });
+      sendToUser(call.calleeUid, { type: 'call:chat', callId, message: modMsg });
+      pushAdminFeed({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'moderation',
+        channelId: callId,
+        channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+        uid: authResult.decoded.uid,
+        displayName: adminEmail,
+        text: `Sent notice in 1:1 call: ${text}`,
+        createdAt: Date.now(),
+      });
+      broadcastAdminOverview();
+      res.json({ ok: true, overview: buildAdminOverview() });
+      return;
+    }
+
     if (action === 'user:ban') {
       const targetUid = String(body.targetUid || '').trim();
       const reason = String(body.reason || 'Suspended by moderator').trim().slice(0, 200);
@@ -884,6 +1089,7 @@ async function startServer() {
           sendJson(c.ws, { type: 'moderation:banned', reason });
         }
       }
+      terminateCallsForUser(targetUid, `Account suspended: ${reason}`, true);
       carromArena.adminKickUser(targetUid, `Account suspended: ${reason}`);
       pushAdminFeed({
         id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -966,17 +1172,93 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
 
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error('[HTTP server error]', err);
+    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+      process.exit(1);
+    }
+  });
+
+  wss.on('error', (err) => {
+    console.error('[WebSocketServer error]', err);
+  });
+
   server.on('upgrade', (req, socket, head) => {
+    socket.on('error', (err) => {
+      console.error('[WS upgrade socket error]', err.message);
+    });
     const pathname = (req.url || '').split('?')[0];
     if (pathname === '/ws') {
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
       });
+    } else if (process.env.DISABLE_HMR === 'true') {
+      socket.destroy();
     }
   });
 
+  const disconnectClientSocket = (ws: WebSocket) => {
+    const client = clients.get(ws);
+    if (!client) return;
+    clients.delete(ws);
+    leaveCurrentRoom(client);
+    leaveCurrentStandaloneGame(client);
+    const socks = userSockets.get(client.uid);
+    if (socks) {
+      socks.delete(ws);
+      if (socks.size === 0) {
+        userSockets.delete(client.uid);
+        lastSeenByUid.set(client.uid, Date.now());
+        carromArena.handleUserDisconnected(client.uid);
+        terminateCallsForUser(client.uid, 'Disconnected', false);
+      }
+    } else {
+      lastSeenByUid.set(client.uid, Date.now());
+    }
+    broadcastPresence();
+  };
+
+  const presenceHeartbeatTimer = setInterval(() => {
+    let prunedAny = false;
+    for (const ws of wss.clients) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (socketAlive.get(ws) === false) {
+        prunedAny = true;
+        try {
+          ws.terminate();
+        } catch {
+          disconnectClientSocket(ws);
+        }
+        continue;
+      }
+      socketAlive.set(ws, false);
+      try {
+        ws.ping();
+      } catch {
+        prunedAny = true;
+        try {
+          ws.terminate();
+        } catch {
+          disconnectClientSocket(ws);
+        }
+      }
+    }
+    if (prunedAny) {
+      broadcastPresence();
+    }
+  }, 10000);
+
   wss.on('connection', (ws) => {
+    socketAlive.set(ws, true);
+    ws.on('pong', () => {
+      socketAlive.set(ws, true);
+    });
+    ws.on('error', (err) => {
+      console.error('[WS client error]', err.message);
+    });
+
     ws.on('message', (rawData) => {
+      socketAlive.set(ws, true);
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(rawData.toString());
@@ -984,7 +1266,18 @@ async function startServer() {
         return;
       }
 
+      try {
       const type = String(msg.type || '');
+
+      if (type === 'auth:bye') {
+        disconnectClientSocket(ws);
+        try {
+          ws.close(1000, 'bye');
+        } catch {
+          // ignore
+        }
+        return;
+      }
 
       if (type === 'auth:hello') {
         const uid = String(msg.uid || '').slice(0, 128);
@@ -999,7 +1292,12 @@ async function startServer() {
 
         const existingClient = clients.get(ws);
         if (existingClient && existingClient.uid !== uid) {
-          userSockets.get(existingClient.uid)?.delete(ws);
+          const prevSocks = userSockets.get(existingClient.uid);
+          prevSocks?.delete(ws);
+          if (prevSocks && prevSocks.size === 0) {
+            userSockets.delete(existingClient.uid);
+            lastSeenByUid.set(existingClient.uid, Date.now());
+          }
         }
 
         const client: ConnectedClient = {
@@ -1046,12 +1344,40 @@ async function startServer() {
             .map((r) => serializeRoom(r, false)),
         });
         carromArena.handleUserConnected(uid);
+        for (const call of activeCalls.values()) {
+          if (call.calleeUid === uid && call.status === 'ringing') {
+            sendJson(ws, {
+              type: 'call:invite',
+              fromUid: call.callerUid,
+              fromName: call.callerName,
+              fromPhoto: call.callerPhoto,
+              callId: call.callId,
+              mode: call.mode,
+            });
+            sendToUser(call.callerUid, {
+              type: 'call:peer-status',
+              callId: call.callId,
+              peerOnline: true,
+            });
+          } else if (call.callerUid === uid) {
+            sendJson(ws, {
+              type: 'call:peer-status',
+              callId: call.callId,
+              peerOnline: hasOnlineSocket(call.calleeUid),
+            });
+          }
+        }
         broadcastAdminOverview();
         return;
       }
 
       const client = clients.get(ws);
       if (!client) return;
+
+      if (type === 'ws:ping') {
+        sendJson(ws, { type: 'ws:pong', t: Number(msg.t || Date.now()) });
+        return;
+      }
 
       if (bannedUsers.has(client.uid) && type !== 'carrom:ping' && type !== 'room:leave' && type !== 'carrom:leave') {
         sendJson(ws, {
@@ -2046,17 +2372,197 @@ async function startServer() {
         return;
       }
 
+      if (type === 'chat:typing') {
+        const toUid = String(msg.toUid || '');
+        const conversationId = String(msg.conversationId || '');
+        if (!toUid || !conversationId) return;
+        sendToUser(toUid, {
+          type: 'chat:typing',
+          fromUid: client.uid,
+          conversationId,
+          isTyping: Boolean(msg.isTyping),
+        });
+        return;
+      }
+
       if (type === 'call:invite' || type === 'call:accept' || type === 'call:decline' || type === 'call:end') {
         const toUid = String(msg.toUid || '');
-        if (!toUid) return;
+        const callId = String(msg.callId || '');
+        const mode = msg.mode === 'audio' ? 'audio' : 'video';
+        if (!toUid || !callId) return;
+
+        if (type === 'call:invite') {
+          const calleeSummary = getConnectedUserSummary(toUid);
+          const calleeName =
+            String(msg.toName || '').trim().slice(0, 60) ||
+            calleeSummary?.displayName ||
+            'Friend';
+          const calleePhoto =
+            String(msg.toPhoto || '').slice(0, 350000) ||
+            calleeSummary?.photoUrl ||
+            '';
+          const ringTimer = setTimeout(() => {
+            const timedOut = activeCalls.get(callId);
+            if (!timedOut || timedOut.status !== 'ringing') return;
+            activeCalls.delete(callId);
+            sendToUser(timedOut.callerUid, {
+              type: 'call:end',
+              fromUid: timedOut.calleeUid,
+              fromName: timedOut.calleeName,
+              fromPhoto: timedOut.calleePhoto,
+              callId,
+              mode: timedOut.mode,
+              reason: 'missed',
+            });
+            sendToUser(timedOut.calleeUid, {
+              type: 'call:end',
+              fromUid: timedOut.callerUid,
+              fromName: timedOut.callerName,
+              fromPhoto: timedOut.callerPhoto,
+              callId,
+              mode: timedOut.mode,
+              reason: 'missed',
+            });
+            pushAdminFeed({
+              id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'call_lifecycle',
+              channelId: callId,
+              channelTitle: `Call: ${timedOut.callerName} ↔ ${timedOut.calleeName}`,
+              uid: timedOut.callerUid,
+              displayName: timedOut.callerName,
+              text: `Missed ${timedOut.mode} call (unanswered)`,
+              createdAt: Date.now(),
+            });
+            broadcastAdminOverview();
+          }, 45000);
+
+          activeCalls.set(callId, {
+            callId,
+            callerUid: client.uid,
+            callerName: client.displayName,
+            callerPhoto: client.photoUrl,
+            calleeUid: toUid,
+            calleeName,
+            calleePhoto,
+            mode,
+            status: 'ringing',
+            startedAt: Date.now(),
+            acceptedAt: null,
+            chat: [],
+            ringTimer,
+          });
+          sendJson(ws, {
+            type: 'call:peer-status',
+            callId,
+            peerOnline: hasOnlineSocket(toUid),
+          });
+          pushAdminFeed({
+            id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'call_lifecycle',
+            channelId: callId,
+            channelTitle: `Call: ${client.displayName} ↔ ${calleeName}`,
+            uid: client.uid,
+            displayName: client.displayName,
+            text: `Started ${mode} call with ${calleeName}`,
+            createdAt: Date.now(),
+          });
+          broadcastAdminOverview();
+        } else if (type === 'call:accept') {
+          const call = activeCalls.get(callId);
+          if (call && (call.callerUid === client.uid || call.calleeUid === client.uid)) {
+            clearCallRingTimer(call);
+            call.status = 'active';
+            call.acceptedAt = Date.now();
+            if (call.calleeUid === client.uid) {
+              call.calleeName = client.displayName;
+              call.calleePhoto = client.photoUrl;
+            }
+            pushAdminFeed({
+              id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'call_lifecycle',
+              channelId: callId,
+              channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+              uid: client.uid,
+              displayName: client.displayName,
+              text: `Accepted ${call.mode} call`,
+              createdAt: Date.now(),
+            });
+            broadcastAdminOverview();
+          }
+        } else if (type === 'call:decline' || type === 'call:end') {
+          const call = activeCalls.get(callId);
+          if (call) {
+            clearCallRingTimer(call);
+            activeCalls.delete(callId);
+            pushAdminFeed({
+              id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'call_lifecycle',
+              channelId: callId,
+              channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+              uid: client.uid,
+              displayName: client.displayName,
+              text: type === 'call:decline' ? 'Declined call' : 'Ended call (temporary chat cleared)',
+              createdAt: Date.now(),
+            });
+            broadcastAdminOverview();
+          }
+        }
+
         sendToUser(toUid, {
           type,
           fromUid: client.uid,
           fromName: client.displayName,
           fromPhoto: client.photoUrl,
-          callId: msg.callId,
-          mode: msg.mode || 'video',
+          callId,
+          mode,
+          reason: type === 'call:decline' ? 'declined' : 'ended',
         });
+        return;
+      }
+
+      if (type === 'call:chat') {
+        const callId = String(msg.callId || '');
+        if (!callId) return;
+        if (mutedChatUsers.has(client.uid)) {
+          sendJson(ws, {
+            type: 'call:error',
+            callId,
+            error: 'Your chat has been muted by a moderator.',
+          });
+          return;
+        }
+        const call = activeCalls.get(callId);
+        if (!call || (call.callerUid !== client.uid && call.calleeUid !== client.uid)) {
+          return;
+        }
+        const text = String(msg.text || '').trim().slice(0, 400);
+        if (!text) return;
+
+        const chatMsg: RoomChatMessage = {
+          id: `cc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          uid: client.uid,
+          displayName: client.displayName,
+          photoUrl: client.photoUrl,
+          text,
+          createdAt: Date.now(),
+        };
+        call.chat.push(chatMsg);
+        if (call.chat.length > 120) call.chat.shift();
+
+        sendToUser(call.callerUid, { type: 'call:chat', callId, message: chatMsg });
+        sendToUser(call.calleeUid, { type: 'call:chat', callId, message: chatMsg });
+
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'call_chat',
+          channelId: call.callId,
+          channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+          uid: client.uid,
+          displayName: client.displayName,
+          text,
+          createdAt: chatMsg.createdAt,
+        });
+        broadcastAdminOverview();
         return;
       }
 
@@ -2573,27 +3079,96 @@ async function startServer() {
         client.isAdmin = false;
         return;
       }
+      } catch (err) {
+        console.error('[WS message error]', err);
+      }
     });
 
     ws.on('close', () => {
-      const client = clients.get(ws);
-      if (!client) return;
-      leaveCurrentRoom(client);
-      leaveCurrentStandaloneGame(client);
-      const socks = userSockets.get(client.uid);
-      if (socks) {
-        socks.delete(ws);
-        if (socks.size === 0) {
-          userSockets.delete(client.uid);
-          carromArena.handleUserDisconnected(client.uid);
-        }
-      }
-      clients.delete(ws);
-      broadcastPresence();
+      disconnectClientSocket(ws);
     });
   });
 
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (process.env.NODE_ENV !== 'production') {
+    app.get('/manifest.webmanifest', (_req, res) => {
+      res.type('application/manifest+json').send(
+        JSON.stringify({
+          id: '/',
+          name: 'Knect — Meet People, Chat & Go Live',
+          short_name: 'Knect',
+          description:
+            'Social discovery, photo reactions, real-time messaging, and live multi-user video, audio, and screen-sharing rooms.',
+          theme_color: '#0B0C10',
+          background_color: '#0B0C10',
+          display: 'standalone',
+          start_url: '/',
+          scope: '/',
+          icons: [
+            {
+              src: '/pwa-192x192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ],
+        })
+      );
+    });
+
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res
+        .type('application/javascript')
+        .setHeader('Cache-Control', 'no-store')
+        .send('export default function registerDevSW() {}\n');
+    });
+
+    const devSwScript = [
+      "self.addEventListener('install', () => self.skipWaiting());",
+      "self.addEventListener('activate', (e) => e.waitUntil((async () => {",
+      "  const keys = await caches.keys();",
+      "  await Promise.all(keys.map((k) => caches.delete(k)));",
+      "  await self.clients.claim();",
+      "})()));",
+      "self.addEventListener('fetch', () => {});",
+      "self.addEventListener('notificationclick', (e) => {",
+      "  e.notification.close();",
+      "  e.waitUntil((async () => {",
+      "    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });",
+      "    for (const c of list) {",
+      "      if ('focus' in c) { await c.focus(); return; }",
+      "    }",
+      "    if (self.clients.openWindow) { await self.clients.openWindow('/'); }",
+      "  })());",
+      "});",
+    ].join('\n');
+
+    app.get('/sw.js', (_req, res) => {
+      res
+        .type('application/javascript')
+        .setHeader('Cache-Control', 'no-store')
+        .send(devSwScript);
+    });
+
+    app.get('/dev-sw.js', (_req, res) => {
+      res
+        .type('application/javascript')
+        .setHeader('Cache-Control', 'no-store')
+        .send(devSwScript);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -2605,6 +3180,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -2614,10 +3190,45 @@ async function startServer() {
     });
   }
 
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Shutting down Knect server (${signal})...`);
+    clearInterval(presenceHeartbeatTimer);
+    carromArena.destroy();
+    for (const room of liveRooms.values()) {
+      clearRoomBotTimer(room);
+    }
+    for (const client of clients.values()) {
+      try {
+        client.ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close(() => {});
+    Promise.resolve(viteServer?.close()).finally(() => {
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1500).unref();
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Knect server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Unhandled Rejection]', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Uncaught Exception]', err);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);

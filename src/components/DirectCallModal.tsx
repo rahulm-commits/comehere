@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Maximize2,
+  MessageCircle,
   Mic,
   MicOff,
   Minimize2,
@@ -11,14 +12,16 @@ import {
   Phone,
   PhoneOff,
   RefreshCw,
+  Send,
   Sparkles,
   Video,
   VideoOff,
   Volume2,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { acquireCameraStreamForFacing } from '../lib/camera';
-import { createLensPipeline, LENS_OPTIONS, LensId, LensPipeline } from '../lib/videoLenses';
 import {
   clearOverlayHistoryOnUnmount,
   ensureOverlayHistoryActivated,
@@ -26,16 +29,20 @@ import {
   pushOverlayHistory,
 } from '../lib/callHistory';
 import {
+  clearIncomingCallNotification,
   clearOngoingCallNotification,
   requestCallNotificationPermission,
+  showIncomingCallNotification,
   showOngoingCallNotification,
+  startCallRingtone,
+  stopCallRingtone,
   syncCallMediaSession,
+  unlockCallRingAudio,
 } from '../lib/callNotification';
-import { IncomingCallInfo, PublicProfile, RtcSignalMessage } from '../types';
+import { createLensPipeline, LENS_OPTIONS, LensId, LensPipeline } from '../lib/videoLenses';
+import { IncomingCallInfo, PublicProfile, RoomChatMessage, RtcSignalMessage } from '../types';
 import {
   canUseNativeScreenShare,
-  classifyScreenShareError,
-  requestNativeDisplayMedia,
   ScreenCaptureIssue,
   StageShareModal,
   StageShareResult,
@@ -53,6 +60,10 @@ interface DirectCallModalProps {
   minimized: boolean;
   onMinimizedChange: (minimized: boolean) => void;
   callBarHost: HTMLElement | null;
+  callChatMessages: RoomChatMessage[];
+  callChatError?: string | null;
+  onClearCallChatError?: () => void;
+  onSendCallChat: (text: string) => void;
   onAcceptIncoming: (invite: IncomingCallInfo) => void;
   onDeclineIncoming: (invite: IncomingCallInfo) => void;
   onEndCall: () => void;
@@ -63,6 +74,9 @@ interface DirectCallModalProps {
     payload: unknown;
   }) => void;
   registerDirectRtcHandler: (handler: ((sig: RtcSignalMessage) => void) | null) => void;
+  socketConnected?: boolean;
+  wsPingMs?: number | null;
+  peerOnline?: boolean;
 }
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -80,50 +94,141 @@ function formatDuration(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+interface CallVideoElProps {
+  stream: MediaStream | null;
+  muted?: boolean;
+  className?: string;
+  onAutoplayBlocked?: () => void;
+}
+
+const CallVideoEl: React.FC<CallVideoElProps> = ({
+  stream,
+  muted = false,
+  className = '',
+  onAutoplayBlocked,
+}) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    if (stream) {
+      el.play().catch((err) => {
+        if (err?.name === 'NotAllowedError') {
+          onAutoplayBlocked?.();
+        }
+      });
+    }
+  }, [stream, muted]);
+
+  return <video ref={ref} autoPlay playsInline muted={muted} className={className} />;
+};
+
+async function acquireCallStream(opts: {
+  video: boolean;
+  facingMode: 'user' | 'environment';
+}): Promise<MediaStream> {
+  const audioConstraints: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  };
+  if (!opts.video) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
+  }
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: opts.facingMode,
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 },
+      },
+      audio: audioConstraints,
+    });
+  } catch {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: opts.facingMode },
+      audio: true,
+    });
+  }
+}
+
 export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   currentUser,
   callState,
   minimized,
   onMinimizedChange,
   callBarHost,
+  callChatMessages,
+  callChatError,
+  onClearCallChatError,
+  onSendCallChat,
   onAcceptIncoming,
   onDeclineIncoming,
   onEndCall,
   onSendRtcSignal,
   registerDirectRtcHandler,
+  socketConnected = true,
+  wsPingMs = null,
+  peerOnline,
 }) => {
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(callState.mode === 'video');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
-  const [selectedLens, setSelectedLens] = useState<LensId>('none');
-  const [lensMenuOpen, setLensMenuOpen] = useState(false);
+  const [activeLens, setActiveLens] = useState<LensId>('none');
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [stageShareOpen, setStageShareOpen] = useState(false);
   const [stageShareIssue, setStageShareIssue] = useState<ScreenCaptureIssue>(null);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [swappedView, setSwappedView] = useState(false);
+  const [rtcRttMs, setRtcRttMs] = useState<number | null>(null);
+  const [netQuality, setNetQuality] = useState<'hd' | 'good' | 'fair' | 'poor'>('hd');
+  const [chatOpen, setChatOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : false
+  );
+  const [chatDraft, setChatDraft] = useState('');
+  const [chatInputFocused, setChatInputFocused] = useState(false);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [endConfirmArmed, setEndConfirmArmed] = useState(false);
 
   const [localStreamState, setLocalStreamState] = useState<MediaStream | null>(null);
   const [remoteCamStream, setRemoteCamStream] = useState<MediaStream | null>(null);
   const [remoteScreenStream, setRemoteScreenStream] = useState<MediaStream | null>(null);
   const [remoteHasVideo, setRemoteHasVideo] = useState(false);
 
-  const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteScreenRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
-  const miniVideoRef = useRef<HTMLVideoElement | null>(null);
+  const callChatScrollRef = useRef<HTMLDivElement | null>(null);
+  const overlayChatScrollRef = useRef<HTMLDivElement | null>(null);
+  const endArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seenCallMsgIdsRef = useRef<Set<string>>(new Set());
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const rawStreamRef = useRef<MediaStream | null>(null);
-  const lensPipelineRef = useRef<LensPipeline | null>(null);
-  const selectedLensRef = useRef<LensId>('none');
-  selectedLensRef.current = selectedLens;
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenCleanupRef = useRef<(() => void) | null>(null);
+  const lensPipelineRef = useRef<LensPipeline | null>(null);
+  const activeLensRef = useRef<LensId>('none');
+  const camOnRef = useRef(camOn);
+  camOnRef.current = camOn;
+  const micOnRef = useRef(micOn);
+  micOnRef.current = micOn;
+
+  const mediaInitPromiseRef = useRef<Promise<void> | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const queuedSignalsRef = useRef<RtcSignalMessage[]>([]);
   const remoteStreamRolesRef = useRef<Record<string, 'camera' | 'screen'>>({});
@@ -131,6 +236,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const mediaReadyRef = useRef(false);
   const initialOfferSentRef = useRef(false);
   const readySentRef = useRef(false);
+  const iceRecoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevSocketConnectedRef = useRef(socketConnected);
   const callStateRef = useRef(callState);
   callStateRef.current = callState;
   const minimizedRef = useRef(minimized);
@@ -165,47 +272,85 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   }, [minimized, callState.callId]);
 
   useEffect(() => {
+    seenCallMsgIdsRef.current.clear();
+    setUnreadChatCount(0);
+    setChatDraft('');
+    setEndConfirmArmed(false);
     return () => {
       clearOverlayHistoryOnUnmount(callState.callId);
     };
   }, [callState.callId]);
 
-  const buildOutboundStream = (raw: MediaStream, lens: LensId): MediaStream => {
-    const audioTracks = raw.getAudioTracks();
-    const rawVideoTracks = raw.getVideoTracks();
-    if (rawVideoTracks.length === 0) {
-      if (lensPipelineRef.current) {
-        lensPipelineRef.current.destroy();
-        lensPipelineRef.current = null;
+  useEffect(() => {
+    setTimeout(() => {
+      const ov = overlayChatScrollRef.current;
+      if (ov) ov.scrollTop = ov.scrollHeight;
+    }, 30);
+
+    if (chatOpen && !minimized) {
+      setUnreadChatCount(0);
+      for (const m of callChatMessages) {
+        seenCallMsgIdsRef.current.add(m.id);
       }
-      return new MediaStream(audioTracks);
+      setTimeout(() => {
+        const el = callChatScrollRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      }, 40);
+      return;
     }
-    if (lens === 'none') {
-      if (lensPipelineRef.current) {
-        lensPipelineRef.current.destroy();
-        lensPipelineRef.current = null;
+
+    let added = 0;
+    for (const m of callChatMessages) {
+      if (!seenCallMsgIdsRef.current.has(m.id)) {
+        seenCallMsgIdsRef.current.add(m.id);
+        if (m.uid !== currentUser.uid) {
+          added += 1;
+        }
       }
-      return new MediaStream([...audioTracks, rawVideoTracks[0]]);
     }
-    if (!lensPipelineRef.current) {
-      const pipeline = createLensPipeline(new MediaStream([rawVideoTracks[0]]), lens);
-      if (pipeline) {
-        lensPipelineRef.current = pipeline;
-        return new MediaStream([...audioTracks, pipeline.track]);
-      }
-    } else {
-      lensPipelineRef.current.setLens(lens);
-      lensPipelineRef.current.setSourceStream(new MediaStream([rawVideoTracks[0]]));
-      return new MediaStream([...audioTracks, lensPipelineRef.current.track]);
+    if (added > 0) {
+      setUnreadChatCount((prev) => prev + added);
     }
-    return new MediaStream([...audioTracks, rawVideoTracks[0]]);
-  };
+  }, [callChatMessages, chatOpen, minimized, currentUser.uid]);
 
   const getLocalStreamRoles = (): Record<string, 'camera' | 'screen'> => {
     const roles: Record<string, 'camera' | 'screen'> = {};
     if (localStreamRef.current) roles[localStreamRef.current.id] = 'camera';
     if (screenStreamRef.current) roles[screenStreamRef.current.id] = 'screen';
     return roles;
+  };
+
+  const getScreenTrackIds = () =>
+    new Set(screenStreamRef.current?.getTracks().map((t) => t.id) || []);
+
+  const findCameraVideoSender = (pc: RTCPeerConnection) => {
+    const screenIds = getScreenTrackIds();
+    return pc.getSenders().find((s) => {
+      if (s.track && screenIds.has(s.track.id)) return false;
+      if (s.track?.kind === 'video') return true;
+      return !s.track && localStreamRef.current?.getVideoTracks().length;
+    });
+  };
+
+  const tuneSenderParameters = (pc: RTCPeerConnection) => {
+    const screenIds = getScreenTrackIds();
+    for (const sender of pc.getSenders()) {
+      if (!sender.track || sender.track.kind !== 'video') continue;
+      const isScreen = screenIds.has(sender.track.id);
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = isScreen ? 2_500_000 : 1_800_000;
+        params.encodings[0].maxFramerate = 30;
+        (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
+          'maintain-resolution';
+        void sender.setParameters(params).catch(() => {});
+      } catch {
+        // Ignore browsers that reject setParameters
+      }
+    }
   };
 
   const syncLocalTracksToPc = (pc: RTCPeerConnection) => {
@@ -223,6 +368,20 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           pc.addTrack(t, screenStreamRef.current);
         }
       }
+    }
+    tuneSenderParameters(pc);
+  };
+
+  const triggerIceRestart = () => {
+    const pc = pcRef.current;
+    if (!pc || pc.signalingState === 'closed') return;
+    try {
+      pc.restartIce();
+    } catch {
+      // ignore if unsupported
+    }
+    if (callStateRef.current.status === 'active') {
+      void sendOffer(true);
     }
   };
 
@@ -244,16 +403,41 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       }
     };
 
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
+    const handleConnChange = () => {
+      const state = pc.connectionState;
+      const iceState = pc.iceConnectionState;
+      if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
+        if (iceRecoverTimerRef.current) {
+          clearTimeout(iceRecoverTimerRef.current);
+          iceRecoverTimerRef.current = null;
+        }
         setConnState('connected');
-      } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+      } else if (
+        state === 'disconnected' ||
+        state === 'failed' ||
+        iceState === 'disconnected' ||
+        iceState === 'failed'
+      ) {
         setConnState('reconnecting');
-        if (pc.connectionState === 'failed') {
-          pc.restartIce();
+        if (state === 'failed' || iceState === 'failed') {
+          triggerIceRestart();
+        } else if (!iceRecoverTimerRef.current) {
+          iceRecoverTimerRef.current = setTimeout(() => {
+            iceRecoverTimerRef.current = null;
+            if (
+              pcRef.current &&
+              (pcRef.current.iceConnectionState === 'disconnected' ||
+                pcRef.current.connectionState === 'disconnected')
+            ) {
+              triggerIceRestart();
+            }
+          }, 3200);
         }
       }
     };
+
+    pc.onconnectionstatechange = handleConnChange;
+    pc.oniceconnectionstatechange = handleConnChange;
 
     pc.ontrack = (e) => {
       const incoming = e.streams[0] || new MediaStream([e.track]);
@@ -318,7 +502,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     return pc;
   };
 
-  const sendOffer = async () => {
+  const sendOffer = async (iceRestart = false) => {
     const pc = ensurePc();
     if (makingOfferRef.current) return;
     makingOfferRef.current = true;
@@ -330,7 +514,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           pc.addTransceiver('video', { direction: 'recvonly' });
         }
       }
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       if (pc.signalingState !== 'stable') return;
       await pc.setLocalDescription(offer);
       initialOfferSentRef.current = true;
@@ -367,7 +551,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       const raw = sig.payload as
         | { sdp: RTCSessionDescriptionInit; streamRoles?: Record<string, 'camera' | 'screen'> }
         | RTCSessionDescriptionInit;
-      const sdp = 'sdp' in raw && typeof raw.sdp === 'object' ? raw.sdp : (raw as RTCSessionDescriptionInit);
+      const sdp =
+        'sdp' in raw && typeof raw.sdp === 'object' ? raw.sdp : (raw as RTCSessionDescriptionInit);
       if ('streamRoles' in raw && raw.streamRoles) {
         remoteStreamRolesRef.current = { ...remoteStreamRolesRef.current, ...raw.streamRoles };
       }
@@ -400,7 +585,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       const raw = sig.payload as
         | { sdp: RTCSessionDescriptionInit; streamRoles?: Record<string, 'camera' | 'screen'> }
         | RTCSessionDescriptionInit;
-      const sdp = 'sdp' in raw && typeof raw.sdp === 'object' ? raw.sdp : (raw as RTCSessionDescriptionInit);
+      const sdp =
+        'sdp' in raw && typeof raw.sdp === 'object' ? raw.sdp : (raw as RTCSessionDescriptionInit);
       if ('streamRoles' in raw && raw.streamRoles) {
         remoteStreamRolesRef.current = { ...remoteStreamRolesRef.current, ...raw.streamRoles };
       }
@@ -434,27 +620,147 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     };
   }, [callState.callId]);
 
+  const applyVideoLens = async (lensId: LensId) => {
+    activeLensRef.current = lensId;
+    setActiveLens(lensId);
+
+    const rawVideoTrack = rawStreamRef.current?.getVideoTracks()[0];
+    if (!rawVideoTrack) return;
+
+    let outTrack: MediaStreamTrack = rawVideoTrack;
+    if (lensId === 'none') {
+      lensPipelineRef.current?.destroy();
+      lensPipelineRef.current = null;
+    } else {
+      const sourceStream = new MediaStream([rawVideoTrack]);
+      if (lensPipelineRef.current) {
+        lensPipelineRef.current.setLens(lensId);
+        lensPipelineRef.current.setSourceStream(sourceStream);
+        outTrack = lensPipelineRef.current.track;
+      } else {
+        const pipe = createLensPipeline(sourceStream, lensId);
+        if (pipe) {
+          lensPipelineRef.current = pipe;
+          outTrack = pipe.track;
+        }
+      }
+    }
+
+    outTrack.enabled = camOnRef.current;
+    const audioTracks = rawStreamRef.current?.getAudioTracks() || [];
+    const nextLocal = new MediaStream([...audioTracks, outTrack]);
+    localStreamRef.current = nextLocal;
+    setLocalStreamState(nextLocal);
+
+    const pc = pcRef.current;
+    if (pc) {
+      const sender = findCameraVideoSender(pc);
+      if (sender) {
+        await sender.replaceTrack(outTrack).catch(() => {});
+        tuneSenderParameters(pc);
+      } else if (callStateRef.current.status === 'active') {
+        pc.addTrack(outTrack, nextLocal);
+        await sendOffer();
+      }
+    }
+  };
+
+  // Acquire instant HD camera preview immediately on mount for video calls (while ringing!)
+  useEffect(() => {
+    if (callState.mode !== 'video') {
+      mediaInitPromiseRef.current = Promise.resolve();
+      return;
+    }
+    let cancelled = false;
+
+    const initVideoPreview = async () => {
+      if (typeof navigator.mediaDevices?.getUserMedia !== 'function') return;
+      let stream: MediaStream | null = null;
+      try {
+        stream = await acquireCallStream({ video: true, facingMode: 'user' });
+      } catch {
+        try {
+          stream = await acquireCallStream({ video: false, facingMode: 'user' });
+          if (!cancelled) {
+            setCamOn(false);
+            setNotice('Camera unavailable — ready with audio only.');
+          }
+        } catch {
+          if (!cancelled) {
+            setCamOn(false);
+            setMicOn(false);
+            setNotice('Mic & camera permission blocked. Check browser settings.');
+          }
+        }
+      }
+
+      if (cancelled) {
+        stream?.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      if (stream) {
+        const shouldMuteMicDuringIncomingRing =
+          callStateRef.current.direction === 'incoming' &&
+          callStateRef.current.status === 'ringing';
+        stream.getAudioTracks().forEach((t) => {
+          t.enabled = !shouldMuteMicDuringIncomingRing && micOnRef.current;
+        });
+        rawStreamRef.current = stream;
+        localStreamRef.current = stream;
+        setLocalStreamState(stream);
+        setMicOn(stream.getAudioTracks().length > 0);
+        setCamOn(stream.getVideoTracks().length > 0);
+      }
+    };
+
+    mediaInitPromiseRef.current = initVideoPreview();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [callState.callId, callState.mode]);
+
+  // Start / complete WebRTC handshake once call becomes active
   useEffect(() => {
     if (callState.status !== 'active') return;
     let mounted = true;
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const startMediaAndHandshake = async () => {
-      let stream: MediaStream | null = null;
-      if (navigator.mediaDevices?.getUserMedia) {
+    const activateCallAndHandshake = async () => {
+      if (mediaInitPromiseRef.current) {
+        await mediaInitPromiseRef.current;
+      }
+      if (!mounted) return;
+
+      if (!rawStreamRef.current && typeof navigator.mediaDevices?.getUserMedia === 'function') {
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: callState.mode === 'video' ? { facingMode } : false,
-            audio: true,
+          const stream = await acquireCallStream({
+            video: callState.mode === 'video',
+            facingMode,
           });
+          if (!mounted) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          rawStreamRef.current = stream;
+          localStreamRef.current = stream;
+          setLocalStreamState(stream);
+          setMicOn(stream.getAudioTracks().length > 0);
+          setCamOn(stream.getVideoTracks().length > 0 && callState.mode === 'video');
         } catch {
           if (callState.mode === 'video') {
             try {
-              stream = await navigator.mediaDevices.getUserMedia({
-                video: false,
-                audio: true,
-              });
+              const audioOnly = await acquireCallStream({ video: false, facingMode });
+              if (!mounted) {
+                audioOnly.getTracks().forEach((t) => t.stop());
+                return;
+              }
+              rawStreamRef.current = audioOnly;
+              localStreamRef.current = audioOnly;
+              setLocalStreamState(audioOnly);
               setCamOn(false);
+              setMicOn(audioOnly.getAudioTracks().length > 0);
               setNotice('Camera unavailable — connected with audio only.');
             } catch {
               setCamOn(false);
@@ -468,21 +774,27 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         }
       }
 
-      if (!mounted) {
-        stream?.getTracks().forEach((t) => t.stop());
-        return;
+      if (!mounted) return;
+
+      if (rawStreamRef.current) {
+        rawStreamRef.current.getAudioTracks().forEach((t) => {
+          t.enabled = micOnRef.current;
+        });
+        rawStreamRef.current.getVideoTracks().forEach((t) => {
+          t.enabled = camOnRef.current;
+        });
+      }
+      if (localStreamRef.current) {
+        localStreamRef.current.getAudioTracks().forEach((t) => {
+          t.enabled = micOnRef.current;
+        });
+        localStreamRef.current.getVideoTracks().forEach((t) => {
+          t.enabled = camOnRef.current;
+        });
       }
 
-      if (stream) {
-        rawStreamRef.current = stream;
-        const outbound = buildOutboundStream(stream, selectedLensRef.current);
-        localStreamRef.current = outbound;
-        setLocalStreamState(outbound);
-        setMicOn(stream.getAudioTracks().length > 0);
-        setCamOn(stream.getVideoTracks().length > 0 && callState.mode === 'video');
-      }
-
-      ensurePc();
+      const pc = ensurePc();
+      tuneSenderParameters(pc);
       mediaReadyRef.current = true;
 
       const queued = [...queuedSignalsRef.current];
@@ -504,11 +816,11 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           if (mounted && !initialOfferSentRef.current) {
             void sendOffer();
           }
-        }, 900);
+        }, 700);
       }
     };
 
-    void startMediaAndHandshake();
+    void activateCallAndHandshake();
 
     return () => {
       mounted = false;
@@ -516,19 +828,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     };
   }, [callState.status, callState.callId]);
 
+  // Attach remote audio element cleanly
   useEffect(() => {
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = localStreamState;
-    }
-  }, [localStreamState, camOn]);
-
-  useEffect(() => {
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = remoteCamStream;
-      if (remoteCamStream) {
-        remoteVideoRef.current.play().catch(() => {});
-      }
-    }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = remoteCamStream;
       if (remoteCamStream && remoteCamStream.getAudioTracks().length > 0) {
@@ -541,18 +842,72 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
   }, [remoteCamStream]);
 
+  // Auto-recover WebRTC if WebSocket drops and reconnects during an active call
   useEffect(() => {
-    if (remoteScreenRef.current) {
-      remoteScreenRef.current.srcObject = remoteScreenStream;
-      if (remoteScreenStream) {
-        remoteScreenRef.current.play().catch((err) => {
-          if (err?.name === 'NotAllowedError') {
-            setAutoplayBlocked(true);
-          }
-        });
+    const wasConnected = prevSocketConnectedRef.current;
+    prevSocketConnectedRef.current = socketConnected;
+    if (!wasConnected && socketConnected && callState.status === 'active') {
+      if (connState !== 'connected') {
+        triggerIceRestart();
       }
     }
-  }, [remoteScreenStream]);
+  }, [socketConnected, callState.status, connState]);
+
+  // Poll WebRTC getStats() for live RTT, packet loss & network quality badge
+  useEffect(() => {
+    if (callState.status !== 'active') return;
+    const pollStats = async () => {
+      if (!socketConnected) {
+        setNetQuality('poor');
+        return;
+      }
+      const pc = pcRef.current;
+      if (!pc) return;
+      try {
+        const stats = await pc.getStats();
+        let rttSec: number | null = null;
+        let lossFrac = 0;
+
+        stats.forEach((report) => {
+          if (
+            report.type === 'candidate-pair' &&
+            report.state === 'succeeded' &&
+            typeof report.currentRoundTripTime === 'number'
+          ) {
+            rttSec = report.currentRoundTripTime;
+          } else if (
+            report.type === 'remote-inbound-rtp' &&
+            typeof report.fractionLost === 'number'
+          ) {
+            lossFrac = Math.max(lossFrac, report.fractionLost);
+            if (rttSec === null && typeof report.roundTripTime === 'number') {
+              rttSec = report.roundTripTime;
+            }
+          }
+        });
+
+        const rttMs =
+          rttSec !== null ? Math.max(1, Math.round(rttSec * 1000)) : wsPingMs ?? null;
+        setRtcRttMs(rttMs);
+
+        if (connState === 'reconnecting' || lossFrac > 0.08 || (rttMs !== null && rttMs > 360)) {
+          setNetQuality('poor');
+        } else if (lossFrac > 0.03 || (rttMs !== null && rttMs > 180)) {
+          setNetQuality('fair');
+        } else if (rttMs !== null && rttMs > 90) {
+          setNetQuality('good');
+        } else {
+          setNetQuality('hd');
+        }
+      } catch {
+        // Ignore transient getStats errors
+      }
+    };
+
+    void pollStats();
+    const id = setInterval(() => void pollStats(), 2500);
+    return () => clearInterval(id);
+  }, [callState.status, socketConnected, connState, wsPingMs]);
 
   useEffect(() => {
     if (callState.status !== 'active') return;
@@ -566,19 +921,6 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       void requestCallNotificationPermission();
     }
   }, [callState.status]);
-
-  useEffect(() => {
-    const miniStream =
-      remoteScreenStream ||
-      (remoteCamStream && remoteHasVideo ? remoteCamStream : null) ||
-      (camOn ? localStreamState : null);
-    if (miniVideoRef.current) {
-      miniVideoRef.current.srcObject = miniStream;
-      if (miniStream) {
-        miniVideoRef.current.play().catch(() => {});
-      }
-    }
-  }, [minimized, remoteScreenStream, remoteCamStream, remoteHasVideo, camOn, localStreamState]);
 
   useEffect(() => {
     syncCallMediaSession({
@@ -597,12 +939,37 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     };
   }, [callState.callId, callState.peer.displayName, callState.peer.photoUrl, callState.mode]);
 
+  // Ringtone + high-priority incoming call notification
+  useEffect(() => {
+    if (callState.status === 'ringing') {
+      startCallRingtone(callState.direction === 'incoming' ? 'incoming' : 'outgoing');
+      if (callState.direction === 'incoming') {
+        void showIncomingCallNotification({
+          peerName: callState.peer.displayName,
+          mode: callState.mode,
+          onOpen: expandCall,
+        });
+      } else {
+        void clearIncomingCallNotification();
+      }
+    } else {
+      stopCallRingtone();
+      void clearIncomingCallNotification();
+    }
+    return () => {
+      stopCallRingtone();
+      void clearIncomingCallNotification();
+    };
+  }, [callState.callId, callState.status, callState.direction, callState.mode, callState.peer.displayName]);
+
   useEffect(() => {
     const statusText =
       callState.status === 'ringing'
         ? callState.direction === 'incoming'
           ? `Incoming ${callState.mode} call`
-          : 'Calling...'
+          : peerOnline === false
+            ? 'Offline · Ringing...'
+            : 'Ringing...'
         : connState === 'connected'
           ? formatDuration(elapsedSec)
           : connState === 'reconnecting'
@@ -610,6 +977,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
             : 'Connecting...';
 
     const syncSystemNotification = () => {
+      if (callState.status === 'ringing' && callState.direction === 'incoming') {
+        void clearOngoingCallNotification();
+        return;
+      }
       if (minimized || document.hidden) {
         void showOngoingCallNotification({
           peerName: callState.peer.displayName,
@@ -635,11 +1006,22 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     callState.peer.displayName,
     connState,
     elapsedSec,
+    peerOnline,
   ]);
 
   useEffect(() => {
     return () => {
+      stopCallRingtone();
+      void clearIncomingCallNotification();
       void clearOngoingCallNotification();
+      if (endArmTimerRef.current) {
+        clearTimeout(endArmTimerRef.current);
+        endArmTimerRef.current = null;
+      }
+      if (iceRecoverTimerRef.current) {
+        clearTimeout(iceRecoverTimerRef.current);
+        iceRecoverTimerRef.current = null;
+      }
       lensPipelineRef.current?.destroy();
       lensPipelineRef.current = null;
       rawStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -651,26 +1033,57 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     };
   }, []);
 
+  const handleGuardedEndCall = () => {
+    if (chatInputFocused || chatDraft.trim().length > 0) {
+      setNotice('Finish typing or clear chat, then tap End twice to hang up.');
+      return;
+    }
+    if (!endConfirmArmed) {
+      setEndConfirmArmed(true);
+      if (endArmTimerRef.current) clearTimeout(endArmTimerRef.current);
+      endArmTimerRef.current = setTimeout(() => {
+        setEndConfirmArmed(false);
+        endArmTimerRef.current = null;
+      }, 3500);
+      return;
+    }
+    if (endArmTimerRef.current) {
+      clearTimeout(endArmTimerRef.current);
+      endArmTimerRef.current = null;
+    }
+    setEndConfirmArmed(false);
+    stopCallRingtone();
+    onEndCall();
+  };
+
   const unlockAudio = () => {
     setAutoplayBlocked(false);
+    unlockCallRingAudio();
     remoteAudioRef.current?.play().catch(() => {});
-    remoteScreenRef.current?.play().catch(() => {});
   };
 
   const toggleMic = async () => {
     if (!rawStreamRef.current || rawStreamRef.current.getAudioTracks().length === 0) {
       try {
-        const audio = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const audio = await acquireCallStream({ video: false, facingMode });
+        const audioTrack = audio.getAudioTracks()[0];
+        if (!audioTrack) return;
         if (!rawStreamRef.current) {
           rawStreamRef.current = audio;
         } else {
-          audio.getAudioTracks().forEach((t) => rawStreamRef.current!.addTrack(t));
+          rawStreamRef.current.addTrack(audioTrack);
         }
-        const outbound = buildOutboundStream(rawStreamRef.current, selectedLensRef.current);
-        localStreamRef.current = outbound;
-        setLocalStreamState(outbound);
+        if (!localStreamRef.current) {
+          localStreamRef.current = audio;
+          setLocalStreamState(audio);
+        } else {
+          localStreamRef.current.addTrack(audioTrack);
+          setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+        }
         setMicOn(true);
-        await sendOffer();
+        if (callStateRef.current.status === 'active') {
+          await sendOffer();
+        }
       } catch {
         setNotice('Microphone permission was blocked.');
       }
@@ -685,27 +1098,41 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const toggleCam = async () => {
     if (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0) {
       try {
-        const vid = await navigator.mediaDevices.getUserMedia({ video: { facingMode } });
-        const rawVideoTrack = vid.getVideoTracks()[0];
-        if (!rawVideoTrack) return;
+        const vid = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode,
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 },
+          },
+        });
+        const videoTrack = vid.getVideoTracks()[0];
+        if (!videoTrack) return;
         if (!rawStreamRef.current) {
-          rawStreamRef.current = vid;
+          rawStreamRef.current = new MediaStream([videoTrack]);
         } else {
-          rawStreamRef.current.addTrack(rawVideoTrack);
+          rawStreamRef.current.addTrack(videoTrack);
         }
-        const outbound = buildOutboundStream(rawStreamRef.current, selectedLensRef.current);
-        localStreamRef.current = outbound;
-        setLocalStreamState(outbound);
-        const outboundTrack = outbound.getVideoTracks()[0] || rawVideoTrack;
         setCamOn(true);
-        const pc = pcRef.current;
-        if (pc) {
-          const existingVideoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-          if (existingVideoSender) {
-            await existingVideoSender.replaceTrack(outboundTrack);
-          } else {
-            pc.addTrack(outboundTrack, outbound);
-            await sendOffer();
+        camOnRef.current = true;
+
+        if (activeLensRef.current !== 'none') {
+          await applyVideoLens(activeLensRef.current);
+        } else {
+          const audioTracks = rawStreamRef.current.getAudioTracks();
+          const nextLocal = new MediaStream([...audioTracks, videoTrack]);
+          localStreamRef.current = nextLocal;
+          setLocalStreamState(nextLocal);
+          const pc = pcRef.current;
+          if (pc) {
+            const sender = findCameraVideoSender(pc);
+            if (sender) {
+              await sender.replaceTrack(videoTrack);
+              tuneSenderParameters(pc);
+            } else if (callStateRef.current.status === 'active') {
+              pc.addTrack(videoTrack, nextLocal);
+              await sendOffer();
+            }
           }
         }
       } catch {
@@ -714,17 +1141,18 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       return;
     }
     const next = !camOn;
+    camOnRef.current = next;
     rawStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
     localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = next));
-    if (!next) setLensMenuOpen(false);
     setCamOn(next);
+    if (!next) setFiltersOpen(false);
   };
 
   const reverseCamera = async () => {
     if (!camOn) return;
     const nextFacing = facingMode === 'user' ? 'environment' : 'user';
-    const currentVideoTrack = rawStreamRef.current?.getVideoTracks()[0];
-    const currentDeviceId = currentVideoTrack?.getSettings?.().deviceId;
+    const currentRawTrack = rawStreamRef.current?.getVideoTracks()[0];
+    const currentDeviceId = currentRawTrack?.getSettings?.().deviceId;
 
     const result = await acquireCameraStreamForFacing(nextFacing, currentDeviceId, () => {
       const oldTracks = rawStreamRef.current?.getVideoTracks() || [];
@@ -739,10 +1167,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       return;
     }
 
-    const remainingOldTracks = (rawStreamRef.current?.getVideoTracks() || []).filter(
+    const remainingOld = (rawStreamRef.current?.getVideoTracks() || []).filter(
       (t) => t.id !== result.track.id
     );
-    remainingOldTracks.forEach((t) => {
+    remainingOld.forEach((t) => {
       rawStreamRef.current?.removeTrack(t);
       t.stop();
     });
@@ -752,45 +1180,28 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     } else {
       rawStreamRef.current.addTrack(result.track);
     }
-    const outbound = buildOutboundStream(rawStreamRef.current, selectedLensRef.current);
-    localStreamRef.current = outbound;
-    setLocalStreamState(outbound);
+
     setFacingMode(result.facing);
 
-    const activeTrack = outbound.getVideoTracks()[0] || result.track;
-    const pc = pcRef.current;
-    if (pc) {
-      const screenTrackIds = new Set(screenStreamRef.current?.getTracks().map((t) => t.id) || []);
-      const sender = pc
-        .getSenders()
-        .find((s) => (s.track?.kind === 'video' && !screenTrackIds.has(s.track.id)) || !s.track);
-      if (sender) {
-        await sender.replaceTrack(activeTrack);
-      } else {
-        pc.addTrack(activeTrack, outbound);
-        await sendOffer();
-      }
-    }
-  };
-
-  const selectLens = async (lens: LensId) => {
-    setSelectedLens(lens);
-    selectedLensRef.current = lens;
-    if (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0) {
+    if (activeLensRef.current !== 'none' && lensPipelineRef.current) {
+      lensPipelineRef.current.setSourceStream(new MediaStream([result.track]));
       return;
     }
-    const outbound = buildOutboundStream(rawStreamRef.current, lens);
-    localStreamRef.current = outbound;
-    setLocalStreamState(outbound);
-    const activeTrack = outbound.getVideoTracks()[0] || null;
+
+    const audioTracks = rawStreamRef.current.getAudioTracks();
+    const nextLocal = new MediaStream([...audioTracks, result.track]);
+    localStreamRef.current = nextLocal;
+    setLocalStreamState(nextLocal);
+
     const pc = pcRef.current;
-    if (pc && activeTrack) {
-      const screenTrackIds = new Set(screenStreamRef.current?.getTracks().map((t) => t.id) || []);
-      const sender = pc
-        .getSenders()
-        .find((s) => s.track?.kind === 'video' && !screenTrackIds.has(s.track.id));
+    if (pc) {
+      const sender = findCameraVideoSender(pc);
       if (sender) {
-        await sender.replaceTrack(activeTrack).catch(() => {});
+        await sender.replaceTrack(result.track);
+        tuneSenderParameters(pc);
+      } else if (callStateRef.current.status === 'active') {
+        pc.addTrack(result.track, nextLocal);
+        await sendOffer();
       }
     }
   };
@@ -811,16 +1222,20 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
     screenCleanupRef.current?.();
     screenCleanupRef.current = null;
+    setLocalScreenStream(null);
     setScreenSharing(false);
-    if (pcRef.current) {
+    if (pcRef.current && callStateRef.current.status === 'active') {
       await sendOffer();
     }
   };
 
   const attachScreenStream = async (display: MediaStream, cleanup?: () => void) => {
-    screenCleanupRef.current?.();
+    if (screenStreamRef.current) {
+      await stopScreenShare();
+    }
     screenCleanupRef.current = cleanup || null;
     screenStreamRef.current = display;
+    setLocalScreenStream(display);
     setScreenSharing(true);
     const vid = display.getVideoTracks()[0];
     if (vid) {
@@ -830,7 +1245,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
     const pc = ensurePc();
     display.getTracks().forEach((t) => pc.addTrack(t, display));
-    await sendOffer();
+    tuneSenderParameters(pc);
+    if (callStateRef.current.status === 'active') {
+      await sendOffer();
+    }
   };
 
   const toggleScreen = async () => {
@@ -838,36 +1256,72 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       await stopScreenShare();
       return;
     }
-    if (!canUseNativeScreenShare()) {
-      setStageShareIssue('unsupported');
-      setStageShareOpen(true);
-      return;
-    }
-    try {
-      const display = await requestNativeDisplayMedia();
-      setStageShareIssue(null);
-      await attachScreenStream(display);
-    } catch (err) {
-      setStageShareIssue(classifyScreenShareError(err));
-      setStageShareOpen(true);
-    }
+    setStageShareIssue(canUseNativeScreenShare() ? null : 'unsupported');
+    setStageShareOpen(true);
   };
 
   const showRemoteVideo = Boolean(remoteCamStream && remoteHasVideo);
+  const showLocalVideo = Boolean(camOn && localStreamState?.getVideoTracks().length);
+  const isIncomingRinging = callState.status === 'ringing' && callState.direction === 'incoming';
+  const isOutgoingRinging = callState.status === 'ringing' && callState.direction === 'outgoing';
+
   const statusLabel =
     callState.status === 'ringing'
       ? callState.direction === 'incoming'
         ? `Incoming ${callState.mode} call`
-        : 'Calling...'
+        : peerOnline === false
+          ? 'Offline · Ringing...'
+          : 'Ringing...'
       : connState === 'connected'
         ? formatDuration(elapsedSec)
         : connState === 'reconnecting'
           ? 'Reconnecting...'
           : 'Connecting...';
 
-  const isIncomingRinging = callState.status === 'ringing' && callState.direction === 'incoming';
+  const displayPingMs = callState.status === 'active' ? rtcRttMs ?? wsPingMs : wsPingMs;
+  const networkBadge = (() => {
+    if (!socketConnected) {
+      return {
+        label: 'Reconnecting',
+        cls: 'bg-rose-500/20 border-rose-400/40 text-rose-200',
+        offline: true,
+      };
+    }
+    if (netQuality === 'poor') {
+      return {
+        label: displayPingMs ? `Weak · ${displayPingMs}ms` : 'Weak network',
+        cls: 'bg-rose-500/20 border-rose-400/40 text-rose-200',
+        offline: false,
+      };
+    }
+    if (netQuality === 'fair') {
+      return {
+        label: displayPingMs ? `Fair · ${displayPingMs}ms` : 'Fair network',
+        cls: 'bg-amber-500/20 border-amber-400/40 text-amber-200',
+        offline: false,
+      };
+    }
+    return {
+      label: displayPingMs ? `HD · ${displayPingMs}ms` : 'HD',
+      cls: 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200',
+      offline: false,
+    };
+  })();
+
   const hasMiniVideo =
-    !isIncomingRinging && Boolean(remoteScreenStream || showRemoteVideo || (camOn && localStreamState));
+    !isIncomingRinging &&
+    Boolean(remoteScreenStream || localScreenStream || showRemoteVideo || showLocalVideo);
+  const miniStream =
+    remoteScreenStream ||
+    localScreenStream ||
+    (showRemoteVideo ? remoteCamStream : null) ||
+    (showLocalVideo ? localStreamState : null);
+  const miniMirror =
+    !remoteScreenStream && !localScreenStream && !showRemoteVideo && facingMode === 'user';
+
+  // Local self-view mirrors ONLY front selfie camera (like WhatsApp/Instagram).
+  // Remote stream is never mirrored so natural perspective is preserved.
+  const localMirrorClass = facingMode === 'user' ? '-scale-x-100' : '';
 
   const callNotificationBar =
     minimized && callBarHost
@@ -966,9 +1420,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                     onClick={() => void toggleMic()}
                     aria-label={micOn ? 'Mute mic' : 'Unmute mic'}
                     className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
-                      micOn
-                        ? 'bg-white/15 hover:bg-white/25 text-white'
-                        : 'bg-rose-600 text-white'
+                      micOn ? 'bg-white/15 hover:bg-white/25 text-white' : 'bg-rose-600 text-white'
                     }`}
                   >
                     {micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
@@ -999,6 +1451,37 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         )
       : null;
 
+  const activeScreenStream = remoteScreenStream || localScreenStream;
+  const isShowingLocalScreen = !remoteScreenStream && Boolean(localScreenStream);
+
+  // Determine main stage & floating PiP streams (WhatsApp/Instagram style)
+  const mainIsLocalDuringRing = isOutgoingRinging && showLocalVideo;
+  const mainShowsRemote =
+    !activeScreenStream &&
+    !mainIsLocalDuringRing &&
+    ((showRemoteVideo && !swappedView) || (showRemoteVideo && !showLocalVideo));
+  const mainShowsLocal =
+    !activeScreenStream &&
+    (mainIsLocalDuringRing ||
+      (showLocalVideo && swappedView) ||
+      (showLocalVideo && !showRemoteVideo));
+
+  const pipStream = activeScreenStream
+    ? showRemoteVideo
+      ? remoteCamStream
+      : showLocalVideo
+        ? localStreamState
+        : null
+    : mainShowsRemote && showLocalVideo
+      ? localStreamState
+      : mainShowsLocal && showRemoteVideo
+        ? remoteCamStream
+        : null;
+  const pipIsLocal = activeScreenStream ? !showRemoteVideo : mainShowsRemote;
+
+  const isVideoOffView = !activeScreenStream && !mainShowsRemote && !mainShowsLocal;
+  const overlayMessages = isVideoOffView ? callChatMessages : callChatMessages.slice(-6);
+
   return (
     <>
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
@@ -1018,14 +1501,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           aria-label="Expand minimized video call"
           className="fixed bottom-20 right-3 lg:bottom-5 lg:right-5 z-40 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#13151C] border border-emerald-400/45 shadow-2xl cursor-pointer group"
         >
-          <video
-            ref={miniVideoRef}
-            autoPlay
-            playsInline
+          <CallVideoEl
+            stream={miniStream}
             muted
-            className={`w-full h-full object-cover ${
-              !remoteScreenStream && !showRemoteVideo && facingMode === 'user' ? '-scale-x-100' : ''
-            }`}
+            className={`w-full h-full object-cover ${miniMirror ? '-scale-x-100' : ''}`}
           />
           <div className="absolute inset-x-0 bottom-0 p-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center justify-between gap-1">
             <span className="text-[10px] font-semibold text-white truncate">
@@ -1042,61 +1521,122 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           className={
             minimized
               ? 'hidden'
-              : 'fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4'
+              : 'fixed inset-0 z-50 bg-[#08090E] flex flex-col justify-between overflow-hidden'
           }
         >
-          <div className="max-w-sm w-full bg-[#13151C] border border-white/10 rounded-3xl p-7 text-center space-y-5 relative">
+          {callState.mode === 'video' && showLocalVideo ? (
+            <CallVideoEl
+              stream={localStreamState}
+              muted
+              className={`absolute inset-0 w-full h-full object-cover opacity-55 blur-[2px] ${localMirrorClass}`}
+            />
+          ) : (
+            <img
+              src={callState.peer.photoUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover opacity-20 blur-2xl scale-110"
+            />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-black/45 to-black/85" />
+
+          <div className="relative z-10 flex items-center justify-between px-4 pt-5">
             <button
               type="button"
               onClick={minimizeCall}
               aria-label="Back and minimize incoming call"
-              title="Minimize to notification bar"
-              className="absolute top-4 left-4 w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 flex items-center justify-center cursor-pointer"
+              className="w-10 h-10 rounded-full bg-white/12 backdrop-blur-md hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
+
+            <div className="px-3 py-1 rounded-full bg-black/50 backdrop-blur-md border border-white/15 text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+              {callState.mode === 'video' ? (
+                <Video className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Phone className="w-3.5 h-3.5 text-emerald-400" />
+              )}
+              <span>Incoming {callState.mode === 'video' ? 'Video' : 'Voice'} Call</span>
+            </div>
+
             <button
               type="button"
               onClick={minimizeCall}
               aria-label="Minimize incoming call"
-              className="absolute top-4 right-4 w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 flex items-center justify-center cursor-pointer"
+              className="w-10 h-10 rounded-full bg-white/12 backdrop-blur-md hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
             >
               <Minimize2 className="w-4 h-4" />
             </button>
-            <img
-              src={callState.peer.photoUrl}
-              alt={callState.peer.displayName}
-              referrerPolicy="no-referrer"
-              className="w-24 h-24 rounded-full object-cover mx-auto ring-4 ring-violet-500/40"
-            />
+          </div>
+
+          <div className="relative z-10 flex flex-col items-center text-center px-6 space-y-4">
+            <div className="relative">
+              <span className="absolute -inset-2 rounded-full bg-emerald-400/25 animate-ping" />
+              <img
+                src={callState.peer.photoUrl}
+                alt={callState.peer.displayName}
+                referrerPolicy="no-referrer"
+                className="relative w-28 h-28 rounded-full object-cover ring-4 ring-white/25 shadow-2xl"
+              />
+            </div>
             <div className="space-y-1">
-              <h3 className="font-display text-2xl font-bold text-white">
+              <h3 className="font-display text-3xl font-bold text-white drop-shadow">
                 {callState.peer.displayName}
               </h3>
-              <p className="text-sm text-zinc-400">
-                Incoming {callState.mode === 'video' ? 'video' : 'audio'} call...
+              <p className="text-sm text-zinc-200/85">
+                {callState.mode === 'video'
+                  ? 'Live video preview ready'
+                  : 'Incoming Knect voice call...'}
               </p>
             </div>
-            <div className="flex items-center justify-center gap-5 pt-2">
+          </div>
+
+          <div className="relative z-10 pb-10 px-6 flex items-center justify-center gap-8">
+            <div className="flex flex-col items-center gap-2">
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  stopCallRingtone();
                   onDeclineIncoming({
                     callId: callState.callId,
                     fromUid: callState.peer.uid,
                     fromName: callState.peer.displayName,
                     fromPhoto: callState.peer.photoUrl,
                     mode: callState.mode,
-                  })
-                }
+                  });
+                }}
                 aria-label="Decline call"
-                className="w-14 h-14 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
+                className="w-16 h-16 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-xl shadow-rose-900/40 cursor-pointer active:scale-95 transition-transform"
               >
-                <PhoneOff className="w-6 h-6" />
+                <PhoneOff className="w-7 h-7" />
               </button>
+              <span className="text-xs font-semibold text-zinc-300">Decline</span>
+            </div>
+
+            {callState.mode === 'video' && (
+              <div className="flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void toggleCam()}
+                  aria-label={camOn ? 'Turn preview camera off' : 'Turn preview camera on'}
+                  className={`w-12 h-12 rounded-full backdrop-blur-md border border-white/15 flex items-center justify-center cursor-pointer ${
+                    camOn ? 'bg-white/15 text-white' : 'bg-black/60 text-zinc-400'
+                  }`}
+                >
+                  {camOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
+                </button>
+                <span className="text-[11px] font-medium text-zinc-400">
+                  {camOn ? 'Cam On' : 'Cam Off'}
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-col items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
+                  unlockCallRingAudio();
+                  stopCallRingtone();
                   requestNotifOnce();
                   ensureOverlayHistoryActivated('call', callState.callId);
                   onAcceptIncoming({
@@ -1108,10 +1648,15 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                   });
                 }}
                 aria-label="Accept call"
-                className="w-14 h-14 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 flex items-center justify-center cursor-pointer"
+                className="w-16 h-16 rounded-full bg-[#25D366] hover:bg-emerald-400 text-zinc-950 flex items-center justify-center shadow-xl shadow-emerald-900/40 cursor-pointer active:scale-95 transition-transform"
               >
-                <Phone className="w-6 h-6" />
+                {callState.mode === 'video' ? (
+                  <Video className="w-7 h-7" />
+                ) : (
+                  <Phone className="w-7 h-7" />
+                )}
               </button>
+              <span className="text-xs font-semibold text-emerald-300">Accept</span>
             </div>
           </div>
         </div>
@@ -1121,241 +1666,546 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           className={
             minimized
               ? 'hidden'
-              : 'fixed inset-0 z-50 h-[100dvh] w-screen bg-[#090A0F] flex flex-col overflow-hidden'
+              : 'fixed inset-0 z-50 h-[100dvh] w-screen bg-[#07080D] flex flex-col overflow-hidden'
           }
         >
-          <div className="flex-1 min-h-0 relative flex items-center justify-center p-3 sm:p-5">
-            {remoteScreenStream ? (
-              <div className="w-full h-full max-w-5xl rounded-3xl overflow-hidden bg-black border border-white/10 relative">
-                <video
-                  ref={remoteScreenRef}
-                  autoPlay
-                  playsInline
-                  className="w-full h-full object-contain bg-black"
-                />
-                {showRemoteVideo && (
-                  <video
-                    ref={remoteVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="absolute top-4 right-4 w-28 sm:w-36 aspect-[3/4] rounded-2xl object-cover border border-white/20 shadow-xl"
+          <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden relative">
+            {/* Edge-to-Edge Video Stage */}
+            <div className="flex-1 min-h-0 relative flex items-center justify-center bg-[#0B0D14] overflow-hidden">
+              {activeScreenStream ? (
+                <div className="w-full h-full bg-black relative flex items-center justify-center">
+                  <CallVideoEl
+                    stream={activeScreenStream}
+                    muted={isShowingLocalScreen}
+                    onAutoplayBlocked={() => setAutoplayBlocked(true)}
+                    className="w-full h-full object-contain bg-black"
                   />
-                )}
-              </div>
-            ) : (
-              <div className="w-full h-full max-w-4xl rounded-3xl overflow-hidden bg-[#13151C] border border-white/10 relative flex items-center justify-center">
-                <video
-                  ref={remoteVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover ${showRemoteVideo ? 'block' : 'hidden'}`}
-                />
-
-                {!showRemoteVideo && (
-                  <div className="flex flex-col items-center justify-center text-center gap-4 px-6">
-                    <div className="relative">
-                      <img
-                        src={callState.peer.photoUrl}
-                        alt={callState.peer.displayName}
-                        referrerPolicy="no-referrer"
-                        className={`w-28 h-28 sm:w-36 sm:h-36 rounded-full object-cover ring-4 ${
-                          connState === 'connected' ? 'ring-emerald-400/50' : 'ring-violet-500/40'
-                        }`}
-                      />
+                  {isShowingLocalScreen && (
+                    <div className="absolute bottom-24 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full bg-emerald-500/90 text-zinc-950 text-xs font-bold flex items-center gap-2 shadow-xl">
+                      <span>You are sharing your screen/media</span>
+                      <button
+                        type="button"
+                        onClick={() => void stopScreenShare()}
+                        className="px-2.5 py-0.5 rounded-full bg-zinc-950 text-white text-[11px] cursor-pointer"
+                      >
+                        Stop
+                      </button>
                     </div>
-                    <div>
-                      <h3 className="font-display text-2xl font-bold text-white">
-                        {callState.peer.displayName}
-                      </h3>
-                      <p className="text-sm text-zinc-400 mt-1">{statusLabel}</p>
+                  )}
+                </div>
+              ) : mainShowsRemote ? (
+                <CallVideoEl
+                  stream={remoteCamStream}
+                  muted
+                  onAutoplayBlocked={() => setAutoplayBlocked(true)}
+                  className="w-full h-full object-cover"
+                />
+              ) : mainShowsLocal ? (
+                <CallVideoEl
+                  stream={localStreamState}
+                  muted
+                  className={`w-full h-full object-cover ${localMirrorClass}`}
+                />
+              ) : (
+                <div
+                  className={`flex flex-col items-center text-center gap-3 px-6 transition-transform ${
+                    !chatOpen && callChatMessages.length > 0 ? '-translate-y-24 sm:-translate-y-16' : ''
+                  }`}
+                >
+                  <div className="relative">
+                    {callState.status === 'ringing' && (
+                      <span className="absolute -inset-2.5 rounded-full bg-violet-500/25 animate-ping" />
+                    )}
+                    <img
+                      src={callState.peer.photoUrl}
+                      alt={callState.peer.displayName}
+                      referrerPolicy="no-referrer"
+                      className={`relative w-28 h-28 sm:w-36 sm:h-36 rounded-full object-cover ring-4 ${
+                        connState === 'connected' ? 'ring-emerald-400/50' : 'ring-violet-500/40'
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-2xl font-bold text-white">
+                      {callState.peer.displayName}
+                    </h3>
+                    <p className="text-sm text-zinc-400 mt-0.5">{statusLabel}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Subtle Top & Bottom Gradients for Readability */}
+              <div className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/75 via-black/35 to-transparent z-10" />
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/65 via-black/25 to-transparent z-10" />
+
+              {/* Outgoing Ringing Overlay Header over Fullscreen Self Preview */}
+              {isOutgoingRinging && showLocalVideo && (
+                <div className="pointer-events-none absolute top-16 inset-x-4 z-20 flex flex-col items-center text-center gap-2.5">
+                  <div className="relative">
+                    <span className="absolute -inset-1.5 rounded-full bg-emerald-400/30 animate-ping" />
+                    <img
+                      src={callState.peer.photoUrl}
+                      alt={callState.peer.displayName}
+                      referrerPolicy="no-referrer"
+                      className="relative w-20 h-20 rounded-full object-cover ring-2 ring-white/40 shadow-2xl"
+                    />
+                  </div>
+                  <div className="px-4 py-1.5 rounded-2xl bg-black/45 backdrop-blur-md border border-white/10">
+                    <p className="text-base font-bold text-white">{callState.peer.displayName}</p>
+                    <p className="text-xs text-emerald-300 font-medium">{statusLabel}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Top Floating HUD — Cleanly Arranged Name + Right Corner Controls */}
+              <div className="absolute top-3 left-3 right-3 sm:top-4 sm:left-4 sm:right-4 flex items-center justify-between gap-2 z-20 pointer-events-none">
+                <div className="flex items-center gap-2 pointer-events-auto min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={minimizeCall}
+                    aria-label="Back to app and minimize call"
+                    title="Minimize call to notification bar"
+                    className="w-9 h-9 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <div className="min-w-0 flex flex-col">
+                    <span className="text-sm sm:text-base font-bold text-white leading-tight truncate drop-shadow">
+                      {callState.peer.displayName}
+                    </span>
+                    <div className="flex items-center gap-1.5 text-[11px] text-zinc-200/90 leading-tight">
+                      <span className="font-mono-tabular font-semibold">{statusLabel}</span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${networkBadge.cls}`}
+                      >
+                        {networkBadge.offline ? (
+                          <WifiOff className="w-2.5 h-2.5" />
+                        ) : (
+                          <Wifi className="w-2.5 h-2.5" />
+                        )}
+                        <span>{networkBadge.label}</span>
+                      </span>
                     </div>
                   </div>
-                )}
-              </div>
-            )}
-
-            <div className="absolute top-5 left-5 right-5 flex items-center justify-between gap-2 z-20 pointer-events-none">
-              <div className="flex items-center gap-2 pointer-events-auto min-w-0">
-                <button
-                  type="button"
-                  onClick={minimizeCall}
-                  aria-label="Back to app and minimize call"
-                  title="Minimize call to notification bar"
-                  className="w-9 h-9 rounded-full bg-black/65 hover:bg-black/80 backdrop-blur-md border border-white/15 text-white flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <div className="px-4 py-2 rounded-full bg-black/65 backdrop-blur-md text-white text-xs sm:text-sm font-semibold truncate">
-                  {callState.peer.displayName} · {statusLabel}
+                  {autoplayBlocked && (
+                    <button
+                      type="button"
+                      onClick={unlockAudio}
+                      className="px-2.5 py-1 rounded-full bg-amber-300 text-zinc-950 text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Volume2 className="w-3 h-3" />
+                      <span>Sound</span>
+                    </button>
+                  )}
                 </div>
-                {autoplayBlocked && (
+
+                <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
                   <button
                     type="button"
-                    onClick={unlockAudio}
-                    className="px-3.5 py-2 rounded-full bg-amber-300 text-zinc-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                    onClick={() => setChatOpen((v) => !v)}
+                    aria-label={chatOpen ? 'Hide temporary call chat' : 'Open temporary call chat'}
+                    className={`relative h-8 px-2.5 sm:px-3 rounded-full backdrop-blur-md border text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                      chatOpen
+                        ? 'bg-violet-600/90 border-violet-400/50 text-white'
+                        : 'bg-black/45 hover:bg-black/65 border-white/15 text-white'
+                    }`}
                   >
-                    <Volume2 className="w-3.5 h-3.5" />
-                    <span>Tap for Sound</span>
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Chat</span>
+                    {!chatOpen && unreadChatCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-zinc-950 text-[10px] font-bold leading-none">
+                        {unreadChatCount}
+                      </span>
+                    )}
                   </button>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={minimizeCall}
-                aria-label="Minimize call to notification bar"
-                className="pointer-events-auto h-9 px-3.5 rounded-full bg-black/65 hover:bg-black/80 backdrop-blur-md border border-white/15 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
-              >
-                <Minimize2 className="w-3.5 h-3.5" />
-                <span>Minimize</span>
-              </button>
-            </div>
-
-            {notice && (
-              <div className="absolute top-16 left-5 right-5 sm:right-auto sm:max-w-sm z-20 px-3.5 py-2 rounded-2xl bg-black/75 backdrop-blur-md text-xs text-zinc-200 flex items-center justify-between gap-2">
-                <span>{notice}</span>
-                <button
-                  type="button"
-                  onClick={() => setNotice(null)}
-                  className="text-zinc-400 hover:text-white cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            {camOn && lensMenuOpen && (
-              <div className="absolute bottom-24 left-1/2 -translate-x-1/2 z-30 w-[94vw] max-w-md p-3 rounded-3xl bg-[#13151E]/95 backdrop-blur-xl border border-white/15 shadow-2xl space-y-2">
-                <div className="flex items-center justify-between px-1">
-                  <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                    <span>Camera Filters</span>
-                  </span>
                   <button
                     type="button"
-                    onClick={() => setLensMenuOpen(false)}
-                    className="w-6 h-6 rounded-full bg-white/10 text-zinc-300 flex items-center justify-center cursor-pointer"
+                    onClick={minimizeCall}
+                    aria-label="Minimize call to notification bar"
+                    className="w-8 h-8 sm:w-auto sm:px-2.5 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md border border-white/15 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Minimize</span>
+                  </button>
+                </div>
+              </div>
+
+              {notice && (
+                <div className="absolute top-16 left-4 right-4 sm:right-auto sm:max-w-sm z-30 px-3.5 py-2 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 text-xs text-zinc-200 flex items-center justify-between gap-2">
+                  <span>{notice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setNotice(null)}
+                    className="text-zinc-400 hover:text-white cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-                  {LENS_OPTIONS.map((lens) => {
-                    const active = selectedLens === lens.id;
-                    return (
-                      <button
-                        key={lens.id}
-                        type="button"
-                        onClick={() => void selectLens(lens.id)}
-                        className={`shrink-0 min-h-[40px] px-3 py-1 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-white text-zinc-950 border-white'
-                            : 'bg-[#1A1D28] text-zinc-200 border-white/10 hover:bg-[#242838]'
-                        }`}
-                      >
-                        <span className="text-sm leading-none">{lens.emoji}</span>
-                        <span className="flex flex-col items-start leading-tight text-left">
+              )}
+
+              {/* Floating PiP Window (Tap to Swap Local <-> Remote like WhatsApp/IG) */}
+              {pipStream && (
+                <button
+                  type="button"
+                  onClick={() => setSwappedView((v) => !v)}
+                  title="Tap to swap camera views"
+                  aria-label="Tap to swap camera views"
+                  className="absolute bottom-24 right-3 sm:bottom-24 sm:right-5 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#161924] border border-white/25 shadow-2xl z-20 cursor-pointer active:scale-95 transition-transform"
+                >
+                  <CallVideoEl
+                    stream={pipStream}
+                    muted
+                    className={`w-full h-full object-cover ${
+                      pipIsLocal ? localMirrorClass : ''
+                    }`}
+                  />
+                  {activeLens !== 'none' && pipIsLocal && (
+                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full bg-black/65 text-[9px] font-bold text-violet-200">
+                      {LENS_OPTIONS.find((l) => l.id === activeLens)?.label}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {/* Live Video Filter Picker Dock */}
+              {filtersOpen && camOn && (
+                <div className="absolute bottom-20 inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 sm:max-w-xl z-30 p-2 rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 shadow-2xl">
+                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+                    {LENS_OPTIONS.map((lens) => {
+                      const active = activeLens === lens.id;
+                      return (
+                        <button
+                          key={lens.id}
+                          type="button"
+                          onClick={() => void applyVideoLens(lens.id)}
+                          className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-violet-600 text-white'
+                              : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+                          }`}
+                        >
+                          <span>{lens.emoji}</span>
                           <span>{lens.label}</span>
-                          {lens.subtitle && (
-                            <span
-                              className={`text-[9px] font-medium ${
-                                active ? 'text-zinc-600' : 'text-zinc-400'
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Translucent On-Screen Call Chat Stream + Quick Input when Full Drawer Collapsed */}
+              {!chatOpen && (
+                <div
+                  className={`absolute bottom-3 left-3 z-20 flex flex-col gap-1.5 ${
+                    isVideoOffView
+                      ? 'right-3 sm:right-auto sm:w-96'
+                      : 'w-[calc(100%-9rem)] sm:w-80'
+                  }`}
+                >
+                  {overlayMessages.length > 0 && (
+                    <div
+                      ref={overlayChatScrollRef}
+                      className={`${
+                        isVideoOffView ? 'max-h-[42dvh]' : 'max-h-[26dvh]'
+                      } overflow-y-auto overscroll-contain space-y-1.5 pr-1`}
+                    >
+                      {overlayMessages.map((m) => {
+                        const isMine = m.uid === currentUser.uid;
+                        const isMod = m.uid === 'moderator';
+                        return (
+                          <div
+                            key={m.id}
+                            onClick={() => setChatOpen(true)}
+                            className={`px-3 py-1.5 rounded-2xl backdrop-blur-sm border text-xs text-white cursor-pointer transition-colors ${
+                              isMod
+                                ? 'bg-amber-500/20 border-amber-300/30'
+                                : isMine
+                                  ? 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-300/20'
+                                  : 'bg-black/25 hover:bg-black/35 border-white/10'
+                            }`}
+                          >
+                            <span className="font-bold text-violet-200 mr-1.5">
+                              {isMine ? 'You' : m.displayName}:
+                            </span>
+                            <span className="text-zinc-100 break-words">{m.text}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = chatDraft.trim();
+                      if (!clean) return;
+                      onSendCallChat(clean);
+                      setChatDraft('');
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      maxLength={400}
+                      value={chatDraft}
+                      onFocus={() => setChatInputFocused(true)}
+                      onBlur={() => setTimeout(() => setChatInputFocused(false), 120)}
+                      onChange={(e) => setChatDraft(e.target.value)}
+                      placeholder="Temp message (clears on end)..."
+                      className="flex-1 min-w-0 h-9 px-3.5 rounded-full bg-black/30 backdrop-blur-md border border-white/15 text-xs text-white placeholder:text-zinc-300/70 focus:outline-none focus:border-violet-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!chatDraft.trim()}
+                      onMouseDown={(e) => e.preventDefault()}
+                      aria-label="Send temporary call message"
+                      className="w-9 h-9 rounded-full bg-violet-600/90 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+
+            {/* Semi-Transparent Temporary In-Call Chat Panel */}
+            {chatOpen && (
+              <aside className="h-64 md:h-full w-full md:w-80 lg:w-96 bg-black/50 md:bg-[#0D1018]/75 backdrop-blur-lg border-t md:border-t-0 md:border-l border-white/12 flex flex-col overflow-hidden shrink-0 z-20 shadow-2xl">
+                <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <MessageCircle className="w-4 h-4 text-violet-400 shrink-0" />
+                      <h3 className="text-sm font-bold text-white truncate">In-Call Chat</h3>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      Temporary · disappears when call ends
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setChatOpen(false)}
+                    aria-label="Collapse call chat"
+                    className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div
+                  ref={callChatScrollRef}
+                  className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2"
+                >
+                  {callChatMessages.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center px-4 py-6 space-y-1.5">
+                      <p className="text-xs font-semibold text-zinc-300">
+                        No temporary messages yet
+                      </p>
+                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                        Messages sent here are only visible while this call is active and disappear
+                        once it ends.
+                      </p>
+                    </div>
+                  ) : (
+                    callChatMessages.map((m) => {
+                      const isMine = m.uid === currentUser.uid;
+                      const isModerator = m.uid === 'moderator';
+                      return (
+                        <div
+                          key={m.id}
+                          className={`flex flex-col ${
+                            isModerator ? 'items-center' : isMine ? 'items-end' : 'items-start'
+                          }`}
+                        >
+                          <div
+                            className={`max-w-[85%] rounded-2xl px-3 py-1.5 text-xs leading-snug break-words border ${
+                              isModerator
+                                ? 'bg-amber-500/20 border-amber-400/40 text-amber-100 text-center'
+                                : isMine
+                                  ? 'bg-violet-600/75 border-violet-400/25 text-white rounded-br-sm'
+                                  : 'bg-white/10 border-white/10 text-zinc-100 rounded-bl-sm'
+                            }`}
+                          >
+                            {!isMine && (
+                              <p className="text-[10px] font-bold opacity-80 mb-0.5">
+                                {m.displayName}
+                              </p>
+                            )}
+                            <p>{m.text}</p>
+                            <p
+                              className={`text-[9px] mt-0.5 text-right ${
+                                isMine ? 'text-white/70' : 'text-zinc-300/80'
                               }`}
                             >
-                              {lens.subtitle}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
+                              {new Date(m.createdAt).toLocaleTimeString([], {
+                                hour: 'numeric',
+                                minute: '2-digit',
+                              })}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
-              </div>
-            )}
 
-            {camOn && localStreamState && (
-              <video
-                ref={localVideoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`absolute bottom-5 right-5 w-28 sm:w-40 aspect-[3/4] rounded-2xl object-cover bg-[#1A1D26] border border-white/20 shadow-2xl ${
-                  facingMode === 'user' ? '-scale-x-100' : ''
-                }`}
-              />
+                {callChatError && (
+                  <div className="px-3 py-1.5 bg-rose-500/15 border-t border-rose-500/30 text-[11px] text-rose-200 flex items-center justify-between gap-2 shrink-0">
+                    <span className="truncate">{callChatError}</span>
+                    {onClearCallChatError && (
+                      <button
+                        type="button"
+                        onClick={onClearCallChatError}
+                        className="text-rose-200 hover:text-white cursor-pointer shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = chatDraft.trim();
+                    if (!clean) return;
+                    onSendCallChat(clean);
+                    setChatDraft('');
+                  }}
+                  className="p-2.5 border-t border-white/[0.08] bg-black/40 flex items-center gap-2 shrink-0"
+                >
+                  <input
+                    type="text"
+                    maxLength={400}
+                    value={chatDraft}
+                    onFocus={() => setChatInputFocused(true)}
+                    onBlur={() => setTimeout(() => setChatInputFocused(false), 120)}
+                    onChange={(e) => setChatDraft(e.target.value)}
+                    placeholder="Type temporary message..."
+                    className="flex-1 min-w-0 h-9 px-3.5 rounded-full bg-white/10 border border-white/15 text-xs text-white placeholder:text-zinc-300/75 focus:outline-none focus:border-violet-400"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!chatDraft.trim()}
+                    onMouseDown={(e) => e.preventDefault()}
+                    aria-label="Send call chat message"
+                    className="w-9 h-9 rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+              </aside>
             )}
           </div>
 
-          <div className="h-20 border-t border-white/10 bg-[#10121A] flex items-center justify-center gap-2.5 sm:gap-4 px-4 shrink-0">
+          {/* Floating Bottom Control Bar — End Call Separated on Far Left + 2-Tap Hangup Guard */}
+          <div className="h-[72px] border-t border-white/10 bg-[#0D0F17]/90 backdrop-blur-xl flex items-center justify-center gap-2 sm:gap-3 px-3 shrink-0 z-20">
+            <button
+              type="button"
+              onClick={handleGuardedEndCall}
+              aria-label={endConfirmArmed ? 'Confirm end call' : 'End call'}
+              title={
+                chatInputFocused || chatDraft.trim().length > 0
+                  ? 'Finish or clear chat before ending'
+                  : endConfirmArmed
+                    ? 'Tap again to end call'
+                    : 'Tap twice to end call'
+              }
+              className={`h-10 sm:h-11 rounded-full font-semibold text-xs sm:text-sm flex items-center gap-1.5 cursor-pointer transition-all shrink-0 ${
+                chatInputFocused || chatDraft.trim().length > 0
+                  ? 'px-3 bg-rose-950/70 border border-rose-500/30 text-rose-300/60'
+                  : endConfirmArmed
+                    ? 'px-4 bg-rose-500 ring-2 ring-amber-300 text-white animate-pulse'
+                    : 'px-3.5 sm:px-4 bg-rose-600 hover:bg-rose-500 text-white'
+              }`}
+            >
+              <PhoneOff className="w-4 h-4 shrink-0" />
+              <span>{endConfirmArmed ? 'Tap to End' : 'End'}</span>
+            </button>
+
+            <div className="w-px h-6 bg-white/10 shrink-0" />
+
             <button
               type="button"
               onClick={() => void toggleMic()}
               aria-label={micOn ? 'Mute mic' : 'Unmute mic'}
-              className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer ${
-                micOn ? 'bg-[#1D202C] text-white' : 'bg-rose-600 text-white'
+              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer ${
+                micOn ? 'bg-[#1D202C] hover:bg-[#272B3B] text-white' : 'bg-rose-600 text-white'
               }`}
             >
-              {micOn ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+              {micOn ? <Mic className="w-4 h-4 sm:w-5 sm:h-5" /> : <MicOff className="w-4 h-4 sm:w-5 sm:h-5" />}
             </button>
 
             <button
               type="button"
               onClick={() => void toggleCam()}
               aria-label={camOn ? 'Turn camera off' : 'Turn camera on'}
-              className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer ${
-                camOn ? 'bg-[#1D202C] text-white' : 'bg-[#171922] text-zinc-400'
+              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer ${
+                camOn
+                  ? 'bg-[#1D202C] hover:bg-[#272B3B] text-white'
+                  : 'bg-[#171922] text-zinc-400'
               }`}
             >
-              {camOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
+              {camOn ? <Video className="w-4 h-4 sm:w-5 sm:h-5" /> : <VideoOff className="w-4 h-4 sm:w-5 sm:h-5" />}
             </button>
 
             {camOn && (
-              <button
-                type="button"
-                onClick={() => void reverseCamera()}
-                aria-label="Reverse camera"
-                className="w-12 h-12 rounded-full bg-[#1D202C] text-white flex items-center justify-center cursor-pointer"
-              >
-                <RefreshCw className="w-5 h-5" />
-              </button>
-            )}
+              <>
+                <button
+                  type="button"
+                  onClick={() => void reverseCamera()}
+                  aria-label="Flip camera"
+                  title="Flip front / back camera"
+                  className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#1D202C] hover:bg-[#272B3B] text-white flex items-center justify-center cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4 sm:w-5 sm:h-5" />
+                </button>
 
-            {camOn && (
-              <button
-                type="button"
-                onClick={() => setLensMenuOpen((v) => !v)}
-                aria-label="Camera filters"
-                title="Filters (Elegance by K Tanay)"
-                className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer ${
-                  lensMenuOpen || selectedLens !== 'none'
-                    ? 'bg-white text-zinc-950'
-                    : 'bg-[#1D202C] text-white'
-                }`}
-              >
-                <Sparkles className="w-5 h-5" />
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setFiltersOpen((v) => !v)}
+                  aria-label="Video filters and effects"
+                  title="Filters & Effects"
+                  className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer ${
+                    activeLens !== 'none' || filtersOpen
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-[#1D202C] hover:bg-[#272B3B] text-white'
+                  }`}
+                >
+                  <Sparkles className="w-4 h-4 sm:w-5 sm:h-5" />
+                </button>
+              </>
             )}
 
             <button
               type="button"
               onClick={() => void toggleScreen()}
-              aria-label={screenSharing ? 'Stop screen share' : 'Share screen'}
-              className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer ${
-                screenSharing ? 'bg-emerald-500 text-zinc-950' : 'bg-[#1D202C] text-white'
+              aria-label={screenSharing ? 'Stop sharing screen or media' : 'Share screen or video'}
+              title={screenSharing ? 'Stop sharing' : 'Share screen, video, or whiteboard'}
+              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer ${
+                screenSharing
+                  ? 'bg-emerald-500 text-zinc-950'
+                  : 'bg-[#1D202C] hover:bg-[#272B3B] text-white'
               }`}
             >
-              {screenSharing ? <MonitorOff className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
+              {screenSharing ? <MonitorOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <MonitorUp className="w-4 h-4 sm:w-5 sm:h-5" />}
             </button>
 
             <button
               type="button"
-              onClick={onEndCall}
-              className="h-12 px-6 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm flex items-center gap-2 cursor-pointer"
+              onClick={() => setChatOpen((v) => !v)}
+              aria-label={chatOpen ? 'Close temporary call chat' : 'Open temporary call chat'}
+              className={`relative w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer ${
+                chatOpen
+                  ? 'bg-violet-600 text-white'
+                  : 'bg-[#1D202C] hover:bg-[#272B3B] text-white'
+              }`}
             >
-              <PhoneOff className="w-4 h-4" />
-              <span>End</span>
+              <MessageCircle className="w-4 h-4 sm:w-5 sm:h-5" />
+              {!chatOpen && unreadChatCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-400 text-zinc-950 text-[10px] font-bold flex items-center justify-center">
+                  {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                </span>
+              )}
             </button>
           </div>
 

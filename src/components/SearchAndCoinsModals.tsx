@@ -9,6 +9,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
 import { LiveRoomInfo, PublicProfile } from '../types';
 
 function dedupeProfiles(profiles: PublicProfile[], excludeUid?: string): PublicProfile[] {
@@ -46,6 +47,7 @@ interface SectionSearchBarProps {
   liveRooms: LiveRoomInfo[];
   currentUid?: string;
   onlineUids?: string[];
+  lastSeenByUid?: Record<string, number>;
   friendUids?: Set<string>;
   onAddFriend: (p: PublicProfile) => Promise<void>;
   onJoinRoom: (room: LiveRoomInfo) => void;
@@ -59,6 +61,7 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
   liveRooms,
   currentUid,
   onlineUids = [],
+  lastSeenByUid,
   friendUids,
   onAddFriend,
   onJoinRoom,
@@ -174,6 +177,9 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                 matchingProfiles.slice(0, 8).map((p) => {
                   const isFriend = Boolean(friendUids?.has(p.uid));
                   const isOnline = onlineUids.includes(p.uid);
+                  const lastSeenLabel = !isOnline
+                    ? formatCompactLastSeen(resolveLastSeenMs(p.uid, lastSeenByUid, p))
+                    : null;
                   return (
                     <div
                       key={p.uid}
@@ -206,10 +212,19 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                             </p>
                             {p.videoUrl && <Film className="w-3 h-3 text-violet-300 shrink-0" />}
                           </div>
-                          <p className="text-[11px] text-zinc-400 truncate">
-                            @{p.username}
-                            {p.location ? ` · ${p.location}` : ''}
-                          </p>
+                          <div className="flex items-center gap-1 text-[11px] text-zinc-400 truncate">
+                            <span className="truncate">
+                              @{p.username}
+                              {p.location ? ` · ${p.location}` : ''}
+                            </span>
+                            {!isOnline && lastSeenLabel && (
+                              <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
+                                <span>·</span>
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                                <span>{lastSeenLabel}</span>
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </button>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -271,6 +286,7 @@ interface SearchModalProps {
   liveRooms: LiveRoomInfo[];
   currentUid?: string;
   onlineUids?: string[];
+  lastSeenByUid?: Record<string, number>;
   friendUids?: Set<string>;
   onClose: () => void;
   onAddFriend: (p: PublicProfile) => Promise<void>;
@@ -284,6 +300,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   liveRooms,
   currentUid,
   onlineUids = [],
+  lastSeenByUid,
   friendUids,
   onClose,
   onAddFriend,
@@ -379,6 +396,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
               matchingProfiles.slice(0, 20).map((p) => {
                 const isFriend = Boolean(friendUids?.has(p.uid));
                 const isOnline = onlineUids.includes(p.uid);
+                const lastSeenLabel = !isOnline
+                  ? formatCompactLastSeen(resolveLastSeenMs(p.uid, lastSeenByUid, p))
+                  : null;
                 return (
                   <div
                     key={p.uid}
@@ -412,9 +432,27 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           </p>
                           {p.videoUrl && <Film className="w-3.5 h-3.5 text-violet-300 shrink-0" />}
                         </div>
-                        <p className="text-xs text-zinc-400 truncate">
-                          @{p.username} · {p.location || 'Online'}
-                        </p>
+                        <div className="flex items-center gap-1 text-xs text-zinc-400 truncate">
+                          <span className="truncate">
+                            @{p.username}
+                            {p.location ? ` · ${p.location}` : ''}
+                          </span>
+                          {isOnline ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
+                              <span>·</span>
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              <span>Online</span>
+                            </span>
+                          ) : (
+                            lastSeenLabel && (
+                              <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
+                                <span>·</span>
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                                <span>{lastSeenLabel}</span>
+                              </span>
+                            )
+                          )}
+                        </div>
                       </div>
                     </button>
                     <div className="flex items-center gap-1.5 shrink-0">

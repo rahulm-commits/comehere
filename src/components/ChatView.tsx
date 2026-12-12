@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
+  CheckCheck,
   ChevronLeft,
   ChevronUp,
   Copy,
@@ -15,9 +16,11 @@ import {
   Pause,
   Pencil,
   Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Play,
   Reply,
-  Search,
   Send,
   Sparkles,
   Trash2,
@@ -29,12 +32,14 @@ import {
   addDoc,
   arrayUnion,
   collection,
+  deleteField,
   doc,
   onSnapshot,
   query,
   serverTimestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   compressImageFileToDataUrl,
@@ -48,6 +53,7 @@ import {
   PublicProfile,
   ReactionRecord,
 } from '../types';
+import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
 import { FullProfileModal } from './FullProfileModal';
 
 const MAX_VOICE_SECONDS = 42;
@@ -383,16 +389,18 @@ interface ChatViewProps {
   friendsProfiles: PublicProfile[];
   allKnownProfiles: Map<string, PublicProfile>;
   onlineUids: string[];
+  lastSeenByUid?: Record<string, number>;
+  typingByConvo?: Record<string, string>;
   pendingReactions: ReactionRecord[];
   selectedConversationId: string | null;
   unreadConversationIds?: Set<string>;
   onSelectConversation: (id: string | null) => void;
+  onTypingChange?: (toUid: string, conversationId: string, isTyping: boolean) => void;
   onGoToReactions: () => void;
   onBoostProfile: () => Promise<void>;
   onStartDirectCall: (peer: PublicProfile, mode: 'video' | 'audio') => void;
   onOpenConversationWith: (peer: PublicProfile) => Promise<void>;
   onEnsureConversation?: (otherUid: string, initialMsg?: string) => Promise<string | null>;
-  onOpenSearch?: () => void;
   onReportConversation?: (
     targetUid: string,
     conversationId: string,
@@ -410,14 +418,71 @@ function getMessageCreatedMs(msg: MessageRecord): number | null {
   return null;
 }
 
+function formatMessageClock(ts: unknown): string {
+  if (ts && typeof ts === 'object') {
+    const typed = ts as { toMillis?: () => number; seconds?: number };
+    const ms =
+      typeof typed.toMillis === 'function'
+        ? typed.toMillis()
+        : typeof typed.seconds === 'number'
+          ? typed.seconds * 1000
+          : null;
+    if (ms) {
+      return new Date(ms).toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+    }
+  }
+  return new Date().toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
 function isWithinOneHourWindow(msg: MessageRecord): boolean {
   const createdMs = getMessageCreatedMs(msg);
   if (createdMs === null) return true;
   return Date.now() - createdMs < MESSAGE_ACTION_WINDOW_MS;
 }
 
+interface ParsedCallEvent {
+  mode: 'video' | 'audio';
+  outcome: 'completed' | 'declined' | 'missed' | 'canceled';
+  durationSec: number;
+  callerUid: string;
+}
+
+function parseCallEvent(raw?: string): ParsedCallEvent | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const parts = raw.split('|');
+  if (parts.length < 3) return null;
+  const mode = parts[0] === 'video' ? 'video' : 'audio';
+  const outcomeRaw = parts[1];
+  const outcome: ParsedCallEvent['outcome'] =
+    outcomeRaw === 'completed' ||
+    outcomeRaw === 'declined' ||
+    outcomeRaw === 'missed' ||
+    outcomeRaw === 'canceled'
+      ? outcomeRaw
+      : 'canceled';
+  const durationSec = Math.max(0, Number.parseInt(parts[2] || '0', 10) || 0);
+  const callerUid = parts[3] || '';
+  return { mode, outcome, durationSec, callerUid };
+}
+
 function summarizeMessage(msg: MessageRecord): string {
   if (msg.deletedForEveryone) return 'This message was deleted';
+  if (msg.callEvent) {
+    const parsed = parseCallEvent(msg.callEvent);
+    if (parsed) {
+      const kind = parsed.mode === 'video' ? 'Video call' : 'Voice call';
+      if (parsed.outcome === 'completed') return `${kind} · ${formatClock(parsed.durationSec)}`;
+      if (parsed.outcome === 'declined') return `Declined ${kind.toLowerCase()}`;
+      if (parsed.outcome === 'missed') return `Missed ${kind.toLowerCase()}`;
+      return `Canceled ${kind.toLowerCase()}`;
+    }
+  }
   if (msg.text) return msg.text;
   if (isAudioMediaUrl(msg.mediaUrl)) return 'Voice message';
   if (msg.mediaUrl) return 'Photo';
@@ -462,16 +527,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
   friendsProfiles,
   allKnownProfiles,
   onlineUids,
+  lastSeenByUid,
+  typingByConvo,
   pendingReactions,
   selectedConversationId,
   unreadConversationIds,
   onSelectConversation,
+  onTypingChange,
   onGoToReactions,
   onBoostProfile,
   onStartDirectCall,
   onOpenConversationWith,
   onEnsureConversation,
-  onOpenSearch,
   onReportConversation,
 }) => {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
@@ -500,6 +567,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewProgress, setPreviewProgress] = useState(0);
   const [peerProfileOpen, setPeerProfileOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Message Long-press, Edit, Delete, Reply & Forward state
   const [actionMessage, setActionMessage] = useState<MessageRecord | null>(null);
@@ -557,6 +632,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
     ? selectedConvo.participants.find((id) => id !== currentUser.uid) || ''
     : '';
   const peerProfile = peerUid ? allKnownProfiles.get(peerUid) || null : null;
+  const isPeerOnline = Boolean(peerUid && onlineUids.includes(peerUid));
+  const peerLastSeenMs = resolveLastSeenMs(peerUid, lastSeenByUid, peerProfile);
+  const peerLastSeenLabel = !isPeerOnline ? formatCompactLastSeen(peerLastSeenMs, nowMs) : null;
+  const isPeerTyping = Boolean(
+    selectedConvo && peerUid && typingByConvo?.[selectedConvo.id] === peerUid
+  );
+
+  const markingReceiptsRef = useRef<Set<string>>(new Set());
+  const lastTypingSentAtRef = useRef<number>(0);
+  const typingActiveRef = useRef<{ convoId: string; peerUid: string } | null>(null);
+  const typingIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const stopTypingSignal = () => {
+    if (typingIdleTimerRef.current) {
+      clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
+    if (typingActiveRef.current) {
+      const { convoId, peerUid: targetUid } = typingActiveRef.current;
+      typingActiveRef.current = null;
+      lastTypingSentAtRef.current = 0;
+      onTypingChange?.(targetUid, convoId, false);
+    }
+  };
 
   useEffect(() => {
     if (!selectedConvo) {
@@ -596,6 +695,110 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     return () => unsub();
   }, [selectedConvo?.id, currentUser.uid]);
+
+  // Mark incoming messages as delivered (always) and seen (when tab is visible & focused)
+  useEffect(() => {
+    if (!selectedConvo) return;
+
+    const markReceipts = async () => {
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const toUpdate = messages.filter((m) => {
+        if (m.senderId === currentUser.uid) return false;
+        const needsDelivered = !m.deliveredAt;
+        const needsSeen = isVisible && !m.seenAt;
+        if (!needsDelivered && !needsSeen) return false;
+        const key = `${m.id}_${needsSeen ? 's' : 'd'}`;
+        return !markingReceiptsRef.current.has(key);
+      });
+
+      if (toUpdate.length > 0) {
+        const batch = writeBatch(db);
+        const addedKeys: string[] = [];
+        for (const m of toUpdate.slice(0, 400)) {
+          const needsDelivered = !m.deliveredAt;
+          const needsSeen = isVisible && !m.seenAt;
+          const key = `${m.id}_${needsSeen ? 's' : 'd'}`;
+          markingReceiptsRef.current.add(key);
+          addedKeys.push(key);
+          const patch: Record<string, unknown> = {};
+          if (needsDelivered) patch.deliveredAt = serverTimestamp();
+          if (needsSeen) patch.seenAt = serverTimestamp();
+          batch.update(
+            doc(db, 'conversations', selectedConvo.id, 'messages', m.id),
+            patch
+          );
+        }
+        try {
+          await batch.commit();
+        } catch {
+          for (const k of addedKeys) {
+            markingReceiptsRef.current.delete(k);
+          }
+        }
+      }
+
+      if (
+        selectedConvo.lastSenderId &&
+        selectedConvo.lastSenderId !== currentUser.uid &&
+        (!selectedConvo.lastMessageDeliveredAt ||
+          (isVisible && !selectedConvo.lastMessageSeenAt))
+      ) {
+        const convoPatch: Record<string, unknown> = {};
+        if (!selectedConvo.lastMessageDeliveredAt) {
+          convoPatch.lastMessageDeliveredAt = serverTimestamp();
+        }
+        if (isVisible && !selectedConvo.lastMessageSeenAt) {
+          convoPatch.lastMessageSeenAt = serverTimestamp();
+        }
+        if (Object.keys(convoPatch).length > 0) {
+          const convoKey = `convo_${selectedConvo.id}_${
+            (selectedConvo.updatedAt as { seconds?: number } | null)?.seconds ?? 0
+          }_${isVisible ? 's' : 'd'}`;
+          if (!markingReceiptsRef.current.has(convoKey)) {
+            markingReceiptsRef.current.add(convoKey);
+            void updateDoc(doc(db, 'conversations', selectedConvo.id), convoPatch).catch(
+              () => {
+                markingReceiptsRef.current.delete(convoKey);
+              }
+            );
+          }
+        }
+      }
+    };
+
+    void markReceipts();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void markReceipts();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onVisibility);
+    };
+  }, [
+    selectedConvo?.id,
+    selectedConvo?.lastSenderId,
+    selectedConvo?.lastMessageDeliveredAt,
+    selectedConvo?.lastMessageSeenAt,
+    selectedConvo?.updatedAt,
+    messages,
+    currentUser.uid,
+  ]);
+
+  useEffect(() => {
+    if (!isPeerTyping) return;
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 140) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  }, [isPeerTyping]);
 
   const stopLiveWaveformMeter = () => {
     if (waveRafRef.current !== null) {
@@ -655,6 +858,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   useEffect(() => {
+    stopTypingSignal();
     setPeerProfileOpen(false);
     setActionMessage(null);
     setEditingMessage(null);
@@ -666,6 +870,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     return () => {
+      stopTypingSignal();
       if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
       if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
       stopLiveWaveformMeter();
@@ -726,10 +931,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
             lastMessage: cleanText,
             lastSenderId: currentUser.uid,
             updatedAt: serverTimestamp(),
+            lastMessageDeliveredAt: deleteField(),
+            lastMessageSeenAt: deleteField(),
           });
         }
         setEditingMessage(null);
         setText('');
+        stopTypingSignal();
         flashStatus('Message edited');
       } catch (err) {
         setSendError('Could not edit message (only available within 1 hour).');
@@ -744,6 +952,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       return;
     }
 
+    stopTypingSignal();
     setSending(true);
     setSendError(null);
     const replyPreview = replyingTo ? summarizeMessage(replyingTo).slice(0, 180) : '';
@@ -767,6 +976,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         lastMessage: lastLabel,
         lastSenderId: currentUser.uid,
         updatedAt: serverTimestamp(),
+        lastMessageDeliveredAt: deleteField(),
+        lastMessageSeenAt: deleteField(),
       });
       setText('');
       setReplyingTo(null);
@@ -821,6 +1032,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           lastMessage: 'This message was deleted',
           lastSenderId: currentUser.uid,
           updatedAt: serverTimestamp(),
+          lastMessageDeliveredAt: deleteField(),
+          lastMessageSeenAt: deleteField(),
         });
       }
       flashStatus('Deleted for everyone');
@@ -872,6 +1085,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         lastMessage: lastLabel.slice(0, 480),
         lastSenderId: currentUser.uid,
         updatedAt: serverTimestamp(),
+        lastMessageDeliveredAt: deleteField(),
+        lastMessageSeenAt: deleteField(),
       });
 
       setForwardingMessage(null);
@@ -1325,29 +1540,45 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <span className="text-xs font-semibold text-white">Reactions</span>
             </button>
 
-            {friendsProfiles.map((friend) => (
-              <button
-                key={friend.uid}
-                type="button"
-                onClick={() => void onOpenConversationWith(friend)}
-                className="w-28 shrink-0 flex flex-col items-center gap-1.5 cursor-pointer group"
-              >
-                <div className="relative w-28 h-36 rounded-2xl overflow-hidden bg-[#1B1E28] border border-white/10">
-                  <img
-                    src={friend.photoUrl}
-                    alt={friend.displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                  />
-                  {onlineUids.includes(friend.uid) && (
-                    <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10]" />
-                  )}
-                </div>
-                <span className="text-xs font-semibold text-white truncate max-w-full">
-                  {friend.displayName}
-                </span>
-              </button>
-            ))}
+            {friendsProfiles.map((friend) => {
+              const isFriendOnline = onlineUids.includes(friend.uid);
+              const friendLastSeen = !isFriendOnline
+                ? formatCompactLastSeen(
+                    resolveLastSeenMs(friend.uid, lastSeenByUid, friend),
+                    nowMs
+                  )
+                : null;
+              return (
+                <button
+                  key={friend.uid}
+                  type="button"
+                  onClick={() => void onOpenConversationWith(friend)}
+                  className="w-28 shrink-0 flex flex-col items-center gap-1.5 cursor-pointer group"
+                >
+                  <div className="relative w-28 h-36 rounded-2xl overflow-hidden bg-[#1B1E28] border border-white/10">
+                    <img
+                      src={friend.photoUrl}
+                      alt={friend.displayName}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                    />
+                    {isFriendOnline ? (
+                      <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10]" />
+                    ) : (
+                      friendLastSeen && (
+                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/70 backdrop-blur-sm border border-white/10 inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-100 leading-none">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/90" />
+                          <span>{friendLastSeen}</span>
+                        </span>
+                      )
+                    )}
+                  </div>
+                  <span className="text-xs font-semibold text-white truncate max-w-full">
+                    {friend.displayName}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -1392,8 +1623,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 const otherUid = convo.participants.find((id) => id !== currentUser.uid) || '';
                 const other = allKnownProfiles.get(otherUid);
                 const isOnline = onlineUids.includes(otherUid);
+                const otherLastSeen = !isOnline
+                  ? formatCompactLastSeen(
+                      resolveLastSeenMs(otherUid, lastSeenByUid, other),
+                      nowMs
+                    )
+                  : null;
                 const isSelected = selectedConvo?.id === convo.id;
                 const isUnread = Boolean(unreadConversationIds?.has(convo.id));
+                const convoTyping = Boolean(otherUid && typingByConvo?.[convo.id] === otherUid);
+                const isLastMine = convo.lastSenderId === currentUser.uid;
 
                 return (
                   <button
@@ -1419,24 +1658,56 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
 
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-white truncate">
-                          {other?.displayName || 'Friend'}
-                        </span>
-                        {convo.lastMessage === 'Connected on Knect' && (
-                          <span className="px-2 py-0.5 rounded-full bg-[#F4CE59] text-zinc-950 text-[10px] font-extrabold tracking-wide shrink-0">
-                            ADDED YOU
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-sm font-bold text-white truncate">
+                            {other?.displayName || 'Friend'}
+                          </span>
+                          {convo.lastMessage === 'Connected on Knect' && (
+                            <span className="px-2 py-0.5 rounded-full bg-[#F4CE59] text-zinc-950 text-[10px] font-extrabold tracking-wide shrink-0">
+                              ADDED YOU
+                            </span>
+                          )}
+                        </div>
+                        {!isOnline && otherLastSeen && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 shrink-0">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                            <span>{otherLastSeen}</span>
                           </span>
                         )}
                       </div>
-                      <p
-                        className={`text-xs truncate mt-0.5 ${
-                          isUnread ? 'text-white font-semibold' : 'text-zinc-400'
-                        }`}
-                      >
-                        {convo.lastSenderId === currentUser.uid ? 'You: ' : ''}
-                        {convo.lastMessage} · {formatTimestamp(convo.updatedAt)}
-                      </p>
+                      {convoTyping ? (
+                        <p className="text-xs text-emerald-400 font-semibold truncate mt-0.5">
+                          typing...
+                        </p>
+                      ) : (
+                        <div
+                          className={`flex items-center gap-1 text-xs truncate mt-0.5 ${
+                            isUnread ? 'text-white font-semibold' : 'text-zinc-400'
+                          }`}
+                        >
+                          {isLastMine &&
+                            (convo.lastMessageSeenAt ? (
+                              <CheckCheck
+                                className="w-3.5 h-3.5 text-[#25D366] shrink-0"
+                                aria-label="Seen"
+                              />
+                            ) : convo.lastMessageDeliveredAt ? (
+                              <CheckCheck
+                                className="w-3.5 h-3.5 text-zinc-400 shrink-0"
+                                aria-label="Delivered"
+                              />
+                            ) : (
+                              <Check
+                                className="w-3.5 h-3.5 text-zinc-400 shrink-0"
+                                aria-label="Sent"
+                              />
+                            ))}
+                          <span className="truncate">
+                            {convo.lastMessage} · {formatTimestamp(convo.updatedAt)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                     {isUnread && (
                       <span
@@ -1471,24 +1742,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ) : (
           <>
             {/* Thread Header (always pinned at top) */}
-            <div className="h-16 px-4 border-b border-white/[0.06] flex items-center justify-between gap-3 bg-[#12141C] shrink-0">
-              <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-14 px-3 sm:px-4 border-b border-white/[0.06] flex items-center justify-between gap-2 bg-[#12141C] shrink-0">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 <button
                   type="button"
                   onClick={() => onSelectConversation(null)}
                   aria-label="Back to conversations"
-                  className="lg:hidden min-w-[44px] min-h-[44px] rounded-full bg-[#1B1E28] text-white flex items-center justify-center cursor-pointer shrink-0"
+                  className="lg:hidden w-9 h-9 rounded-full bg-[#1B1E28] hover:bg-[#242836] text-white flex items-center justify-center cursor-pointer shrink-0"
                 >
-                  <ArrowLeft className="w-5 h-5" />
+                  <ArrowLeft className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     if (peerProfile) setPeerProfileOpen(true);
                   }}
-                  className="flex items-center gap-3 min-w-0 text-left rounded-2xl py-1 pr-2 hover:bg-white/[0.04] transition-colors cursor-pointer"
+                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-2xl py-1 pr-1.5 hover:bg-white/[0.04] transition-colors cursor-pointer"
                 >
-                  <div className="relative w-10 h-10 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
+                  <div className="relative w-9 h-9 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
                     {peerProfile?.photoUrl && (
                       <img
                         src={peerProfile.photoUrl}
@@ -1497,50 +1768,57 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         className="w-full h-full object-cover"
                       />
                     )}
-                    {onlineUids.includes(peerUid) && (
+                    {isPeerOnline && (
                       <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#12141C]" />
                     )}
                   </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-white truncate">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[15px] font-bold text-white leading-tight truncate">
                       {peerProfile?.displayName || 'Friend'}
                     </p>
-                    <p className="text-xs text-zinc-400 truncate">
-                      {onlineUids.includes(peerUid) ? 'Online now' : 'Tap to view profile'}
-                    </p>
+                    {isPeerTyping ? (
+                      <p className="text-[11px] text-[#25D366] font-semibold leading-tight truncate">
+                        typing...
+                      </p>
+                    ) : isPeerOnline ? (
+                      <p className="text-[11px] text-emerald-400 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                        <span>Online</span>
+                      </p>
+                    ) : peerLastSeenLabel ? (
+                      <p className="text-[11px] text-zinc-300 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85 shrink-0" />
+                        <span>{peerLastSeenLabel}</span>
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-zinc-500 leading-tight truncate">
+                        Offline
+                      </p>
+                    )}
                   </div>
                 </button>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0 relative">
-                {onOpenSearch && (
-                  <button
-                    type="button"
-                    onClick={onOpenSearch}
-                    aria-label="Search people and live rooms"
-                    title="Search people or live rooms"
-                    className="lg:hidden min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-white flex items-center justify-center cursor-pointer"
-                  >
-                    <Search className="w-4 h-4" />
-                  </button>
-                )}
+              <div className="flex items-center gap-1.5 shrink-0 ml-auto relative">
                 {peerProfile && !peerProfile.isStarter && (
                   <>
                     <button
                       type="button"
                       onClick={() => onStartDirectCall(peerProfile, 'audio')}
                       aria-label="Start audio call"
-                      className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-white flex items-center justify-center cursor-pointer"
+                      title="Audio call"
+                      className="w-8 h-8 rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-white flex items-center justify-center cursor-pointer transition-colors"
                     >
-                      <Phone className="w-4 h-4" />
+                      <Phone className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => onStartDirectCall(peerProfile, 'video')}
                       aria-label="Start video call"
-                      className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center cursor-pointer"
+                      title="Video call"
+                      className="w-8 h-8 rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center cursor-pointer transition-colors"
                     >
-                      <Video className="w-4 h-4" />
+                      <Video className="w-3.5 h-3.5" />
                     </button>
                   </>
                 )}
@@ -1553,14 +1831,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     }}
                     aria-label="Report conversation"
                     title="Report user or message"
-                    className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2B] hover:bg-rose-500/20 text-zinc-300 hover:text-rose-200 flex items-center justify-center cursor-pointer"
+                    className="w-8 h-8 rounded-full bg-[#1C1F2B] hover:bg-rose-500/20 text-zinc-300 hover:text-rose-200 flex items-center justify-center cursor-pointer transition-colors"
                   >
-                    <Flag className="w-4 h-4" />
+                    <Flag className="w-3.5 h-3.5" />
                   </button>
                 )}
 
                 {reportMenuOpen && onReportConversation && peerUid && (
-                  <div className="absolute right-0 top-14 z-30 w-64 rounded-2xl bg-[#161923] border border-white/15 p-3 shadow-2xl space-y-1.5">
+                  <div className="absolute right-0 top-11 z-30 w-64 rounded-2xl bg-[#161923] border border-white/15 p-3 shadow-2xl space-y-1.5">
                     <p className="text-xs font-bold text-white px-1 pb-1">
                       Report {peerProfile?.displayName || 'User'}
                     </p>
@@ -1602,12 +1880,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
             {/* Messages Scroll Area */}
             <div
               ref={messagesScrollRef}
-              className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-2.5 select-none"
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-4 py-3 space-y-1.5 select-none"
             >
               {visibleMessages.map((msg) => {
                 const isMine = msg.senderId === currentUser.uid;
                 const dragX = swipeOffsets[msg.id] || 0;
                 const isDeleted = Boolean(msg.deletedForEveryone);
+                const parsedCall = !isDeleted ? parseCallEvent(msg.callEvent) : null;
+                const iWasCaller = parsedCall
+                  ? (parsedCall.callerUid || msg.senderId) === currentUser.uid
+                  : isMine;
+                const alignRight = parsedCall ? iWasCaller : isMine;
                 const swipeProgress = Math.min(1, dragX / SWIPE_REPLY_THRESHOLD_PX);
 
                 return (
@@ -1623,7 +1906,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       setActionMessage(msg);
                     }}
                     className={`relative flex items-center group touch-pan-y ${
-                      isMine ? 'justify-end' : 'justify-start'
+                      alignRight ? 'justify-end' : 'justify-start'
                     }`}
                   >
                     {dragX > 4 && (
@@ -1646,70 +1929,214 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       }
                       className={`flex items-end gap-1.5 max-w-[82%] transition-transform ${
                         dragX > 0 ? 'duration-0' : 'duration-150'
-                      } ${isMine ? 'flex-row-reverse' : 'flex-row'}`}
+                      } ${alignRight ? 'flex-row-reverse' : 'flex-row'}`}
                     >
-                      <div
-                        className={`rounded-2xl px-3.5 py-2.5 space-y-1.5 select-text ${
-                          isDeleted
-                            ? 'bg-[#161923] border border-white/10 text-zinc-400 italic'
-                            : isMine
-                              ? 'bg-violet-600 text-white rounded-br-md'
-                              : 'bg-[#1A1D27] text-zinc-100 rounded-bl-md'
-                        }`}
-                      >
-                        {!isDeleted && msg.isForwarded && (
-                          <div
-                            className={`flex items-center gap-1 text-[10px] font-semibold italic ${
-                              isMine ? 'text-white/75' : 'text-zinc-400'
-                            }`}
-                          >
-                            <Forward className="w-3 h-3" />
-                            <span>Forwarded</span>
-                          </div>
-                        )}
+                      {parsedCall ? (
+                        (() => {
+                          const isCompleted = parsedCall.outcome === 'completed';
+                          const titleText = isCompleted
+                            ? `${iWasCaller ? 'Outgoing' : 'Incoming'} ${
+                                parsedCall.mode === 'video' ? 'video' : 'voice'
+                              } call`
+                            : parsedCall.outcome === 'missed'
+                              ? `${iWasCaller ? 'No answer' : 'Missed'} ${
+                                  parsedCall.mode === 'video' ? 'video' : 'voice'
+                                } call`
+                              : parsedCall.outcome === 'declined'
+                                ? `${parsedCall.mode === 'video' ? 'Video' : 'Voice'} call declined`
+                                : `${iWasCaller ? 'Canceled' : 'Missed'} ${
+                                    parsedCall.mode === 'video' ? 'video' : 'voice'
+                                  } call`;
+                          const subtitleText = isCompleted
+                            ? formatClock(parsedCall.durationSec)
+                            : 'Tap to call back';
+                          const CallDirectionIcon = !isCompleted
+                            ? PhoneMissed
+                            : iWasCaller
+                              ? PhoneOutgoing
+                              : PhoneIncoming;
 
-                        {!isDeleted && msg.replyPreview && (
-                          <div
-                            className={`px-2.5 py-1 rounded-xl border-l-2 text-[11px] leading-snug line-clamp-2 ${
-                              isMine
-                                ? 'bg-black/20 border-white/60 text-white/90'
-                                : 'bg-black/30 border-violet-400 text-zinc-300'
-                            }`}
-                          >
-                            {msg.replyPreview}
-                          </div>
-                        )}
+                          return (
+                            <div
+                              onClick={() => {
+                                if (peerProfile && !peerProfile.isStarter) {
+                                  onStartDirectCall(peerProfile, parsedCall.mode);
+                                }
+                              }}
+                              className={`min-w-[228px] rounded-2xl px-3.5 py-2.5 border flex items-center justify-between gap-3 select-none ${
+                                peerProfile && !peerProfile.isStarter
+                                  ? 'cursor-pointer hover:brightness-110 transition'
+                                  : ''
+                              } ${
+                                isCompleted
+                                  ? 'bg-[#15211D] border-emerald-500/30 text-white'
+                                  : 'bg-[#20161B] border-rose-500/30 text-white'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div
+                                  className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                                    isCompleted
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'bg-rose-500/20 text-rose-300'
+                                  }`}
+                                >
+                                  {parsedCall.mode === 'video' && isCompleted ? (
+                                    <Video className="w-4 h-4" />
+                                  ) : (
+                                    <CallDirectionIcon className="w-4 h-4" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-white truncate">
+                                    {titleText}
+                                  </p>
+                                  <p
+                                    className={`text-[11px] truncate ${
+                                      isCompleted ? 'text-emerald-200/80' : 'text-rose-200/80'
+                                    }`}
+                                  >
+                                    {subtitleText} · {formatMessageClock(msg.createdAt)}
+                                  </p>
+                                </div>
+                              </div>
+                              {peerProfile && !peerProfile.isStarter && (
+                                <span
+                                  className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                                    isCompleted
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'bg-white/10 text-zinc-200'
+                                  }`}
+                                >
+                                  {parsedCall.mode === 'video' ? (
+                                    <Video className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Phone className="w-3.5 h-3.5" />
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        (() => {
+                          const hasText = Boolean(msg.text && msg.text.trim().length > 0);
+                          const isAudio = Boolean(msg.mediaUrl && isAudioMediaUrl(msg.mediaUrl));
+                          const isImageOnly = Boolean(msg.mediaUrl && !isAudio && !hasText);
+                          const statusMeta = (
+                            <>
+                              {Boolean(msg.editedAt) && <span>Edited</span>}
+                              <span className="font-mono-tabular">
+                                {formatMessageClock(msg.createdAt)}
+                              </span>
+                              {isMine &&
+                                (msg.seenAt ? (
+                                  <CheckCheck
+                                    className="w-3.5 h-3.5 text-[#4ADE80] shrink-0"
+                                    aria-label="Seen"
+                                  />
+                                ) : msg.deliveredAt ? (
+                                  <CheckCheck
+                                    className="w-3.5 h-3.5 text-white/80 shrink-0"
+                                    aria-label="Delivered"
+                                  />
+                                ) : (
+                                  <Check
+                                    className="w-3.5 h-3.5 text-white/75 shrink-0"
+                                    aria-label="Sent"
+                                  />
+                                ))}
+                            </>
+                          );
 
-                        {isDeleted ? (
-                          <p className="text-xs leading-relaxed">This message was deleted</p>
-                        ) : (
-                          <>
-                            {msg.mediaUrl &&
-                              (isAudioMediaUrl(msg.mediaUrl) ? (
-                                <VoiceMessagePlayer src={msg.mediaUrl} isMine={isMine} />
+                          return (
+                            <div
+                              className={`rounded-[18px] select-text ${
+                                isImageOnly && !msg.isForwarded && !msg.replyPreview
+                                  ? 'p-1'
+                                  : 'px-3 py-1.5 space-y-1'
+                              } ${
+                                isDeleted
+                                  ? 'bg-[#161923] border border-white/10 text-zinc-400 italic px-3 py-1.5'
+                                  : isMine
+                                    ? 'bg-gradient-to-br from-violet-600 to-indigo-600 text-white rounded-br-[5px] shadow-sm'
+                                    : 'bg-[#191C26] border border-white/[0.06] text-zinc-100 rounded-bl-[5px]'
+                              }`}
+                            >
+                              {!isDeleted && msg.isForwarded && (
+                                <div
+                                  className={`flex items-center gap-1 text-[10px] font-semibold italic ${
+                                    isMine ? 'text-white/75' : 'text-zinc-400'
+                                  }`}
+                                >
+                                  <Forward className="w-3 h-3" />
+                                  <span>Forwarded</span>
+                                </div>
+                              )}
+
+                              {!isDeleted && msg.replyPreview && (
+                                <div
+                                  className={`px-2 py-0.5 rounded-lg border-l-2 text-[11px] leading-snug line-clamp-2 ${
+                                    isMine
+                                      ? 'bg-black/20 border-white/60 text-white/90'
+                                      : 'bg-black/30 border-violet-400 text-zinc-300'
+                                  }`}
+                                >
+                                  {msg.replyPreview}
+                                </div>
+                              )}
+
+                              {isDeleted ? (
+                                <p className="text-xs leading-snug">This message was deleted</p>
                               ) : (
-                                <img
-                                  src={msg.mediaUrl}
-                                  alt="Shared media"
-                                  referrerPolicy="no-referrer"
-                                  className="rounded-xl max-h-64 object-cover"
-                                />
-                              ))}
-                            {msg.text && (
-                              <p className="text-sm leading-relaxed break-words">{msg.text}</p>
-                            )}
-                            {Boolean(msg.editedAt) && (
-                              <p
-                                className={`text-[10px] text-right ${
-                                  isMine ? 'text-white/70' : 'text-zinc-400'
-                                }`}
-                              >
-                                Edited
-                              </p>
-                            )}
-                          </>
-                        )}
-                      </div>
+                                <>
+                                  {msg.mediaUrl &&
+                                    (isAudio ? (
+                                      <VoiceMessagePlayer src={msg.mediaUrl} isMine={isMine} />
+                                    ) : (
+                                      <div className="relative">
+                                        <img
+                                          src={msg.mediaUrl}
+                                          alt="Shared media"
+                                          referrerPolicy="no-referrer"
+                                          className="rounded-xl max-h-64 object-cover"
+                                        />
+                                        {isImageOnly && (
+                                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-sm inline-flex items-center gap-1 text-[10px] leading-none text-white whitespace-nowrap select-none">
+                                            {statusMeta}
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+
+                                  {hasText && (
+                                    <div className="text-[13.5px] leading-[1.35] break-words after:content-[''] after:block after:clear-both">
+                                      <span className="whitespace-pre-wrap">{msg.text}</span>
+                                      <span
+                                        className={`float-right ml-2.5 mt-[3px] inline-flex items-center gap-1 text-[10px] leading-none whitespace-nowrap select-none ${
+                                          isMine ? 'text-white/75' : 'text-zinc-400'
+                                        }`}
+                                      >
+                                        {statusMeta}
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  {isAudio && !hasText && (
+                                    <div
+                                      className={`flex items-center justify-end gap-1 -mt-0.5 text-[10px] leading-none whitespace-nowrap select-none ${
+                                        isMine ? 'text-white/75' : 'text-zinc-400'
+                                      }`}
+                                    >
+                                      {statusMeta}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          );
+                        })()
+                      )}
 
                       <button
                         type="button"
@@ -1726,6 +2153,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </div>
                 );
               })}
+
+              {isPeerTyping && (
+                <div className="flex items-center justify-start pt-0.5">
+                  <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-md bg-[#1A1D27] border border-white/[0.06] flex items-center gap-2">
+                    <span className="flex items-center gap-1">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-[#25D366] animate-bounce"
+                        style={{ animationDelay: '0ms' }}
+                      />
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-[#25D366] animate-bounce"
+                        style={{ animationDelay: '150ms' }}
+                      />
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-[#25D366] animate-bounce"
+                        style={{ animationDelay: '300ms' }}
+                      />
+                    </span>
+                    <span className="text-[11px] font-medium text-emerald-300">typing...</span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {statusNotice && (
@@ -2048,7 +2497,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         type="text"
                         maxLength={1000}
                         value={text}
-                        onChange={(e) => setText(e.target.value)}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setText(nextVal);
+                          if (!selectedConvo || !peerUid || editingMessage) return;
+                          if (nextVal.trim().length > 0) {
+                            const now = Date.now();
+                            if (
+                              typingActiveRef.current?.convoId !== selectedConvo.id ||
+                              now - lastTypingSentAtRef.current > 1500
+                            ) {
+                              lastTypingSentAtRef.current = now;
+                              typingActiveRef.current = {
+                                convoId: selectedConvo.id,
+                                peerUid,
+                              };
+                              onTypingChange?.(peerUid, selectedConvo.id, true);
+                            }
+                            if (typingIdleTimerRef.current) {
+                              clearTimeout(typingIdleTimerRef.current);
+                            }
+                            typingIdleTimerRef.current = setTimeout(() => {
+                              stopTypingSignal();
+                            }, 2200);
+                          } else {
+                            stopTypingSignal();
+                          }
+                        }}
+                        onBlur={() => stopTypingSignal()}
                         placeholder={editingMessage ? 'Edit message...' : 'Message...'}
                         className="flex-1 min-w-0 min-h-[44px] px-4 rounded-full bg-[#1A1D26] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
                       />
@@ -2132,20 +2608,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     <span>Reply</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = actionMessage;
-                      setActionMessage(null);
-                      setForwardingMessage(target);
-                    }}
-                    className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
-                  >
-                    <Forward className="w-4 h-4 text-emerald-300" />
-                    <span>Forward</span>
-                  </button>
+                  {!actionMessage.callEvent && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = actionMessage;
+                        setActionMessage(null);
+                        setForwardingMessage(target);
+                      }}
+                      className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
+                    >
+                      <Forward className="w-4 h-4 text-emerald-300" />
+                      <span>Forward</span>
+                    </button>
+                  )}
 
-                  {actionMessage.text && (
+                  {actionMessage.text && !actionMessage.callEvent && (
                     <button
                       type="button"
                       onClick={() => {
@@ -2164,6 +2642,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
                   {actionMessage.senderId === currentUser.uid &&
                     !actionMessage.mediaUrl &&
+                    !actionMessage.callEvent &&
                     isWithinOneHourWindow(actionMessage) && (
                       <button
                         type="button"
@@ -2306,7 +2785,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       {peerProfileOpen && peerProfile && (
         <FullProfileModal
           profile={peerProfile}
-          isOnline={onlineUids.includes(peerUid)}
+          isOnline={isPeerOnline}
+          lastSeenMs={peerLastSeenMs}
           onClose={() => setPeerProfileOpen(false)}
           onStartDirectCall={onStartDirectCall}
           onReportProfile={

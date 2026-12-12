@@ -74,6 +74,28 @@ export async function requestNativeDisplayMedia(): Promise<MediaStream> {
   if (typeof navigator.mediaDevices?.getDisplayMedia === 'function') {
     const attempts: DisplayMediaStreamOptions[] = [
       {
+        video: {
+          displaySurface: 'monitor',
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
+        },
+        audio: true,
+        surfaceSwitching: 'include',
+        monitorTypeSurfaces: 'include',
+        selfBrowserSurface: 'exclude',
+      } as DisplayMediaStreamOptions,
+      {
+        video: {
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
+        },
+        audio: true,
+        surfaceSwitching: 'include',
+        monitorTypeSurfaces: 'include',
+      } as DisplayMediaStreamOptions,
+      {
         video: { frameRate: { ideal: 30 } },
         audio: true,
       },
@@ -287,6 +309,12 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
     };
 
     video.onloadedmetadata = async () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        const maxDim = 1280;
+        const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+        canvas.width = Math.max(360, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(360, Math.round(video.videoHeight * scale));
+      }
       try {
         await video.play();
       } catch {
@@ -577,12 +605,12 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
                       ? 'Asking Screen Permission...'
                       : captureIssue === 'permission_denied'
                         ? 'Ask Screen Share Permission Again'
-                        : 'Share Device Screen'}
+                        : 'Share Whole Screen / Window / Tab'}
                   </p>
                   <p className="text-[11px] text-violet-100/85">
                     {captureIssue === 'permission_denied'
-                      ? 'Tap to prompt browser screen permission (or enable in site settings)'
-                      : 'Request browser permission to share your screen, window, or tab'}
+                      ? 'Tap to prompt browser screen permission (choose Entire Screen in picker)'
+                      : 'Choose Entire Screen, an app Window, or a browser Tab'}
                   </p>
                 </div>
               </button>

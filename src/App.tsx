@@ -4,8 +4,10 @@ import {
   addDoc,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -47,7 +49,11 @@ import {
   initAppBackGuard,
   pushOverlayHistory,
 } from './lib/callHistory';
-import { requestCallNotificationPermission } from './lib/callNotification';
+import {
+  requestCallNotificationPermission,
+  unlockCallRingAudio,
+} from './lib/callNotification';
+import { resolveLastSeenMs } from './lib/presence';
 import {
   checkUserIsAdmin,
   submitModerationReport,
@@ -123,6 +129,7 @@ function MainApp() {
     direction: 'outgoing' | 'incoming';
     status: 'ringing' | 'active';
   } | null>(null);
+  const [directCallPeerOnline, setDirectCallPeerOnline] = useState<boolean | undefined>(undefined);
   const [callMinimized, setCallMinimized] = useState(false);
   const [callBarHost, setCallBarHost] = useState<HTMLDivElement | null>(null);
 
@@ -135,6 +142,35 @@ function MainApp() {
   const directRtcHandlerRef = useRef<((sig: RtcSignalMessage) => void) | null>(null);
   const pendingDirectSignalsRef = useRef<RtcSignalMessage[]>([]);
   const joinedUrlRoomRef = useRef(false);
+  const deliverySyncInFlightRef = useRef<Set<string>>(new Set());
+  const callMetaRef = useRef<{
+    callId: string;
+    peerUid: string;
+    callerUid: string;
+    mode: 'video' | 'audio';
+    startedAt: number;
+    connectedAt: number | null;
+    ringTimer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const recordedCallIdsRef = useRef<Set<string>>(new Set());
+  const recordCallLogRef = useRef<
+    ((opts: {
+      callId: string;
+      peerUid: string;
+      callerUid: string;
+      mode: 'video' | 'audio';
+      outcome: 'completed' | 'declined' | 'missed' | 'canceled';
+      durationSec?: number;
+      isFallback?: boolean;
+    }) => Promise<void>) | null
+  >(null);
+
+  const clearCallRingTimer = () => {
+    if (callMetaRef.current?.ringTimer) {
+      clearTimeout(callMetaRef.current.ringTimer);
+      callMetaRef.current.ringTimer = null;
+    }
+  };
 
   const allKnownProfiles = useMemo(() => {
     const map = new Map<string, PublicProfile>();
@@ -200,6 +236,11 @@ function MainApp() {
     onStandaloneGameInvite: (invite) => {
       setStandaloneInviteBanner(invite);
     },
+    onCallPeerStatus: (callId, peerOnline) => {
+      if (callMetaRef.current?.callId === callId) {
+        setDirectCallPeerOnline(peerOnline);
+      }
+    },
     onCallInvite: (invite: IncomingCallInfo) => {
       const peer = allKnownRef.current.get(invite.fromUid) || {
         uid: invite.fromUid,
@@ -216,6 +257,17 @@ function MainApp() {
         isDiscoverable: true,
         isBoosted: false,
       };
+      clearCallRingTimer();
+      callMetaRef.current = {
+        callId: invite.callId,
+        peerUid: invite.fromUid,
+        callerUid: invite.fromUid,
+        mode: invite.mode,
+        startedAt: Date.now(),
+        connectedAt: null,
+        ringTimer: null,
+      };
+      setDirectCallPeerOnline(true);
       setCallMinimized(false);
       setDirectCall({
         callId: invite.callId,
@@ -226,11 +278,29 @@ function MainApp() {
       });
     },
     onCallAccepted: (_fromUid, callId) => {
+      if (callMetaRef.current?.callId === callId) {
+        clearCallRingTimer();
+        callMetaRef.current.connectedAt = Date.now();
+      }
       setDirectCall((prev) =>
         prev && prev.callId === callId ? { ...prev, status: 'active' } : prev
       );
     },
-    onCallDeclined: (_fromUid, callId) => {
+    onCallDeclined: (fromUid, callId) => {
+      clearCallRingTimer();
+      const meta = callMetaRef.current;
+      if (meta && meta.callId === callId) {
+        callMetaRef.current = null;
+        void recordCallLogRef.current?.({
+          callId,
+          peerUid: meta.peerUid || fromUid,
+          callerUid: meta.callerUid,
+          mode: meta.mode,
+          outcome: 'declined',
+          durationSec: 0,
+          isFallback: false,
+        });
+      }
       pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
         (s) => s.callId !== callId
       );
@@ -242,7 +312,32 @@ function MainApp() {
         return prev;
       });
     },
-    onCallEnded: (_fromUid, callId) => {
+    onCallEnded: (fromUid, callId, reason) => {
+      clearCallRingTimer();
+      const meta = callMetaRef.current;
+      if (meta && meta.callId === callId) {
+        callMetaRef.current = null;
+        const wasConnected = Boolean(meta.connectedAt);
+        const durationSec =
+          wasConnected && meta.connectedAt
+            ? Math.max(1, Math.floor((Date.now() - meta.connectedAt) / 1000))
+            : 0;
+        const outcome: 'completed' | 'missed' | 'canceled' = wasConnected
+          ? 'completed'
+          : reason === 'missed'
+            ? 'missed'
+            : 'canceled';
+        const isCaller = Boolean(auth.currentUser?.uid && meta.callerUid === auth.currentUser.uid);
+        void recordCallLogRef.current?.({
+          callId,
+          peerUid: meta.peerUid || fromUid,
+          callerUid: meta.callerUid,
+          mode: meta.mode,
+          outcome,
+          durationSec,
+          isFallback: !isCaller,
+        });
+      }
       pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
         (s) => s.callId !== callId
       );
@@ -420,10 +515,19 @@ function MainApp() {
       }
 
       try {
-        const [snap, adminFlag] = await Promise.all([
-          getDoc(doc(db, 'publicProfiles', user.uid)),
-          checkUserIsAdmin(user),
-        ]);
+        let snap;
+        try {
+          snap = await getDoc(doc(db, 'publicProfiles', user.uid));
+        } catch (firstErr) {
+          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          if (msg.includes('offline') || msg.includes('unavailable')) {
+            await new Promise((r) => setTimeout(r, 1500));
+            snap = await getDoc(doc(db, 'publicProfiles', user.uid));
+          } else {
+            throw firstErr;
+          }
+        }
+        const adminFlag = await checkUserIsAdmin(user);
         setIsAdmin(adminFlag);
         if (snap.exists()) {
           setProfile(snap.data() as PublicProfile);
@@ -548,6 +652,41 @@ function MainApp() {
             return bSec - aSec;
           });
         setConversations(list);
+
+        for (const c of list) {
+          if (!c.lastSenderId || c.lastSenderId === uid || c.lastMessageDeliveredAt) continue;
+          const updatedSec = (c.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
+          const syncKey = `${c.id}_${updatedSec}`;
+          if (deliverySyncInFlightRef.current.has(syncKey)) continue;
+          deliverySyncInFlightRef.current.add(syncKey);
+
+          void (async () => {
+            try {
+              await updateDoc(doc(db, 'conversations', c.id), {
+                lastMessageDeliveredAt: serverTimestamp(),
+              });
+              const msgSnap = await getDocs(
+                query(
+                  collection(db, 'conversations', c.id, 'messages'),
+                  where('participants', 'array-contains', uid)
+                )
+              );
+              const undelivered = msgSnap.docs.filter((d) => {
+                const m = d.data() as { senderId?: string; deliveredAt?: unknown };
+                return m.senderId !== uid && !m.deliveredAt;
+              });
+              if (undelivered.length > 0) {
+                const batch = writeBatch(db);
+                for (const d of undelivered.slice(0, 400)) {
+                  batch.update(d.ref, { deliveredAt: serverTimestamp() });
+                }
+                await batch.commit();
+              }
+            } catch {
+              deliverySyncInFlightRef.current.delete(syncKey);
+            }
+          })();
+        }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
     );
@@ -561,6 +700,40 @@ function MainApp() {
       unsubSentReactions();
       unsubFriendships();
       unsubConversations();
+    };
+  }, [firebaseUser?.uid, profile?.uid]);
+
+  // Sparse Firestore lastSeenAt persistence (login, periodic 3m, and pagehide)
+  useEffect(() => {
+    if (!firebaseUser || !profile) return;
+    const uid = firebaseUser.uid;
+    let lastWriteAt = 0;
+
+    const stampLastSeen = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastWriteAt < 45_000) return;
+      lastWriteAt = now;
+      void updateDoc(doc(db, 'publicProfiles', uid), {
+        lastSeenAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    };
+
+    stampLastSeen(true);
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        stampLastSeen(false);
+      }
+    }, 180_000);
+
+    const onPageHide = () => {
+      stampLastSeen(false);
+    };
+    window.addEventListener('pagehide', onPageHide);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('pagehide', onPageHide);
     };
   }, [firebaseUser?.uid, profile?.uid]);
 
@@ -590,6 +763,82 @@ function MainApp() {
     },
     [profile, conversations]
   );
+
+  const recordCallLog = useCallback(
+    async (opts: {
+      callId: string;
+      peerUid: string;
+      callerUid: string;
+      mode: 'video' | 'audio';
+      outcome: 'completed' | 'declined' | 'missed' | 'canceled';
+      durationSec?: number;
+      isFallback?: boolean;
+    }) => {
+      if (!profile || !opts.callId || !opts.peerUid) return;
+      if (recordedCallIdsRef.current.has(opts.callId)) return;
+      recordedCallIdsRef.current.add(opts.callId);
+
+      const safeDur = Math.max(0, Math.round(opts.durationSec || 0));
+      const kind = opts.mode === 'video' ? 'Video call' : 'Voice call';
+      const m = Math.floor(safeDur / 60);
+      const s = safeDur % 60;
+      const clock = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      const summaryText =
+        opts.outcome === 'completed'
+          ? `${kind} · ${clock}`
+          : opts.outcome === 'declined'
+            ? `Declined ${opts.mode === 'video' ? 'video' : 'voice'} call`
+            : opts.outcome === 'missed'
+              ? `Missed ${opts.mode === 'video' ? 'video' : 'voice'} call`
+              : `Canceled ${opts.mode === 'video' ? 'video' : 'voice'} call`;
+
+      const writeLog = async () => {
+        try {
+          const convId = await ensureConversation(opts.peerUid, summaryText);
+          if (!convId) return;
+          const msgRef = doc(db, 'conversations', convId, 'messages', `calllog_${opts.callId}`);
+          const existing = await getDoc(msgRef);
+          if (existing.exists()) return;
+
+          const callEvent = `${opts.mode}|${opts.outcome}|${safeDur}|${opts.callerUid}`.slice(
+            0,
+            160
+          );
+
+          await setDoc(msgRef, {
+            conversationId: convId,
+            participants: [profile.uid, opts.peerUid].sort(),
+            senderId: profile.uid,
+            text: summaryText,
+            mediaUrl: '',
+            callEvent,
+            createdAt: serverTimestamp(),
+          });
+
+          await updateDoc(doc(db, 'conversations', convId), {
+            lastMessage: summaryText,
+            lastSenderId: profile.uid,
+            updatedAt: serverTimestamp(),
+            lastMessageDeliveredAt: deleteField(),
+            lastMessageSeenAt: deleteField(),
+          });
+        } catch (err) {
+          recordedCallIdsRef.current.delete(opts.callId);
+          console.error('Failed to record call log', err);
+        }
+      };
+
+      if (opts.isFallback) {
+        setTimeout(() => {
+          void writeLog();
+        }, 1200);
+      } else {
+        await writeLog();
+      }
+    },
+    [profile, ensureConversation]
+  );
+  recordCallLogRef.current = recordCallLog;
 
   // Derived lists
   const swipedTargetIds = useMemo(
@@ -1055,10 +1304,44 @@ function MainApp() {
   };
 
   const handleStartDirectCall = (peer: PublicProfile, mode: 'video' | 'audio') => {
+    if (!profile) return;
+    clearCallRingTimer();
+    unlockCallRingAudio();
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     pushOverlayHistory('call', callId);
     void requestCallNotificationPermission();
+    setDirectCallPeerOnline(socket.onlineUids.includes(peer.uid));
     setCallMinimized(false);
+
+    const ringTimer = setTimeout(() => {
+      const meta = callMetaRef.current;
+      if (!meta || meta.callId !== callId || meta.connectedAt) return;
+      callMetaRef.current = null;
+      socket.sendCallEvent('call:end', peer.uid, callId, mode, { reason: 'missed' });
+      socket.clearCallChat();
+      setCallMinimized(false);
+      setDirectCall((prev) => (prev?.callId === callId ? null : prev));
+      void recordCallLog({
+        callId,
+        peerUid: peer.uid,
+        callerUid: profile.uid,
+        mode,
+        outcome: 'missed',
+        durationSec: 0,
+        isFallback: false,
+      });
+    }, 46500);
+
+    callMetaRef.current = {
+      callId,
+      peerUid: peer.uid,
+      callerUid: profile.uid,
+      mode,
+      startedAt: Date.now(),
+      connectedAt: null,
+      ringTimer,
+    };
+
     setDirectCall({
       callId,
       peer,
@@ -1066,7 +1349,10 @@ function MainApp() {
       direction: 'outgoing',
       status: 'ringing',
     });
-    socket.sendCallEvent('call:invite', peer.uid, callId, mode);
+    socket.sendCallEvent('call:invite', peer.uid, callId, mode, {
+      toName: peer.displayName,
+      toPhoto: peer.photoUrl,
+    });
   };
 
   if (!authReady) {
@@ -1181,12 +1467,13 @@ function MainApp() {
           />
         )}
 
-        {activeTab !== 'swipe' && !inMobileChatThread && (
+        {activeTab !== 'swipe' && activeTab !== 'chat' && !inMobileChatThread && (
           <SectionSearchBar
             profiles={[...firestoreProfiles, ...COMMUNITY_PROFILES]}
             liveRooms={socket.liveRooms}
             currentUid={profile.uid}
             onlineUids={socket.onlineUids}
+            lastSeenByUid={socket.lastSeenByUid}
             friendUids={friendUids}
             onAddFriend={handleSendFriendRequest}
             onJoinRoom={(room) => {
@@ -1226,6 +1513,8 @@ function MainApp() {
             friendsProfiles={friendsProfiles}
             allKnownProfiles={allKnownProfiles}
             onlineUids={socket.onlineUids}
+            lastSeenByUid={socket.lastSeenByUid}
+            typingByConvo={socket.typingByConvo}
             pendingReactions={pendingIncomingReactions}
             selectedConversationId={selectedConversationId}
             unreadConversationIds={unreadConversationIds}
@@ -1233,12 +1522,12 @@ function MainApp() {
               setSelectedConversationId(id);
               if (id) markConversationSeen(id);
             }}
+            onTypingChange={socket.sendTypingStatus}
             onGoToReactions={() => setActiveTab('reactions')}
             onBoostProfile={handleBoostProfile}
             onStartDirectCall={handleStartDirectCall}
             onOpenConversationWith={handleOpenChatWithFriend}
             onEnsureConversation={ensureConversation}
-            onOpenSearch={() => setSearchOpen(true)}
             onReportConversation={async (targetUid, conversationId, summary, reason) => {
               await submitModerationReport({
                 reporterUid: profile.uid,
@@ -1272,6 +1561,7 @@ function MainApp() {
             discoverableUsers={[...firestoreProfiles, ...COMMUNITY_PROFILES]}
             allKnownProfiles={allKnownProfiles}
             onlineUids={socket.onlineUids}
+            lastSeenByUid={socket.lastSeenByUid}
             onAcceptRequest={handleAcceptFriendship}
             onDeclineRequest={handleDeclineFriendship}
             onSendFriendRequest={handleSendFriendRequest}
@@ -1543,22 +1833,73 @@ function MainApp() {
           minimized={callMinimized}
           onMinimizedChange={setCallMinimized}
           callBarHost={callBarHost}
+          callChatMessages={
+            socket.callChatCallId === directCall.callId ? socket.callChat : []
+          }
+          callChatError={socket.callError}
+          onClearCallChatError={() => socket.setCallError(null)}
+          onSendCallChat={(text) => socket.sendCallChat(directCall.callId, text)}
+          socketConnected={socket.connected}
+          wsPingMs={socket.wsPingMs}
+          peerOnline={directCallPeerOnline}
           onAcceptIncoming={(invite) => {
+            clearCallRingTimer();
+            unlockCallRingAudio();
+            if (callMetaRef.current?.callId === invite.callId) {
+              callMetaRef.current.connectedAt = Date.now();
+            }
             socket.sendCallEvent('call:accept', invite.fromUid, invite.callId, invite.mode);
             setDirectCall((prev) => (prev ? { ...prev, status: 'active' } : null));
           }}
           onDeclineIncoming={(invite) => {
+            clearCallRingTimer();
+            const meta = callMetaRef.current;
+            callMetaRef.current = null;
             socket.sendCallEvent('call:decline', invite.fromUid, invite.callId);
+            socket.clearCallChat();
             setCallMinimized(false);
             setDirectCall(null);
+            void recordCallLog({
+              callId: invite.callId,
+              peerUid: invite.fromUid,
+              callerUid: meta?.callerUid || invite.fromUid,
+              mode: invite.mode,
+              outcome: 'declined',
+              durationSec: 0,
+              isFallback: true,
+            });
           }}
           onEndCall={() => {
+            clearCallRingTimer();
+            const meta = callMetaRef.current;
+            callMetaRef.current = null;
+            const callerUid =
+              meta?.callerUid ||
+              (directCall.direction === 'outgoing' ? profile.uid : directCall.peer.uid);
+            const wasConnected = Boolean(meta?.connectedAt || directCall.status === 'active');
+            const durationSec =
+              wasConnected && meta?.connectedAt
+                ? Math.max(1, Math.floor((Date.now() - meta.connectedAt) / 1000))
+                : 0;
+            const outcome: 'completed' | 'canceled' = wasConnected ? 'completed' : 'canceled';
+            const isCaller = callerUid === profile.uid;
+
             pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
               (s) => s.callId !== directCall.callId
             );
             socket.sendCallEvent('call:end', directCall.peer.uid, directCall.callId);
+            socket.clearCallChat();
             setCallMinimized(false);
             setDirectCall(null);
+            void recordCallLog({
+              callId: directCall.callId,
+              peerUid: directCall.peer.uid,
+              callerUid,
+              mode: directCall.mode,
+              outcome,
+              durationSec,
+              isFallback: !isCaller,
+            });
           }}
           onSendRtcSignal={socket.sendRtcSignal}
           registerDirectRtcHandler={(handler) => {
@@ -1628,6 +1969,7 @@ function MainApp() {
           liveRooms={socket.liveRooms}
           currentUid={profile.uid}
           onlineUids={socket.onlineUids}
+          lastSeenByUid={socket.lastSeenByUid}
           friendUids={friendUids}
           onClose={() => setSearchOpen(false)}
           onAddFriend={handleSendFriendRequest}
@@ -1649,6 +1991,11 @@ function MainApp() {
         <FullProfileModal
           profile={viewedSearchProfile}
           isOnline={socket.onlineUids.includes(viewedSearchProfile.uid)}
+          lastSeenMs={resolveLastSeenMs(
+            viewedSearchProfile.uid,
+            socket.lastSeenByUid,
+            viewedSearchProfile
+          )}
           onClose={() => setViewedSearchProfile(null)}
           onMessage={(p) => void handleOpenChatWithFriend(p)}
           onStartDirectCall={handleStartDirectCall}

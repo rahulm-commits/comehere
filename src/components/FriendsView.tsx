@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronsRight, MessageCircle, Plus, UserCheck, UserPlus, Users, X } from 'lucide-react';
+import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
 import { FriendshipRecord, PublicProfile } from '../types';
 
 interface FriendsViewProps {
@@ -10,6 +11,7 @@ interface FriendsViewProps {
   discoverableUsers: PublicProfile[];
   allKnownProfiles: Map<string, PublicProfile>;
   onlineUids: string[];
+  lastSeenByUid?: Record<string, number>;
   onAcceptRequest: (friendship: FriendshipRecord) => Promise<void>;
   onDeclineRequest: (friendship: FriendshipRecord) => Promise<void>;
   onSendFriendRequest: (target: PublicProfile) => Promise<void>;
@@ -25,6 +27,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
   discoverableUsers,
   allKnownProfiles,
   onlineUids,
+  lastSeenByUid,
   onAcceptRequest,
   onDeclineRequest,
   onSendFriendRequest,
@@ -33,6 +36,14 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 }) => {
   const [fastAddOpen, setFastAddOpen] = useState(false);
   const [addingUid, setAddingUid] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
 
   const connectedUids = new Set<string>([
     currentUser.uid,
@@ -211,6 +222,12 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               const friend = allKnownProfiles.get(otherUid);
               if (!friend) return null;
               const isOnline = onlineUids.includes(friend.uid);
+              const lastSeenLabel = !isOnline
+                ? formatCompactLastSeen(
+                    resolveLastSeenMs(friend.uid, lastSeenByUid, friend),
+                    nowMs
+                  )
+                : null;
 
               return (
                 <div
@@ -233,9 +250,23 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       <p className="text-sm font-bold text-white truncate">
                         {friend.displayName}
                       </p>
-                      <p className="text-xs text-zinc-400 truncate">
-                        @{friend.username} · {isOnline ? 'Online' : 'Offline'}
-                      </p>
+                      <div className="flex items-center gap-1.5 text-xs text-zinc-400 truncate">
+                        <span className="truncate">@{friend.username}</span>
+                        <span>·</span>
+                        {isOnline ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                            <span>Online</span>
+                          </span>
+                        ) : lastSeenLabel ? (
+                          <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                            <span>{lastSeenLabel}</span>
+                          </span>
+                        ) : (
+                          <span className="text-zinc-500 shrink-0">Offline</span>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -294,25 +325,54 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   </p>
                 </div>
               ) : (
-                fastAddCandidates.map((candidate) => (
+                fastAddCandidates.map((candidate) => {
+                  const candidateOnline = onlineUids.includes(candidate.uid);
+                  const candidateLastSeen = !candidateOnline
+                    ? formatCompactLastSeen(
+                        resolveLastSeenMs(candidate.uid, lastSeenByUid, candidate),
+                        nowMs
+                      )
+                    : null;
+                  return (
                   <div
                     key={candidate.uid}
                     className="p-3 rounded-2xl bg-[#191C26] flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <img
-                        src={candidate.photoUrl}
-                        alt={candidate.displayName}
-                        referrerPolicy="no-referrer"
-                        className="w-12 h-12 rounded-full object-cover shrink-0"
-                      />
+                      <div className="relative w-12 h-12 rounded-full overflow-hidden bg-[#242836] shrink-0">
+                        <img
+                          src={candidate.photoUrl}
+                          alt={candidate.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        {candidateOnline && (
+                          <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#191C26]" />
+                        )}
+                      </div>
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-white truncate">
                           {candidate.displayName}, {candidate.age}
                         </p>
-                        <p className="text-xs text-zinc-400 truncate">
-                          @{candidate.username} · {candidate.location || 'Online'}
-                        </p>
+                        <div className="flex items-center gap-1.5 text-xs text-zinc-400 truncate">
+                          <span className="truncate">
+                            @{candidate.username}
+                            {candidate.location ? ` · ${candidate.location}` : ''}
+                          </span>
+                          {candidateOnline ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              <span>Online</span>
+                            </span>
+                          ) : (
+                            candidateLastSeen && (
+                              <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                                <span>{candidateLastSeen}</span>
+                              </span>
+                            )
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -326,7 +386,8 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       <span>{addingUid === candidate.uid ? 'Sending' : 'Add'}</span>
                     </button>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

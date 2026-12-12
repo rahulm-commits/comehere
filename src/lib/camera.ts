@@ -29,12 +29,19 @@ export async function acquireCameraStreamForFacing(
   const tryConstraints = async (
     video: MediaTrackConstraints
   ): Promise<MediaStream | null> => {
-    try {
-      const s = await navigator.mediaDevices.getUserMedia({ video, audio: false });
-      return s.getVideoTracks().length > 0 ? s : null;
-    } catch {
-      return null;
+    const attempts: MediaTrackConstraints[] = [
+      { ...video, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      video,
+    ];
+    for (const candidate of attempts) {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: candidate, audio: false });
+        if (s.getVideoTracks().length > 0) return s;
+      } catch {
+        // try next fallback constraint
+      }
     }
+    return null;
   };
 
   // 1. Try exact facingMode while keeping existing preview uninterrupted

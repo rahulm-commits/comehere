@@ -32,6 +32,7 @@
         "interests": { "type": "array", "description": "Up to 8 interest tags" },
         "isDiscoverable": { "type": "boolean" },
         "isBoosted": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -92,13 +93,15 @@
         "lastMessage": { "type": "string", "maxLength": 500 },
         "lastSenderId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastMessageDeliveredAt": { "type": "string", "format": "date-time" },
+        "lastMessageSeenAt": { "type": "string", "format": "date-time" }
       },
       "required": ["participants", "lastMessage", "lastSenderId", "createdAt", "updatedAt"]
     },
     "Message": {
       "title": "Message",
-      "description": "Individual chat message inside a conversation with support for timed edits, delete for me/everyone, replies, and forwarding.",
+      "description": "Individual chat message inside a conversation with support for delivery/read receipts, timed edits, delete for me/everyone, replies, and forwarding.",
       "type": "object",
       "properties": {
         "conversationId": { "type": "string", "minLength": 1, "maxLength": 260 },
@@ -107,12 +110,15 @@
         "text": { "type": "string", "maxLength": 1000 },
         "mediaUrl": { "type": "string", "maxLength": 350000 },
         "createdAt": { "type": "string", "format": "date-time" },
+        "deliveredAt": { "type": "string", "format": "date-time" },
+        "seenAt": { "type": "string", "format": "date-time" },
         "editedAt": { "type": "string", "format": "date-time" },
         "deletedForEveryone": { "type": "boolean" },
         "deletedAt": { "type": "string", "format": "date-time" },
         "hiddenForUids": { "type": "array", "description": "Up to 2 UIDs that deleted this message for themselves" },
         "replyPreview": { "type": "string", "maxLength": 200 },
-        "isForwarded": { "type": "boolean" }
+        "isForwarded": { "type": "boolean" },
+        "callEvent": { "type": "string", "maxLength": 160 }
       },
       "required": ["conversationId", "participants", "senderId", "text", "mediaUrl", "createdAt"]
     },

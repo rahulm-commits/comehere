@@ -72,7 +72,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         )}
 
-        {activeTab !== 'swipe' && (
+        {activeTab !== 'swipe' && activeTab !== 'chat' && (
           <button
             type="button"
             onClick={onOpenSearch}

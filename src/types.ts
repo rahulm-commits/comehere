@@ -18,6 +18,7 @@ export interface PublicProfile {
   isDiscoverable: boolean;
   isBoosted: boolean;
   isStarter?: boolean;
+  lastSeenAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -73,6 +74,8 @@ export interface ConversationRecord {
   lastSenderId: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+  lastMessageDeliveredAt?: unknown;
+  lastMessageSeenAt?: unknown;
 }
 
 export interface MessageRecord {
@@ -83,12 +86,15 @@ export interface MessageRecord {
   text: string;
   mediaUrl: string;
   createdAt?: unknown;
+  deliveredAt?: unknown;
+  seenAt?: unknown;
   editedAt?: unknown;
   deletedForEveryone?: boolean;
   deletedAt?: unknown;
   hiddenForUids?: string[];
   replyPreview?: string;
   isForwarded?: boolean;
+  callEvent?: string;
 }
 
 export type LiveParticipantRole = 'stage' | 'watcher';
@@ -472,7 +478,15 @@ export interface AdminRoleDoc {
 
 export interface AdminFeedEvent {
   id: string;
-  kind: 'room_chat' | 'carrom_chat' | 'room_lifecycle' | 'carrom_lifecycle' | 'report' | 'moderation';
+  kind:
+    | 'room_chat'
+    | 'carrom_chat'
+    | 'call_chat'
+    | 'room_lifecycle'
+    | 'carrom_lifecycle'
+    | 'call_lifecycle'
+    | 'report'
+    | 'moderation';
   channelId: string;
   channelTitle: string;
   isPrivate?: boolean;
@@ -480,6 +494,21 @@ export interface AdminFeedEvent {
   displayName: string;
   text: string;
   createdAt: number;
+}
+
+export interface AdminDirectCallSnapshot {
+  callId: string;
+  callerUid: string;
+  callerName: string;
+  callerPhoto: string;
+  calleeUid: string;
+  calleeName: string;
+  calleePhoto: string;
+  mode: 'video' | 'audio';
+  status: 'ringing' | 'active';
+  startedAt: number;
+  acceptedAt: number | null;
+  chat: RoomChatMessage[];
 }
 
 export interface AdminLiveRoomSnapshot {
@@ -526,6 +555,7 @@ export interface AdminOverviewPayload {
   }>;
   liveRooms: AdminLiveRoomSnapshot[];
   carromMatches: AdminCarromTableSnapshot[];
+  activeCalls: AdminDirectCallSnapshot[];
   queueCount: number;
   feed: AdminFeedEvent[];
   bannedUids: Record<string, string>;

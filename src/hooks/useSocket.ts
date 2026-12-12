@@ -37,7 +37,8 @@ interface SocketCallbacks {
   onCallInvite?: (invite: IncomingCallInfo) => void;
   onCallAccepted?: (fromUid: string, callId: string) => void;
   onCallDeclined?: (fromUid: string, callId: string) => void;
-  onCallEnded?: (fromUid: string, callId: string) => void;
+  onCallEnded?: (fromUid: string, callId: string, reason?: string) => void;
+  onCallPeerStatus?: (callId: string, peerOnline: boolean) => void;
   onRoomEnded?: (roomId: string) => void;
 }
 
@@ -48,6 +49,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
 
   const [connected, setConnected] = useState(false);
   const [onlineUids, setOnlineUids] = useState<string[]>([]);
+  const [lastSeenByUid, setLastSeenByUid] = useState<Record<string, number>>({});
   const [liveRooms, setLiveRooms] = useState<LiveRoomInfo[]>([]);
   const [activeRoom, setActiveRoom] = useState<LiveRoomInfo | null>(null);
   const [roomChat, setRoomChat] = useState<RoomChatMessage[]>([]);
@@ -71,11 +73,23 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   const [carromError, setCarromError] = useState<string | null>(null);
   const [carromReactions, setCarromReactions] = useState<FloatingReaction[]>([]);
   const [carromPingMs, setCarromPingMs] = useState<number | null>(null);
+  const [wsPingMs, setWsPingMs] = useState<number | null>(null);
 
   // Standalone Plato Games (Solo / Bot / Invite — outside Live)
   const [standaloneGame, setStandaloneGame] = useState<StandaloneGameSessionInfo | null>(null);
   const [standaloneGameChat, setStandaloneGameChat] = useState<RoomChatMessage[]>([]);
   const [standaloneGameError, setStandaloneGameError] = useState<string | null>(null);
+
+  // Direct message typing status (conversationId -> senderUid)
+  const [typingByConvo, setTypingByConvo] = useState<Record<string, string>>({});
+  const typingTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  // Temporary in-call chat state (clears completely when call ends)
+  const [callChatState, setCallChatState] = useState<{
+    callId: string | null;
+    messages: RoomChatMessage[];
+  }>({ callId: null, messages: [] });
+  const [callError, setCallError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!profile) return;
@@ -107,12 +121,15 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           })
         );
         ws.send(JSON.stringify({ type: 'carrom:ping', t: Date.now() }));
+        ws.send(JSON.stringify({ type: 'ws:ping', t: Date.now() }));
         if (pingTimer) clearInterval(pingTimer);
         pingTimer = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'carrom:ping', t: Date.now() }));
+            const now = Date.now();
+            ws.send(JSON.stringify({ type: 'carrom:ping', t: now }));
+            ws.send(JSON.stringify({ type: 'ws:ping', t: now }));
           }
-        }, 6000);
+        }, 4500);
       };
 
       ws.onmessage = (event) => {
@@ -127,7 +144,14 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
         if (type === 'carrom:pong') {
           const sentAt = Number(data.t || 0);
           if (sentAt > 0) {
-            setCarromPingMs(Math.max(1, Math.min(999, Date.now() - sentAt)));
+            const rtt = Math.max(1, Math.min(999, Date.now() - sentAt));
+            setCarromPingMs(rtt);
+            setWsPingMs(rtt);
+          }
+        } else if (type === 'ws:pong') {
+          const sentAt = Number(data.t || 0);
+          if (sentAt > 0) {
+            setWsPingMs(Math.max(1, Math.min(999, Date.now() - sentAt)));
           }
         } else if (type === 'carrom:state') {
           setCarromError(null);
@@ -158,6 +182,9 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           }, 2300);
         } else if (type === 'presence:sync') {
           setOnlineUids(Array.isArray(data.onlineUids) ? (data.onlineUids as string[]) : []);
+          if (data.lastSeenByUid && typeof data.lastSeenByUid === 'object') {
+            setLastSeenByUid(data.lastSeenByUid as Record<string, number>);
+          }
         } else if (type === 'rooms:sync') {
           setLiveRooms(Array.isArray(data.rooms) ? (data.rooms as LiveRoomInfo[]) : []);
         } else if (type === 'room:joined') {
@@ -244,7 +271,40 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
             signalType: data.signalType as 'offer' | 'answer' | 'ice' | 'ready',
             payload: data.payload,
           });
+        } else if (type === 'chat:typing') {
+          const conversationId = String(data.conversationId || '');
+          const fromUid = String(data.fromUid || '');
+          const isTyping = Boolean(data.isTyping);
+          if (conversationId && fromUid) {
+            if (typingTimeoutsRef.current[conversationId]) {
+              clearTimeout(typingTimeoutsRef.current[conversationId]);
+              delete typingTimeoutsRef.current[conversationId];
+            }
+            if (isTyping) {
+              setTypingByConvo((prev) =>
+                prev[conversationId] === fromUid ? prev : { ...prev, [conversationId]: fromUid }
+              );
+              typingTimeoutsRef.current[conversationId] = setTimeout(() => {
+                setTypingByConvo((prev) => {
+                  if (!(conversationId in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[conversationId];
+                  return next;
+                });
+                delete typingTimeoutsRef.current[conversationId];
+              }, 3500);
+            } else {
+              setTypingByConvo((prev) => {
+                if (!(conversationId in prev)) return prev;
+                const next = { ...prev };
+                delete next[conversationId];
+                return next;
+              });
+            }
+          }
         } else if (type === 'call:invite') {
+          setCallChatState({ callId: String(data.callId || ''), messages: [] });
+          setCallError(null);
           callbacksRef.current.onCallInvite?.({
             callId: String(data.callId),
             fromUid: String(data.fromUid),
@@ -255,9 +315,38 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
         } else if (type === 'call:accept') {
           callbacksRef.current.onCallAccepted?.(String(data.fromUid), String(data.callId));
         } else if (type === 'call:decline') {
-          callbacksRef.current.onCallDeclined?.(String(data.fromUid), String(data.callId));
+          const cid = String(data.callId || '');
+          setCallChatState((prev) =>
+            prev.callId === cid ? { callId: null, messages: [] } : prev
+          );
+          setCallError(null);
+          callbacksRef.current.onCallDeclined?.(String(data.fromUid), cid);
         } else if (type === 'call:end') {
-          callbacksRef.current.onCallEnded?.(String(data.fromUid), String(data.callId));
+          const cid = String(data.callId || '');
+          const reason = data.reason ? String(data.reason) : undefined;
+          setCallChatState((prev) =>
+            prev.callId === cid ? { callId: null, messages: [] } : prev
+          );
+          setCallError(null);
+          callbacksRef.current.onCallEnded?.(String(data.fromUid), cid, reason);
+        } else if (type === 'call:peer-status') {
+          const cid = String(data.callId || '');
+          if (cid) {
+            callbacksRef.current.onCallPeerStatus?.(cid, Boolean(data.peerOnline));
+          }
+        } else if (type === 'call:chat') {
+          const cid = String(data.callId || '');
+          const msg = data.message as RoomChatMessage | undefined;
+          if (cid && msg) {
+            setCallError(null);
+            setCallChatState((prev) => {
+              const base = prev.callId === cid ? prev.messages : [];
+              if (base.some((m) => m.id === msg.id)) return prev;
+              return { callId: cid, messages: [...base.slice(-119), msg] };
+            });
+          }
+        } else if (type === 'call:error') {
+          setCallError(String(data.error || 'Could not send call message'));
         } else if (type === 'moderation:banned') {
           setActiveRoom(null);
           setRoomChat([]);
@@ -265,6 +354,8 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           setCarromMatch(null);
           setStandaloneGame(null);
           setStandaloneGameChat([]);
+          setCallChatState({ callId: null, messages: [] });
+          setCallError(null);
           setModerationBanNotice(String(data.reason || 'Your account has been suspended.'));
         } else if (type === 'pGame:joined') {
           setStandaloneGameError(null);
@@ -310,19 +401,43 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
       ws.onclose = () => {
         if (cancelled) return;
         setConnected(false);
+        setOnlineUids([]);
         if (pingTimer) clearInterval(pingTimer);
         reconnectTimer = setTimeout(connect, 1800);
       };
     };
 
+    const sendByeAndClose = () => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'auth:bye' }));
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const handlePageHide = () => {
+      sendByeAndClose();
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
     connect();
 
     return () => {
       cancelled = true;
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
       if (pingTimer) clearInterval(pingTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      Object.values(typingTimeoutsRef.current).forEach((t) => clearTimeout(t));
+      typingTimeoutsRef.current = {};
+      sendByeAndClose();
       wsRef.current?.close();
       wsRef.current = null;
+      setOnlineUids([]);
     };
   }, [profile?.uid, profile?.displayName, profile?.username, profile?.photoUrl]);
 
@@ -418,8 +533,50 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   );
 
   const sendCallEvent = useCallback(
-    (eventType: 'call:invite' | 'call:accept' | 'call:decline' | 'call:end', toUid: string, callId: string, mode?: 'video' | 'audio') => {
-      send({ type: eventType, toUid, callId, mode });
+    (
+      eventType: 'call:invite' | 'call:accept' | 'call:decline' | 'call:end',
+      toUid: string,
+      callId: string,
+      mode?: 'video' | 'audio',
+      peerMeta?: { toName?: string; toPhoto?: string; reason?: string }
+    ) => {
+      if (eventType === 'call:invite') {
+        setCallChatState({ callId, messages: [] });
+        setCallError(null);
+      } else if (eventType === 'call:decline' || eventType === 'call:end') {
+        setCallChatState((prev) =>
+          prev.callId === callId ? { callId: null, messages: [] } : prev
+        );
+        setCallError(null);
+      }
+      send({
+        type: eventType,
+        toUid,
+        callId,
+        mode,
+        ...(peerMeta?.toName ? { toName: peerMeta.toName } : {}),
+        ...(peerMeta?.toPhoto ? { toPhoto: peerMeta.toPhoto } : {}),
+        ...(peerMeta?.reason ? { reason: peerMeta.reason } : {}),
+      });
+    },
+    [send]
+  );
+
+  const sendCallChat = useCallback(
+    (callId: string, text: string) => {
+      send({ type: 'call:chat', callId, text });
+    },
+    [send]
+  );
+
+  const clearCallChat = useCallback(() => {
+    setCallChatState({ callId: null, messages: [] });
+    setCallError(null);
+  }, []);
+
+  const sendTypingStatus = useCallback(
+    (toUid: string, conversationId: string, isTyping: boolean) => {
+      send({ type: 'chat:typing', toUid, conversationId, isTyping });
     },
     [send]
   );
@@ -549,6 +706,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   return {
     connected,
     onlineUids,
+    lastSeenByUid,
     liveRooms,
     activeRoom,
     roomChat,
@@ -568,6 +726,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     setCarromError,
     carromReactions,
     carromPingMs,
+    wsPingMs,
     createRoom,
     joinRoom,
     pullUpWatcher,
@@ -590,6 +749,14 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     sendRoomReaction,
     sendRtcSignal,
     sendCallEvent,
+    callChat: callChatState.messages,
+    callChatCallId: callChatState.callId,
+    callError,
+    setCallError,
+    sendCallChat,
+    clearCallChat,
+    typingByConvo,
+    sendTypingStatus,
     startRoomGame,
     joinGameSeat,
     assignGamePlayer,

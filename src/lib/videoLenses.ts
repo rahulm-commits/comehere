@@ -2,6 +2,10 @@ export type LensId =
   | 'none'
   | 'elegance'
   | 'glow'
+  | 'warm'
+  | 'cool'
+  | 'vivid'
+  | 'soft'
   | 'noir'
   | 'cyber'
   | 'vhs'
@@ -20,12 +24,16 @@ export const LENS_OPTIONS: LensOption[] = [
   { id: 'none', label: 'Off', emoji: '🚫' },
   { id: 'elegance', label: 'Elegance', subtitle: 'by K Tanay', emoji: '💎' },
   { id: 'glow', label: 'Glow', emoji: '✨' },
+  { id: 'warm', label: 'Warm', emoji: '☀️' },
+  { id: 'cool', label: 'Cool', emoji: '❄️' },
+  { id: 'vivid', label: 'Vivid', emoji: '🎨' },
+  { id: 'soft', label: 'Soft', emoji: '🫧' },
+  { id: 'noir', label: 'Noir', emoji: '🎞️' },
   { id: 'shades', label: 'Shades', emoji: '🕶️' },
   { id: 'crown', label: 'Crown', emoji: '👑' },
   { id: 'hearts', label: 'Hearts', emoji: '💖' },
   { id: 'cyber', label: 'Cyber', emoji: '⚡' },
   { id: 'vhs', label: 'Retro', emoji: '📼' },
-  { id: 'noir', label: 'Noir', emoji: '🎞️' },
 ];
 
 export function getLensPreviewCssFilter(lens: LensId): string {
@@ -117,6 +125,14 @@ export function createLensPipeline(
       ctx.filter = 'brightness(1.1) contrast(1.04) saturate(1.14) sepia(0.06)';
     } else if (currentLens === 'glow') {
       ctx.filter = 'brightness(1.08) saturate(1.22) contrast(1.03)';
+    } else if (currentLens === 'warm') {
+      ctx.filter = 'sepia(0.16) saturate(1.24) brightness(1.05) contrast(1.04)';
+    } else if (currentLens === 'cool') {
+      ctx.filter = 'hue-rotate(-10deg) saturate(1.12) brightness(1.04) contrast(1.05)';
+    } else if (currentLens === 'vivid') {
+      ctx.filter = 'saturate(1.42) contrast(1.14) brightness(1.05)';
+    } else if (currentLens === 'soft') {
+      ctx.filter = 'brightness(1.1) contrast(0.95) saturate(1.08)';
     } else if (currentLens === 'noir') {
       ctx.filter = 'grayscale(1) contrast(1.32) brightness(1.04)';
     } else if (currentLens === 'cyber') {
@@ -183,6 +199,18 @@ export function createLensPipeline(
       const grad = ctx.createRadialGradient(w / 2, h / 2, w * 0.25, w / 2, h / 2, w * 0.78);
       grad.addColorStop(0, 'rgba(255, 215, 160, 0.06)');
       grad.addColorStop(1, 'rgba(255, 130, 175, 0.24)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    } else if (currentLens === 'warm') {
+      ctx.fillStyle = 'rgba(251, 146, 60, 0.08)';
+      ctx.fillRect(0, 0, w, h);
+    } else if (currentLens === 'cool') {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.09)';
+      ctx.fillRect(0, 0, w, h);
+    } else if (currentLens === 'soft') {
+      const grad = ctx.createRadialGradient(w / 2, h / 2, w * 0.2, w / 2, h / 2, w * 0.85);
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.05)');
+      grad.addColorStop(1, 'rgba(226, 232, 240, 0.14)');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
     } else if (currentLens === 'cyber') {
