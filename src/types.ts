@@ -82,6 +82,12 @@ export interface MessageRecord {
   text: string;
   mediaUrl: string;
   createdAt?: unknown;
+  editedAt?: unknown;
+  deletedForEveryone?: boolean;
+  deletedAt?: unknown;
+  hiddenForUids?: string[];
+  replyPreview?: string;
+  isForwarded?: boolean;
 }
 
 export type LiveParticipantRole = 'stage' | 'watcher';
@@ -198,6 +204,23 @@ export interface PlatoGameState {
   winnerName: string | null;
   lastEvent: string;
   data: Record<string, unknown>;
+}
+
+export interface StandaloneGameSessionInfo {
+  sessionId: string;
+  code: string;
+  hostUid: string;
+  game: PlatoGameState;
+  participants: RoomParticipant[];
+}
+
+export interface StandaloneGameInvite {
+  sessionId: string;
+  code: string;
+  gameId: PlatoGameId;
+  fromUid: string;
+  fromName: string;
+  fromPhoto: string;
 }
 
 // ==========================================

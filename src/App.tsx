@@ -24,6 +24,7 @@ import { FriendsView } from './components/FriendsView';
 import { LiveRoomModal } from './components/LiveRoomModal';
 import { LiveView } from './components/LiveView';
 import { getPlatoGameMeta } from './components/games/catalog';
+import { StandaloneGameModal } from './components/games/StandaloneGameModal';
 import { ProfileModal } from './components/ProfileModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReactionsView } from './components/ReactionsView';
@@ -64,6 +65,7 @@ import {
   ReactionRecord,
   RoomParticipant,
   RtcSignalMessage,
+  StandaloneGameInvite,
   SwipeRecord,
   TabId,
 } from './types';
@@ -97,6 +99,8 @@ function MainApp() {
   const [seenChatTimes, setSeenChatTimes] = useState<Record<string, number>>({});
   const [matchBanner, setMatchBanner] = useState<PublicProfile | null>(null);
   const [liveInviteBanner, setLiveInviteBanner] = useState<LiveRoomInvite | null>(null);
+  const [standaloneInviteBanner, setStandaloneInviteBanner] =
+    useState<StandaloneGameInvite | null>(null);
   const [roomToast, setRoomToast] = useState<string | null>(null);
   const [liveExpandNonce, setLiveExpandNonce] = useState(0);
   const [liveMinimized, setLiveMinimized] = useState(false);
@@ -184,6 +188,9 @@ function MainApp() {
     onRoomInvite: (invite) => {
       setLiveInviteBanner(invite);
     },
+    onStandaloneGameInvite: (invite) => {
+      setStandaloneInviteBanner(invite);
+    },
     onCallInvite: (invite: IncomingCallInfo) => {
       const peer = allKnownRef.current.get(invite.fromUid) || {
         uid: invite.fromUid,
@@ -240,18 +247,24 @@ function MainApp() {
     },
   });
 
-  // Auto-join ?live={roomId}&code={accessCode} invite link once connected
+  // Auto-join ?live={roomId}&code={accessCode} or ?game={sessionId}&code={code} invite link once connected
   useEffect(() => {
     if (!profile || !socket.connected || joinedUrlRoomRef.current) return;
     joinedUrlRoomRef.current = true;
     const params = new URLSearchParams(window.location.search);
     const liveId = params.get('live');
+    const gameId = params.get('game');
     const code = params.get('code') || undefined;
-    if (!liveId) return;
+    if (!liveId && !gameId) return;
 
-    socket.joinRoom(liveId, code);
+    if (liveId) {
+      socket.joinRoom(liveId, code);
+    } else if (gameId) {
+      socket.joinStandaloneGame({ sessionId: gameId, code });
+    }
     const url = new URL(window.location.href);
     url.searchParams.delete('live');
+    url.searchParams.delete('game');
     url.searchParams.delete('code');
     window.history.replaceState(window.history.state, '', url.toString());
     ensureAppBackTrap();
@@ -266,6 +279,7 @@ function MainApp() {
     callMinimized,
     activeRoom: socket.activeRoom,
     liveMinimized,
+    standaloneGame: socket.standaloneGame,
     adminOpen,
     profileOpen,
     coinsOpen,
@@ -280,6 +294,7 @@ function MainApp() {
     callMinimized,
     activeRoom: socket.activeRoom,
     liveMinimized,
+    standaloneGame: socket.standaloneGame,
     adminOpen,
     profileOpen,
     coinsOpen,
@@ -316,6 +331,8 @@ function MainApp() {
         setCallMinimized(true);
       } else if (st.activeRoom && !st.liveMinimized) {
         setLiveMinimized(true);
+      } else if (st.standaloneGame) {
+        socket.leaveStandaloneGame();
       } else if (st.adminOpen) {
         setAdminOpen(false);
       } else if (st.profileOpen) {
@@ -364,6 +381,16 @@ function MainApp() {
     }, 4000);
     return () => clearTimeout(timer);
   }, [socket.roomError]);
+
+  useEffect(() => {
+    if (!socket.standaloneGameError || socket.standaloneGame) return;
+    setRoomToast(socket.standaloneGameError);
+    const timer = setTimeout(() => {
+      setRoomToast(null);
+      socket.setStandaloneGameError(null);
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [socket.standaloneGameError, socket.standaloneGame]);
 
   // Auth State & Profile Boot
   useEffect(() => {
@@ -1157,6 +1184,7 @@ function MainApp() {
             onBoostProfile={handleBoostProfile}
             onStartDirectCall={handleStartDirectCall}
             onOpenConversationWith={handleOpenChatWithFriend}
+            onEnsureConversation={ensureConversation}
             onReportConversation={async (targetUid, conversationId, summary, reason) => {
               await submitModerationReport({
                 reporterUid: profile.uid,
@@ -1232,20 +1260,13 @@ function MainApp() {
                 socket.startRoomGame(gameId);
                 setLiveExpandNonce((n) => n + 1);
               } else {
-                pushOverlayHistory('live', 'pending_live');
-                const meta = getPlatoGameMeta(gameId);
-                socket.createRoom({
-                  title: `${meta.name} · Live`,
-                  mode: 'video',
-                  isBoosted: false,
-                  isPrivate: false,
-                  camOn: false,
-                  micOn: true,
-                  screenSharing: false,
-                  audioSharing: false,
-                  initialGame: gameId,
-                });
+                pushOverlayHistory('live', 'standalone_game');
+                socket.createStandaloneGame(gameId);
               }
+            }}
+            onJoinGameCode={(code) => {
+              pushOverlayHistory('live', 'standalone_game');
+              socket.joinStandaloneGame({ code });
             }}
           />
         )}
@@ -1299,11 +1320,80 @@ function MainApp() {
         </div>
       )}
 
+      {/* Standalone Plato Game Invite Toast */}
+      {standaloneInviteBanner && !socket.standaloneGame && (
+        <div className="fixed top-16 right-4 z-50 max-w-xs w-[90vw] bg-[#161924]/95 backdrop-blur-xl border border-violet-500/35 rounded-2xl p-3.5 shadow-2xl flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {standaloneInviteBanner.fromPhoto && (
+              <img
+                src={standaloneInviteBanner.fromPhoto}
+                alt={standaloneInviteBanner.fromName}
+                referrerPolicy="no-referrer"
+                className="w-10 h-10 rounded-full object-cover shrink-0"
+              />
+            )}
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-white truncate">
+                {standaloneInviteBanner.fromName} invited you to play
+              </p>
+              <p className="text-[11px] text-violet-300 truncate">
+                {getPlatoGameMeta(standaloneInviteBanner.gameId).name} · #{standaloneInviteBanner.code}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setStandaloneInviteBanner(null)}
+              className="min-h-[32px] px-2.5 rounded-full bg-[#222634] text-xs text-zinc-300 cursor-pointer"
+            >
+              Later
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const { sessionId, code } = standaloneInviteBanner;
+                pushOverlayHistory('live', sessionId);
+                setStandaloneInviteBanner(null);
+                socket.joinStandaloneGame({ sessionId, code });
+              }}
+              className="min-h-[32px] px-3 rounded-full bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs cursor-pointer"
+            >
+              Play
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Kicked / Room Notice Toast */}
       {roomToast && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#191C26]/95 border border-white/15 text-xs font-semibold text-white shadow-xl">
           {roomToast}
         </div>
+      )}
+
+      {/* Standalone Plato Game Modal (without going Live) */}
+      {socket.standaloneGame && (
+        <StandaloneGameModal
+          session={socket.standaloneGame}
+          currentUser={profile}
+          chatMessages={socket.standaloneGameChat}
+          friendsProfiles={friendsProfiles}
+          errorMessage={socket.standaloneGameError}
+          onClearError={() => socket.setStandaloneGameError(null)}
+          onInviteFriend={socket.inviteToStandaloneGame}
+          onSwitchGame={socket.switchStandaloneGame}
+          onJoinSeat={socket.joinStandaloneGameSeat}
+          onAssignPlayer={socket.assignStandaloneGamePlayer}
+          onRemovePlayer={socket.removeStandaloneGamePlayer}
+          onAddBot={socket.addStandaloneGameBot}
+          onSetMaxPlayers={socket.setStandaloneGameMaxPlayers}
+          onBeginGame={socket.beginStandaloneGame}
+          onAction={socket.sendStandaloneGameAction}
+          onResetGame={socket.resetStandaloneGame}
+          onSendChat={socket.sendStandaloneGameChat}
+          onLeave={socket.leaveStandaloneGame}
+        />
       )}
 
       {/* Active Live Room Overlay */}

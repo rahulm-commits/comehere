@@ -74,6 +74,17 @@ interface LiveRoom {
   botTimer?: ReturnType<typeof setTimeout> | null;
 }
 
+interface StandaloneGameSession {
+  id: string;
+  code: string;
+  hostUid: string;
+  createdAt: number;
+  participants: Map<string, RoomParticipant>;
+  chat: RoomChatMessage[];
+  game: PlatoGameState;
+  botTimer?: ReturnType<typeof setTimeout> | null;
+}
+
 interface ConnectedClient {
   ws: WebSocket;
   uid: string;
@@ -81,15 +92,31 @@ interface ConnectedClient {
   username: string;
   photoUrl: string;
   roomId: string | null;
+  standaloneGameId: string | null;
   mmr: number;
   strikerId: string;
   boardId: string;
   isAdmin: boolean;
 }
 
+const VALID_PLATO_GAMES: PlatoGameId[] = [
+  'carroms',
+  'ludo',
+  'ocho',
+  'chess',
+  'checkers',
+  'connect4',
+  'reversi',
+  'seabattle',
+  'dots',
+  'bankroll',
+  'wordguess',
+];
+
 const clients = new Map<WebSocket, ConnectedClient>();
 const userSockets = new Map<string, Set<WebSocket>>();
 const liveRooms = new Map<string, LiveRoom>();
+const standaloneGames = new Map<string, StandaloneGameSession>();
 const bannedUsers = new Map<string, string>();
 const mutedChatUsers = new Set<string>();
 const adminFeed: AdminFeedEvent[] = [];
@@ -340,6 +367,103 @@ function leaveCurrentRoom(client: ConnectedClient) {
   broadcastRoomsSync();
 }
 
+function generateStandaloneCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+function serializeStandaloneSessionForUid(session: StandaloneGameSession, uid: string) {
+  return {
+    sessionId: session.id,
+    code: session.code,
+    hostUid: session.hostUid,
+    game: serializeGameForUid(session.game, uid),
+    participants: Array.from(session.participants.values()),
+  };
+}
+
+function clearStandaloneBotTimer(session: StandaloneGameSession) {
+  if (session.botTimer) {
+    clearTimeout(session.botTimer);
+    session.botTimer = null;
+  }
+}
+
+function broadcastToStandaloneGame(session: StandaloneGameSession, payload: unknown) {
+  for (const uid of session.participants.keys()) {
+    sendToUser(uid, payload);
+  }
+}
+
+function broadcastStandaloneGame(session: StandaloneGameSession) {
+  for (const uid of session.participants.keys()) {
+    sendToUser(uid, {
+      type: 'pGame:state',
+      session: serializeStandaloneSessionForUid(session, uid),
+    });
+  }
+}
+
+function scheduleStandaloneBotMoveIfNeeded(session: StandaloneGameSession) {
+  clearStandaloneBotTimer(session);
+  if (session.game.status !== 'playing') return;
+  const activePlayer = session.game.players[session.game.turnIndex];
+  if (!activePlayer || !activePlayer.isBot) return;
+
+  const botDelayMs = session.game.gameId === 'carroms' ? 1350 : 700;
+  session.botTimer = setTimeout(() => {
+    session.botTimer = null;
+    if (standaloneGames.get(session.id) !== session) return;
+    if (session.game.status !== 'playing') return;
+    const current = session.game.players[session.game.turnIndex];
+    if (!current || current.uid !== activePlayer.uid) return;
+
+    const action = computeBotAction(session.game);
+    if (!action) return;
+    const changed = applyPlatoAction(session.game, current.uid, action);
+    if (changed) {
+      broadcastStandaloneGame(session);
+      scheduleStandaloneBotMoveIfNeeded(session);
+    }
+  }, botDelayMs);
+}
+
+function leaveCurrentStandaloneGame(client: ConnectedClient) {
+  if (!client.standaloneGameId) return;
+  const sessionId = client.standaloneGameId;
+  client.standaloneGameId = null;
+
+  const session = standaloneGames.get(sessionId);
+  if (!session) return;
+
+  const hasAnotherTab = Array.from(clients.values()).some(
+    (c) => c !== client && c.uid === client.uid && c.standaloneGameId === sessionId
+  );
+  if (hasAnotherTab) return;
+
+  session.participants.delete(client.uid);
+  if (session.participants.size === 0) {
+    clearStandaloneBotTimer(session);
+    standaloneGames.delete(sessionId);
+    return;
+  }
+
+  if (session.hostUid === client.uid) {
+    const nextHost = session.participants.values().next().value;
+    if (nextHost) {
+      session.hostUid = nextHost.uid;
+      session.game.hostUid = nextHost.uid;
+    }
+  }
+  removePlatoPlayer(session.game, client.uid);
+  broadcastStandaloneGame(session);
+  scheduleStandaloneBotMoveIfNeeded(session);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -574,6 +698,7 @@ async function startServer() {
       for (const c of clients.values()) {
         if (c.uid === targetUid) {
           leaveCurrentRoom(c);
+          leaveCurrentStandaloneGame(c);
           sendJson(c.ws, { type: 'moderation:banned', reason });
         }
       }
@@ -702,6 +827,7 @@ async function startServer() {
           username,
           photoUrl,
           roomId: existingClient?.roomId || null,
+          standaloneGameId: existingClient?.standaloneGameId || null,
           mmr,
           strikerId,
           boardId,
@@ -1669,6 +1795,354 @@ async function startServer() {
         return;
       }
 
+      // ==========================================
+      // Standalone Plato Games (Solo / Bot / Invite)
+      // ==========================================
+      if (type === 'pGame:create') {
+        const gameId = String(msg.gameId || '') as PlatoGameId;
+        if (!VALID_PLATO_GAMES.includes(gameId)) {
+          sendJson(ws, { type: 'pGame:error', error: 'Unknown game selected.' });
+          return;
+        }
+        leaveCurrentStandaloneGame(client);
+
+        const sessionId = `pg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        let code = generateStandaloneCode();
+        while (Array.from(standaloneGames.values()).some((s) => s.code === code)) {
+          code = generateStandaloneCode();
+        }
+
+        const participant: RoomParticipant = {
+          uid: client.uid,
+          displayName: client.displayName,
+          username: client.username,
+          photoUrl: client.photoUrl,
+          role: 'stage',
+          handRaised: false,
+          camOn: false,
+          micOn: false,
+          screenSharing: false,
+          audioSharing: false,
+          joinedAt: Date.now(),
+        };
+
+        const parsedMax = Number(msg.maxPlayers);
+        const maxPlayers =
+          Number.isInteger(parsedMax) && parsedMax >= 2 && parsedMax <= 8 ? parsedMax : undefined;
+
+        const game = createPlatoGame(
+          gameId,
+          {
+            roomId: sessionId,
+            hostUid: client.uid,
+            participants: [participant],
+          },
+          client.uid,
+          [client.uid],
+          maxPlayers
+        );
+
+        if (msg.vsBot) {
+          const seatsNeeded = Math.max(1, game.maxPlayers - game.players.length);
+          addPlatoBot(game, gameId === 'ocho' || gameId === 'ludo' || gameId === 'dots' || gameId === 'bankroll' ? Math.min(3, seatsNeeded) : seatsNeeded);
+          if (game.status === 'lobby') {
+            startPlatoLobbyGame(game);
+          }
+        }
+
+        const session: StandaloneGameSession = {
+          id: sessionId,
+          code,
+          hostUid: client.uid,
+          createdAt: Date.now(),
+          participants: new Map([[client.uid, participant]]),
+          chat: [],
+          game,
+          botTimer: null,
+        };
+        standaloneGames.set(sessionId, session);
+        client.standaloneGameId = sessionId;
+
+        sendJson(ws, {
+          type: 'pGame:joined',
+          session: serializeStandaloneSessionForUid(session, client.uid),
+          chat: session.chat,
+        });
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:join') {
+        const targetId = String(msg.sessionId || '').trim();
+        const targetCode = String(msg.code || '').trim().toUpperCase();
+        const session =
+          (targetId ? standaloneGames.get(targetId) : undefined) ||
+          (targetCode
+            ? Array.from(standaloneGames.values()).find((s) => s.code === targetCode)
+            : undefined);
+
+        if (!session) {
+          sendJson(ws, {
+            type: 'pGame:error',
+            error: 'Game table was not found or has already ended.',
+          });
+          return;
+        }
+
+        if (client.standaloneGameId && client.standaloneGameId !== session.id) {
+          leaveCurrentStandaloneGame(client);
+        }
+
+        const participant: RoomParticipant = {
+          uid: client.uid,
+          displayName: client.displayName,
+          username: client.username,
+          photoUrl: client.photoUrl,
+          role: 'stage',
+          handRaised: false,
+          camOn: false,
+          micOn: false,
+          screenSharing: false,
+          audioSharing: false,
+          joinedAt: Date.now(),
+        };
+        session.participants.set(client.uid, participant);
+        client.standaloneGameId = session.id;
+
+        if (!session.game.players.some((p) => p.uid === client.uid)) {
+          joinPlatoSeat(session.game, participant);
+        }
+
+        sendJson(ws, {
+          type: 'pGame:joined',
+          session: serializeStandaloneSessionForUid(session, client.uid),
+          chat: session.chat,
+        });
+        broadcastStandaloneGame(session);
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:invite') {
+        const toUid = String(msg.toUid || '').trim();
+        const sessionId = String(msg.sessionId || client.standaloneGameId || '');
+        const session = standaloneGames.get(sessionId);
+        if (!toUid || !session) return;
+
+        sendToUser(toUid, {
+          type: 'pGame:invite',
+          invite: {
+            sessionId: session.id,
+            code: session.code,
+            gameId: session.game.gameId,
+            fromUid: client.uid,
+            fromName: client.displayName,
+            fromPhoto: client.photoUrl,
+          },
+        });
+        return;
+      }
+
+      if (type === 'pGame:switch-game') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+        const gameId = String(msg.gameId || '') as PlatoGameId;
+        if (!VALID_PLATO_GAMES.includes(gameId)) return;
+
+        const parsedMax = Number(msg.maxPlayers);
+        const maxPlayers =
+          Number.isInteger(parsedMax) && parsedMax >= 2 && parsedMax <= 8 ? parsedMax : undefined;
+
+        clearStandaloneBotTimer(session);
+        session.game = createPlatoGame(
+          gameId,
+          {
+            roomId: session.id,
+            hostUid: session.hostUid,
+            participants: Array.from(session.participants.values()),
+          },
+          client.uid,
+          undefined,
+          maxPlayers
+        );
+        broadcastStandaloneGame(session);
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:join-seat') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        const participant = session?.participants.get(client.uid);
+        if (!session || !participant) return;
+
+        joinPlatoSeat(session.game, participant);
+        broadcastStandaloneGame(session);
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:assign-player') {
+        const sessionId = client.standaloneGameId;
+        const targetUid = String(msg.targetUid || '');
+        if (!sessionId || !targetUid) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session || session.hostUid !== client.uid) return;
+        const participant = session.participants.get(targetUid);
+        if (!participant) return;
+
+        if (assignPlatoPlayer(session.game, participant)) {
+          broadcastStandaloneGame(session);
+          scheduleStandaloneBotMoveIfNeeded(session);
+        }
+        return;
+      }
+
+      if (type === 'pGame:remove-player') {
+        const sessionId = client.standaloneGameId;
+        const targetUid = String(msg.targetUid || '');
+        if (!sessionId || !targetUid) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+        if (session.hostUid !== client.uid && targetUid !== client.uid) return;
+
+        if (removePlatoPlayer(session.game, targetUid)) {
+          broadcastStandaloneGame(session);
+          scheduleStandaloneBotMoveIfNeeded(session);
+        }
+        return;
+      }
+
+      if (type === 'pGame:add-bot') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+
+        const botCount =
+          msg.count === 'fill'
+            ? session.game.maxPlayers - session.game.players.length
+            : Math.max(1, Number(msg.count || 1));
+
+        clearStandaloneBotTimer(session);
+        addPlatoBot(session.game, botCount);
+        broadcastStandaloneGame(session);
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:set-max-players') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+        const isSeated = session.game.players.some((p) => p.uid === client.uid);
+        if (session.hostUid !== client.uid && !isSeated) return;
+
+        const nextMax = Number(msg.maxPlayers);
+        clearStandaloneBotTimer(session);
+        if (setPlatoMaxPlayers(session.game, nextMax)) {
+          broadcastStandaloneGame(session);
+        }
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:begin') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+        const isSeated = session.game.players.some((p) => p.uid === client.uid);
+        if (session.hostUid !== client.uid && !isSeated) return;
+
+        clearStandaloneBotTimer(session);
+        if (startPlatoLobbyGame(session.game)) {
+          broadcastStandaloneGame(session);
+          scheduleStandaloneBotMoveIfNeeded(session);
+        }
+        return;
+      }
+
+      if (type === 'pGame:action') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+        const action =
+          msg.action && typeof msg.action === 'object'
+            ? (msg.action as Record<string, unknown>)
+            : {};
+
+        if (applyPlatoAction(session.game, client.uid, action)) {
+          broadcastStandaloneGame(session);
+          scheduleStandaloneBotMoveIfNeeded(session);
+        }
+        return;
+      }
+
+      if (type === 'pGame:reset') {
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+
+        clearStandaloneBotTimer(session);
+        resetPlatoGame(session.game);
+        broadcastStandaloneGame(session);
+        scheduleStandaloneBotMoveIfNeeded(session);
+        return;
+      }
+
+      if (type === 'pGame:chat') {
+        if (mutedChatUsers.has(client.uid)) {
+          sendJson(ws, { type: 'pGame:error', error: 'Your chat has been muted by a moderator.' });
+          return;
+        }
+        const sessionId = client.standaloneGameId;
+        if (!sessionId) return;
+        const session = standaloneGames.get(sessionId);
+        if (!session) return;
+        const text = String(msg.text || '').trim().slice(0, 300);
+        if (!text) return;
+
+        const chatMsg: RoomChatMessage = {
+          id: `pgc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          uid: client.uid,
+          displayName: client.displayName,
+          photoUrl: client.photoUrl,
+          text,
+          createdAt: Date.now(),
+        };
+        session.chat.push(chatMsg);
+        if (session.chat.length > 100) session.chat.shift();
+
+        broadcastToStandaloneGame(session, {
+          type: 'pGame:chat',
+          sessionId: session.id,
+          message: chatMsg,
+        });
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'carrom_chat',
+          channelId: session.id,
+          channelTitle: `Game (${session.game.gameId}) #${session.code}`,
+          uid: client.uid,
+          displayName: client.displayName,
+          text,
+          createdAt: chatMsg.createdAt,
+        });
+        return;
+      }
+
+      if (type === 'pGame:leave') {
+        leaveCurrentStandaloneGame(client);
+        return;
+      }
+
       if (type === 'admin:subscribe') {
         const token = String(msg.idToken || '');
         void verifyFirebaseUserToken(token).then((decoded) => {
@@ -1692,6 +2166,7 @@ async function startServer() {
       const client = clients.get(ws);
       if (!client) return;
       leaveCurrentRoom(client);
+      leaveCurrentStandaloneGame(client);
       const socks = userSockets.get(client.uid);
       if (socks) {
         socks.delete(ws);

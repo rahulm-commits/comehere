@@ -32,6 +32,7 @@ interface LiveViewProps {
   }) => void;
   onJoinLive: (room: LiveRoomInfo) => void;
   onPlayPlatoGame: (gameId: PlatoGameId) => void;
+  onJoinGameCode?: (code: string) => void;
 }
 
 export const LiveView: React.FC<LiveViewProps> = ({
@@ -42,8 +43,11 @@ export const LiveView: React.FC<LiveViewProps> = ({
   onStartLive,
   onJoinLive,
   onPlayPlatoGame,
+  onJoinGameCode,
 }) => {
   const [goLiveOpen, setGoLiveOpen] = useState(false);
+  const [joinCodeOpen, setJoinCodeOpen] = useState(false);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
   const [roomTitle, setRoomTitle] = useState('');
   const [boostRoom, setBoostRoom] = useState(false);
   const [isPrivate, setIsPrivate] = useState(false);
@@ -190,17 +194,60 @@ export const LiveView: React.FC<LiveViewProps> = ({
         </div>
       )}
 
-      {/* Plato Live Games Arcade */}
+      {/* Plato Games Arcade */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Gamepad2 className="w-4 h-4 text-violet-300" />
-            <h2 className="font-display text-sm font-bold text-white">Plato Games · Play Live</h2>
+            <h2 className="font-display text-sm font-bold text-white">
+              Plato Games · Bot &amp; Friends
+            </h2>
           </div>
-          <span className="font-mono-tabular text-xs text-zinc-400">
-            {PLATO_GAMES_CATALOG.length} games
-          </span>
+          <div className="flex items-center gap-2">
+            {onJoinGameCode && (
+              <button
+                type="button"
+                onClick={() => setJoinCodeOpen((v) => !v)}
+                className="px-2.5 py-1 rounded-full bg-[#191D2A] hover:bg-[#23283A] border border-white/10 text-[11px] font-semibold text-violet-200 cursor-pointer"
+              >
+                {joinCodeOpen ? 'Close' : 'Join Code'}
+              </button>
+            )}
+            <span className="font-mono-tabular text-xs text-zinc-400">
+              {PLATO_GAMES_CATALOG.length} games
+            </span>
+          </div>
         </div>
+
+        {joinCodeOpen && onJoinGameCode && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = joinCodeInput.trim().toUpperCase();
+              if (!clean) return;
+              onJoinGameCode(clean);
+              setJoinCodeInput('');
+              setJoinCodeOpen(false);
+            }}
+            className="flex items-center gap-2 bg-[#141722] border border-white/10 rounded-2xl p-2"
+          >
+            <input
+              type="text"
+              maxLength={8}
+              value={joinCodeInput}
+              onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+              placeholder="Enter 6-character table code..."
+              className="flex-1 min-w-0 bg-transparent px-2.5 py-1.5 text-xs font-mono uppercase text-white placeholder:text-zinc-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!joinCodeInput.trim()}
+              className="px-3.5 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer shrink-0"
+            >
+              Join Table
+            </button>
+          </form>
+        )}
 
         <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-1">
           {PLATO_GAMES_CATALOG.map((game) => (

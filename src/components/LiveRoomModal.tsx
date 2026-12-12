@@ -13,6 +13,7 @@ import {
   Lock,
   LogOut,
   Maximize2,
+  MessageCircle,
   Mic,
   MicOff,
   Minimize2,
@@ -58,7 +59,9 @@ import {
 } from '../types';
 import {
   canUseNativeScreenShare,
+  classifyScreenShareError,
   requestNativeDisplayMedia,
+  ScreenCaptureIssue,
   StageShareModal,
 } from './StageShareModal';
 import { PlatoGamePickerModal, PlatoGameStage } from './games/PlatoGameStage';
@@ -266,7 +269,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   const [titleDraft, setTitleDraft] = useState(room.title);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [stageShareOpen, setStageShareOpen] = useState(false);
+  const [stageShareIssue, setStageShareIssue] = useState<ScreenCaptureIssue>(null);
   const [gamePickerOpen, setGamePickerOpen] = useState(false);
+  const [gameChatOpen, setGameChatOpen] = useState(false);
+  const [gameChatSeenCount, setGameChatSeenCount] = useState(chatMessages.length);
   const [chatInput, setChatInput] = useState('');
   const [expandedStage, setExpandedStage] = useState(false);
   const [selectedBubbleUid, setSelectedBubbleUid] = useState<string | null>(null);
@@ -311,7 +317,27 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   const prevRoleRef = useRef<'stage' | 'watcher'>(myRole);
   const floatingChatEndRef = useRef<HTMLDivElement | null>(null);
   const panelChatEndRef = useRef<HTMLDivElement | null>(null);
+  const gameChatEndRef = useRef<HTMLDivElement | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!roomGame) {
+      setGameChatOpen(false);
+      setGameChatSeenCount(chatMessages.length);
+    }
+  }, [roomGame, chatMessages.length]);
+
+  useEffect(() => {
+    if (gameChatOpen) {
+      setGameChatSeenCount(chatMessages.length);
+      gameChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [gameChatOpen, chatMessages.length]);
+
+  const gameChatUnreadCount =
+    roomGame && !gameChatOpen
+      ? Math.max(0, chatMessages.length - gameChatSeenCount)
+      : 0;
 
   useEffect(() => {
     if (expandNonce) {
@@ -325,6 +351,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     if (minimized) {
       setSettingsOpen(false);
       setGamePickerOpen(false);
+      setGameChatOpen(false);
     } else {
       adoptOverlayHistory('live', 'pending_live', room.id);
     }
@@ -1108,31 +1135,17 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
       return;
     }
     if (!canUseNativeScreenShare()) {
+      setStageShareIssue('unsupported');
       setStageShareOpen(true);
       return;
     }
     try {
       const displayStream = await requestNativeDisplayMedia();
+      setStageShareIssue(null);
       await attachScreenStream(displayStream);
     } catch (err) {
-      const name = (err as { name?: string })?.name;
-      let isEmbedded = false;
-      try {
-        isEmbedded = window.self !== window.top;
-      } catch {
-        isEmbedded = true;
-      }
-      if (
-        name === 'NotSupportedError' ||
-        name === 'TypeError' ||
-        name === 'OverconstrainedError' ||
-        name === 'InvalidStateError' ||
-        (isEmbedded && name === 'NotAllowedError')
-      ) {
-        setStageShareOpen(true);
-      } else {
-        setMediaNotice('Screen share cancelled.');
-      }
+      setStageShareIssue(classifyScreenShareError(err));
+      setStageShareOpen(true);
     }
   };
 
@@ -1661,6 +1674,8 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                 currentUid={currentUser.uid}
                 isHost={isHost}
                 roomParticipants={room.participants}
+                chatUnreadCount={gameChatUnreadCount}
+                onOpenChat={() => setGameChatOpen((v) => !v)}
                 onJoinSeat={onJoinGameSeat}
                 onAssignPlayer={onAssignGamePlayer}
                 onRemovePlayer={onRemoveGamePlayer}
@@ -1673,6 +1688,88 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                 onOpenPicker={() => setGamePickerOpen(true)}
               />
             </div>
+
+            {gameChatOpen && (
+              <div
+                data-plato-board
+                className="fixed inset-x-3 sm:inset-x-auto sm:right-4 bottom-20 z-50 sm:w-[360px] max-h-[54dvh] bg-[#10131C]/95 backdrop-blur-xl border border-white/15 rounded-3xl shadow-2xl flex flex-col overflow-hidden"
+              >
+                <div className="px-3.5 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <MessageCircle className="w-4 h-4 text-violet-300 shrink-0" />
+                    <span className="font-display text-xs font-bold text-white truncate">
+                      Live Chat
+                    </span>
+                    <span className="text-[10px] text-zinc-400">
+                      ({chatMessages.length})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGameChatOpen(false)}
+                    aria-label="Close live chat"
+                    className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-[140px] overflow-y-auto px-3 py-2.5 space-y-2">
+                  {chatMessages.length === 0 ? (
+                    <p className="text-center text-xs text-zinc-500 py-6">
+                      No messages in live yet. Say hi!
+                    </p>
+                  ) : (
+                    chatMessages.map((m) => {
+                      const isMine = m.uid === currentUser.uid;
+                      return (
+                        <div key={m.id} className="flex items-start gap-2 text-xs">
+                          <img
+                            src={m.photoUrl || currentUser.photoUrl}
+                            alt={m.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-6 h-6 rounded-full object-cover shrink-0 mt-0.5"
+                          />
+                          <div className="min-w-0 flex-1 bg-white/[0.05] rounded-2xl px-2.5 py-1.5">
+                            <span
+                              className={`font-bold mr-1.5 ${
+                                isMine ? 'text-violet-300' : 'text-zinc-200'
+                              }`}
+                            >
+                              {m.displayName}
+                            </span>
+                            <span className="text-zinc-100 break-words">{m.text}</span>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={gameChatEndRef} />
+                </div>
+
+                <form
+                  onSubmit={handleChatSubmit}
+                  className="p-2.5 border-t border-white/[0.08] flex items-center gap-2 shrink-0"
+                >
+                  <input
+                    type="text"
+                    maxLength={300}
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Message in live..."
+                    className="flex-1 min-w-0 min-h-[38px] px-3.5 rounded-full bg-[#191C26] border border-white/10 text-xs text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!chatInput.trim()}
+                    aria-label="Send live message"
+                    className="min-w-[38px] min-h-[38px] rounded-full bg-white text-zinc-950 disabled:opacity-40 flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -2615,6 +2712,31 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
             </button>
           )}
 
+          {isOnStage && (
+            <button
+              type="button"
+              onClick={() =>
+                screenSharing ? void stopScreenShare() : void startScreenShare()
+              }
+              aria-label={screenSharing ? 'Stop screen share' : 'Share screen'}
+              title={screenSharing ? 'Stop screen share' : 'Share screen'}
+              className={`min-w-[44px] min-h-[44px] px-3 rounded-full flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer shrink-0 ${
+                screenSharing
+                  ? 'bg-emerald-500 text-zinc-950'
+                  : 'bg-[#1D202C] hover:bg-[#272B3B] text-white'
+              }`}
+            >
+              {screenSharing ? (
+                <MonitorOff className="w-4 h-4" />
+              ) : (
+                <MonitorUp className="w-4 h-4" />
+              )}
+              <span className="hidden sm:inline">
+                {screenSharing ? 'Stop' : 'Share'}
+              </span>
+            </button>
+          )}
+
           {showSettingsButton && (
             <button
               type="button"
@@ -2677,9 +2799,11 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
       <StageShareModal
         open={stageShareOpen}
+        initialIssue={stageShareIssue}
         onClose={() => setStageShareOpen(false)}
         onStartStream={(result) => {
           setStageShareOpen(false);
+          setStageShareIssue(null);
           setSettingsOpen(false);
           void attachScreenStream(result.stream, `Streaming ${result.label} live.`, result.cleanup);
         }}

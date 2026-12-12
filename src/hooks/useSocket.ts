@@ -17,6 +17,8 @@ import {
   PublicProfile,
   RoomChatMessage,
   RtcSignalMessage,
+  StandaloneGameInvite,
+  StandaloneGameSessionInfo,
 } from '../types';
 
 interface SocketCallbacks {
@@ -30,6 +32,7 @@ interface SocketCallbacks {
   onKickedFromRoom?: (roomId: string, reason: string) => void;
   onRoomInvite?: (invite: LiveRoomInvite) => void;
   onCarromInvite?: (invite: CarromInvite) => void;
+  onStandaloneGameInvite?: (invite: StandaloneGameInvite) => void;
   onCallInvite?: (invite: IncomingCallInfo) => void;
   onCallAccepted?: (fromUid: string, callId: string) => void;
   onCallDeclined?: (fromUid: string, callId: string) => void;
@@ -67,6 +70,11 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   const [carromError, setCarromError] = useState<string | null>(null);
   const [carromReactions, setCarromReactions] = useState<FloatingReaction[]>([]);
   const [carromPingMs, setCarromPingMs] = useState<number | null>(null);
+
+  // Standalone Plato Games (Solo / Bot / Invite — outside Live)
+  const [standaloneGame, setStandaloneGame] = useState<StandaloneGameSessionInfo | null>(null);
+  const [standaloneGameChat, setStandaloneGameChat] = useState<RoomChatMessage[]>([]);
+  const [standaloneGameError, setStandaloneGameError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!profile) return;
@@ -249,7 +257,28 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           setRoomChat([]);
           setRoomGame(null);
           setCarromMatch(null);
+          setStandaloneGame(null);
+          setStandaloneGameChat([]);
           setModerationBanNotice(String(data.reason || 'Your account has been suspended.'));
+        } else if (type === 'pGame:joined') {
+          setStandaloneGameError(null);
+          setStandaloneGame((data.session as StandaloneGameSessionInfo | null) || null);
+          setStandaloneGameChat(Array.isArray(data.chat) ? (data.chat as RoomChatMessage[]) : []);
+        } else if (type === 'pGame:state') {
+          setStandaloneGame((data.session as StandaloneGameSessionInfo | null) || null);
+        } else if (type === 'pGame:chat') {
+          const msg = data.message as RoomChatMessage | undefined;
+          if (msg) {
+            setStandaloneGameChat((prev) => {
+              if (prev.some((m) => m.id === msg.id)) return prev;
+              return [...prev.slice(-99), msg];
+            });
+          }
+        } else if (type === 'pGame:invite') {
+          const inv = data.invite as StandaloneGameInvite | undefined;
+          if (inv) callbacksRef.current.onStandaloneGameInvite?.(inv);
+        } else if (type === 'pGame:error') {
+          setStandaloneGameError(String(data.error || 'Game session error'));
         } else if (type === 'moderation:unbanned') {
           setModerationBanNotice(null);
         } else if (type === 'admin:overview') {
@@ -385,6 +414,63 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   const resetRoomGame = useCallback(() => send({ type: 'game:reset' }), [send]);
   const closeRoomGame = useCallback(() => send({ type: 'game:close' }), [send]);
 
+  // Standalone Plato Games (without Live)
+  const createStandaloneGame = useCallback(
+    (gameId: PlatoGameId, opts?: { vsBot?: boolean; maxPlayers?: number }) => {
+      setStandaloneGameError(null);
+      send({ type: 'pGame:create', gameId, vsBot: opts?.vsBot, maxPlayers: opts?.maxPlayers });
+    },
+    [send]
+  );
+  const joinStandaloneGame = useCallback(
+    (opts: { sessionId?: string; code?: string }) => {
+      setStandaloneGameError(null);
+      send({ type: 'pGame:join', ...opts });
+    },
+    [send]
+  );
+  const inviteToStandaloneGame = useCallback(
+    (toUid: string, sessionId?: string) => send({ type: 'pGame:invite', toUid, sessionId }),
+    [send]
+  );
+  const switchStandaloneGame = useCallback(
+    (gameId: PlatoGameId, maxPlayers?: number) => send({ type: 'pGame:switch-game', gameId, maxPlayers }),
+    [send]
+  );
+  const joinStandaloneGameSeat = useCallback(() => send({ type: 'pGame:join-seat' }), [send]);
+  const assignStandaloneGamePlayer = useCallback(
+    (targetUid: string) => send({ type: 'pGame:assign-player', targetUid }),
+    [send]
+  );
+  const removeStandaloneGamePlayer = useCallback(
+    (targetUid: string) => send({ type: 'pGame:remove-player', targetUid }),
+    [send]
+  );
+  const addStandaloneGameBot = useCallback(
+    (count?: number | 'fill') => send({ type: 'pGame:add-bot', count }),
+    [send]
+  );
+  const setStandaloneGameMaxPlayers = useCallback(
+    (maxPlayers: number) => send({ type: 'pGame:set-max-players', maxPlayers }),
+    [send]
+  );
+  const beginStandaloneGame = useCallback(() => send({ type: 'pGame:begin' }), [send]);
+  const sendStandaloneGameAction = useCallback(
+    (action: Record<string, unknown>) => send({ type: 'pGame:action', action }),
+    [send]
+  );
+  const resetStandaloneGame = useCallback(() => send({ type: 'pGame:reset' }), [send]);
+  const sendStandaloneGameChat = useCallback(
+    (text: string) => send({ type: 'pGame:chat', text }),
+    [send]
+  );
+  const leaveStandaloneGame = useCallback(() => {
+    send({ type: 'pGame:leave' });
+    setStandaloneGame(null);
+    setStandaloneGameChat([]);
+    setStandaloneGameError(null);
+  }, [send]);
+
   // Carrom Arena actions
   const syncCarromProfile = useCallback(
     (opts: { mmr: number; strikerId: string; boardId: string }) => send({ type: 'carrom:sync-profile', ...opts }),
@@ -508,5 +594,23 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     refreshCarromTables,
     subscribeAdmin,
     unsubscribeAdmin,
+    standaloneGame,
+    standaloneGameChat,
+    standaloneGameError,
+    setStandaloneGameError,
+    createStandaloneGame,
+    joinStandaloneGame,
+    inviteToStandaloneGame,
+    switchStandaloneGame,
+    joinStandaloneGameSeat,
+    assignStandaloneGamePlayer,
+    removeStandaloneGamePlayer,
+    addStandaloneGameBot,
+    setStandaloneGameMaxPlayers,
+    beginStandaloneGame,
+    sendStandaloneGameAction,
+    resetStandaloneGame,
+    sendStandaloneGameChat,
+    leaveStandaloneGame,
   };
 }

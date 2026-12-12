@@ -97,7 +97,7 @@
     },
     "Message": {
       "title": "Message",
-      "description": "Individual chat message inside a conversation.",
+      "description": "Individual chat message inside a conversation with support for timed edits, delete for me/everyone, replies, and forwarding.",
       "type": "object",
       "properties": {
         "conversationId": { "type": "string", "minLength": 1, "maxLength": 260 },
@@ -105,7 +105,13 @@
         "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "text": { "type": "string", "maxLength": 1000 },
         "mediaUrl": { "type": "string", "maxLength": 350000 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "editedAt": { "type": "string", "format": "date-time" },
+        "deletedForEveryone": { "type": "boolean" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "hiddenForUids": { "type": "array", "description": "Up to 2 UIDs that deleted this message for themselves" },
+        "replyPreview": { "type": "string", "maxLength": 200 },
+        "isForwarded": { "type": "boolean" }
       },
       "required": ["conversationId", "participants", "senderId", "text", "mediaUrl", "createdAt"]
     },

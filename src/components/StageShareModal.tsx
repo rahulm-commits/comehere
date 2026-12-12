@@ -1,20 +1,50 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Download,
   Eraser,
+  ExternalLink,
   Film,
   Image as ImageIcon,
   MonitorUp,
   PenTool,
+  Smartphone,
   Type,
   X,
 } from 'lucide-react';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 export interface StageShareResult {
   stream: MediaStream;
   label: string;
   cleanup: () => void;
+}
+
+export type ScreenCaptureIssue =
+  | 'unsupported'
+  | 'permission_denied'
+  | 'embedded_blocked'
+  | 'gesture_required'
+  | null;
+
+export function isEmbeddedContext(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function isInAppWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent.toLowerCase();
+  return /fbav|fban|instagram|line\/|whatsapp|micromessenger|tiktok|snapchat|; wv\)|\bwv\b/.test(
+    ua
+  );
 }
 
 export function canUseNativeScreenShare(): boolean {
@@ -26,16 +56,26 @@ export function canUseNativeScreenShare(): boolean {
   return typeof legacyNav.getDisplayMedia === 'function';
 }
 
+export function classifyScreenShareError(err: unknown): Exclude<ScreenCaptureIssue, null> {
+  const name = (err as { name?: string })?.name;
+  if (name === 'SecurityError' || (isEmbeddedContext() && name === 'NotAllowedError')) {
+    return 'embedded_blocked';
+  }
+  if (name === 'NotAllowedError' || name === 'AbortError') {
+    return 'permission_denied';
+  }
+  if (name === 'InvalidStateError') {
+    return 'gesture_required';
+  }
+  return 'unsupported';
+}
+
 export async function requestNativeDisplayMedia(): Promise<MediaStream> {
   if (typeof navigator.mediaDevices?.getDisplayMedia === 'function') {
     const attempts: DisplayMediaStreamOptions[] = [
       {
         video: { frameRate: { ideal: 30 } },
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
+        audio: true,
       },
       { video: true, audio: true },
       { video: true },
@@ -48,7 +88,12 @@ export async function requestNativeDisplayMedia(): Promise<MediaStream> {
       } catch (err) {
         lastErr = err;
         const name = (err as { name?: string })?.name;
-        if (name === 'NotAllowedError' || name === 'AbortError') {
+        if (
+          name === 'NotAllowedError' ||
+          name === 'AbortError' ||
+          name === 'SecurityError' ||
+          name === 'InvalidStateError'
+        ) {
           throw err;
         }
       }
@@ -64,7 +109,14 @@ export async function requestNativeDisplayMedia(): Promise<MediaStream> {
       return await legacyNav.getDisplayMedia({ video: true, audio: true });
     } catch (err) {
       const name = (err as { name?: string })?.name;
-      if (name === 'NotAllowedError' || name === 'AbortError') throw err;
+      if (
+        name === 'NotAllowedError' ||
+        name === 'AbortError' ||
+        name === 'SecurityError' ||
+        name === 'InvalidStateError'
+      ) {
+        throw err;
+      }
       return await legacyNav.getDisplayMedia({ video: true });
     }
   }
@@ -73,6 +125,7 @@ export async function requestNativeDisplayMedia(): Promise<MediaStream> {
 
 interface StageShareModalProps {
   open: boolean;
+  initialIssue?: ScreenCaptureIssue;
   onClose: () => void;
   onStartStream: (result: StageShareResult) => void;
 }
@@ -81,12 +134,17 @@ const INK_COLORS = ['#FFFFFF', '#F43F5E', '#38BDF8', '#FACC15', '#34D399'];
 
 export const StageShareModal: React.FC<StageShareModalProps> = ({
   open,
+  initialIssue = null,
   onClose,
   onStartStream,
 }) => {
   const [tab, setTab] = useState<'menu' | 'board' | 'slides' | 'note'>('menu');
   const [inkColor, setInkColor] = useState('#FFFFFF');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [captureIssue, setCaptureIssue] = useState<ScreenCaptureIssue>(initialIssue);
+  const [requestingCapture, setRequestingCapture] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [downloadedLauncher, setDownloadedLauncher] = useState(false);
   const [noteTitle, setNoteTitle] = useState('');
   const [noteBody, setNoteBody] = useState('');
   const [slideImages, setSlideImages] = useState<{ url: string; name: string }[]>([]);
@@ -96,15 +154,22 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
 
+  const { isInstallable, isInstalled, isIOS, isEmbedded, install, downloadShortcut } =
+    usePWAInstall();
   const nativeSupported = canUseNativeScreenShare();
+  const inAppBrowser = isInAppWebView();
 
   useEffect(() => {
     if (!open) {
       setTab('menu');
       setErrorMsg(null);
+      setRequestingCapture(false);
+      setCopiedLink(false);
+      setDownloadedLauncher(false);
       return;
     }
-  }, [open]);
+    setCaptureIssue(initialIssue ?? (nativeSupported ? null : 'unsupported'));
+  }, [open, initialIssue, nativeSupported]);
 
   useEffect(() => {
     if (!open || tab !== 'board') return;
@@ -118,6 +183,8 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
 
   if (!open) return null;
 
+  const currentHref = typeof window !== 'undefined' ? window.location.href : '/';
+
   const getBoardCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = boardCanvasRef.current!;
     const rect = canvas.getBoundingClientRect();
@@ -128,7 +195,9 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
   };
 
   const handleNativeCapture = async () => {
+    if (requestingCapture) return;
     setErrorMsg(null);
+    setRequestingCapture(true);
     try {
       const stream = await requestNativeDisplayMedia();
       onStartStream({
@@ -140,13 +209,44 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
       });
       onClose();
     } catch (err) {
-      const name = (err as { name?: string })?.name;
-      if (name === 'NotAllowedError' || name === 'AbortError') {
-        setErrorMsg('Screen share permission was cancelled. Tap again or pick media below.');
+      const issue = classifyScreenShareError(err);
+      setCaptureIssue(issue);
+      if (issue === 'permission_denied') {
+        setErrorMsg(
+          'Screen share permission was declined or blocked. Tap again to allow, or check your browser site permissions.'
+        );
+      } else if (issue === 'embedded_blocked') {
+        setErrorMsg(
+          'This embedded or in-app browser blocked screen sharing. Open Knect in your main browser or install the app below.'
+        );
       } else {
-        setErrorMsg('Direct screen capture could not start here. Choose a recording, slide, or whiteboard below.');
+        setErrorMsg(
+          'Live screen capture is unavailable in this browser view. Open in Chrome/Edge, install Knect, or share media below.'
+        );
       }
+    } finally {
+      setRequestingCapture(false);
     }
+  };
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(currentHref);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      setErrorMsg('Could not copy link automatically. Copy the page address from your browser.');
+    }
+  };
+
+  const handleInstallOrDownload = async () => {
+    if (isInstallable) {
+      const accepted = await install();
+      if (accepted) return;
+    }
+    downloadShortcut();
+    setDownloadedLauncher(true);
+    setTimeout(() => setDownloadedLauncher(false), 3000);
   };
 
   const handleVideoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -427,9 +527,12 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
     onClose();
   };
 
+  const showBrowserAppCard =
+    captureIssue !== null || !nativeSupported || inAppBrowser || isEmbedded;
+
   return (
     <div className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full sm:max-w-md bg-[#131620] border border-white/15 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl">
+      <div className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-[#131620] border border-white/15 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-2xl bg-violet-600/25 text-violet-300 flex items-center justify-center">
@@ -463,17 +566,104 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
             {nativeSupported && (
               <button
                 type="button"
+                disabled={requestingCapture}
                 onClick={() => void handleNativeCapture()}
-                className="w-full min-h-[54px] px-4 rounded-2xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm flex items-center gap-3 cursor-pointer"
+                className="w-full min-h-[54px] px-4 rounded-2xl bg-violet-600 hover:bg-violet-500 disabled:opacity-70 text-white font-semibold text-sm flex items-center gap-3 cursor-pointer"
               >
                 <MonitorUp className="w-5 h-5 shrink-0" />
                 <div className="min-w-0 text-left">
-                  <p className="font-display font-bold leading-tight">Share Device Screen</p>
+                  <p className="font-display font-bold leading-tight">
+                    {requestingCapture
+                      ? 'Asking Screen Permission...'
+                      : captureIssue === 'permission_denied'
+                        ? 'Ask Screen Share Permission Again'
+                        : 'Share Device Screen'}
+                  </p>
                   <p className="text-[11px] text-violet-100/85">
-                    Share your full screen, window, or tab live
+                    {captureIssue === 'permission_denied'
+                      ? 'Tap to prompt browser screen permission (or enable in site settings)'
+                      : 'Request browser permission to share your screen, window, or tab'}
                   </p>
                 </div>
               </button>
+            )}
+
+            {showBrowserAppCard && (
+              <div className="rounded-2xl bg-[#181C29] border border-amber-400/25 p-3.5 space-y-2.5">
+                <div className="space-y-1">
+                  <p className="text-xs font-bold text-amber-200">
+                    {!nativeSupported
+                      ? isInstalled && isIOS
+                        ? 'iPhone / iPad Screen Capture Limit'
+                        : inAppBrowser || isEmbedded
+                          ? 'In-App Browser Blocked Screen Share'
+                          : 'Browser Screen Share Not Available Here'
+                      : captureIssue === 'embedded_blocked'
+                        ? 'Embedded Window Blocked Screen Share'
+                        : captureIssue === 'permission_denied'
+                          ? 'Screen Share Permission Blocked or Dismissed'
+                          : 'Use Installed App or Full Browser for Screen Share'}
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-zinc-300">
+                    {isInstalled && !nativeSupported && isIOS
+                      ? 'iOS Safari web apps restrict live OS screen broadcast. You can share a screen recording video, screenshots, or whiteboard right below.'
+                      : !nativeSupported || inAppBrowser || isEmbedded
+                        ? isIOS
+                          ? 'Open Knect directly in Safari or Chrome, or share a screen recording, screenshots, or whiteboard below.'
+                          : 'In-app browsers often block live screen capture. Open Knect in Chrome/Edge or install the Knect App for full screen sharing, or share media below.'
+                        : 'Allow screen recording/capture in your browser site settings, or install the Knect App for standalone full-screen sharing.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isInstalled && isInstallable && (
+                    <button
+                      type="button"
+                      onClick={() => void handleInstallOrDownload()}
+                      className="min-h-[38px] px-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Smartphone className="w-3.5 h-3.5" />
+                      <span>Install Knect App</span>
+                    </button>
+                  )}
+
+                  {!isInstalled && !isInstallable && !isIOS && (
+                    <button
+                      type="button"
+                      onClick={() => void handleInstallOrDownload()}
+                      className="min-h-[38px] px-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{downloadedLauncher ? 'App File Saved' : 'Download Knect App'}</span>
+                    </button>
+                  )}
+
+                  {(isEmbedded || inAppBrowser || !nativeSupported) && (
+                    <a
+                      href={currentHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[38px] px-3 rounded-xl bg-[#24293B] hover:bg-[#2E344B] border border-white/10 text-zinc-100 text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-sky-300" />
+                      <span>Open in Browser</span>
+                    </a>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUrl()}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#24293B] hover:bg-[#2E344B] border border-white/10 text-zinc-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedLink ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-zinc-300" />
+                    )}
+                    <span>{copiedLink ? 'Link Copied' : 'Copy App Link'}</span>
+                  </button>
+                </div>
+              </div>
             )}
 
             <label className="w-full min-h-[54px] px-4 rounded-2xl bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-sm flex items-center gap-3 cursor-pointer">

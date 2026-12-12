@@ -142,9 +142,16 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isMessageDeleted(data) {
+      return data.keys().hasAny(['deletedForEveryone']) && data.deletedForEveryone == true;
+    }
+
     function isValidMessage(data, conversationId) {
       return data.keys().hasAll(['conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt'])
-        && data.keys().hasOnly(['conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt'])
+        && data.keys().hasOnly([
+          'conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt',
+          'editedAt', 'deletedForEveryone', 'deletedAt', 'hiddenForUids', 'replyPreview', 'isForwarded'
+        ])
         && data.conversationId is string && data.conversationId == conversationId && isValidId(data.conversationId)
         && data.participants is list && data.participants.size() == 2
         && data.participants[0] is string && isValidId(data.participants[0])
@@ -153,8 +160,19 @@ service cloud.firestore {
         && data.senderId in data.participants
         && data.text is string && data.text.size() <= 1000
         && data.mediaUrl is string && data.mediaUrl.size() <= 350000
-        && (data.text.size() > 0 || data.mediaUrl.size() > 0)
-        && data.createdAt is timestamp;
+        && (data.text.size() > 0 || data.mediaUrl.size() > 0 || isMessageDeleted(data))
+        && data.createdAt is timestamp
+        && (!data.keys().hasAny(['editedAt']) || data.editedAt is timestamp)
+        && (!data.keys().hasAny(['deletedForEveryone']) || data.deletedForEveryone is bool)
+        && (!data.keys().hasAny(['deletedAt']) || data.deletedAt is timestamp)
+        && (!data.keys().hasAny(['hiddenForUids']) || (
+          data.hiddenForUids is list
+          && data.hiddenForUids.size() <= 2
+          && (data.hiddenForUids.size() == 0 || (data.hiddenForUids[0] is string && isValidId(data.hiddenForUids[0]) && data.hiddenForUids[0] in data.participants))
+          && (data.hiddenForUids.size() <= 1 || (data.hiddenForUids[1] is string && isValidId(data.hiddenForUids[1]) && data.hiddenForUids[1] in data.participants))
+        ))
+        && (!data.keys().hasAny(['replyPreview']) || (data.replyPreview is string && data.replyPreview.size() <= 200))
+        && (!data.keys().hasAny(['isForwarded']) || data.isForwarded is bool);
     }
 
     function isValidCarromProfile(data, userId) {
@@ -481,9 +499,44 @@ service cloud.firestore {
           && isValidMessage(incoming(), conversationId)
           && incoming().senderId == request.auth.uid
           && incoming().createdAt == request.time
+          && !incoming().keys().hasAny(['editedAt', 'deletedForEveryone', 'deletedAt', 'hiddenForUids'])
           && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants;
-        allow update: if false;
+        allow update: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isVerifiedUser()
+          && isValidMessage(incoming(), conversationId)
+          && request.auth.uid in existing().participants
+          && incoming().conversationId == existing().conversationId
+          && incoming().participants == existing().participants
+          && incoming().senderId == existing().senderId
+          && incoming().createdAt == existing().createdAt
+          && (
+            (
+              existing().senderId == request.auth.uid
+              && !isMessageDeleted(existing())
+              && existing().mediaUrl == ''
+              && request.time < existing().createdAt + duration.value(3600, 's')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
+              && incoming().text.size() > 0
+              && incoming().editedAt == request.time
+            ) || (
+              existing().senderId == request.auth.uid
+              && !isMessageDeleted(existing())
+              && request.time < existing().createdAt + duration.value(3600, 's')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'mediaUrl', 'deletedForEveryone', 'deletedAt'])
+              && incoming().deletedForEveryone == true
+              && incoming().text == ''
+              && incoming().mediaUrl == ''
+              && incoming().deletedAt == request.time
+            ) || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['hiddenForUids'])
+              && incoming().hiddenForUids.size() >= 1
+              && incoming().hiddenForUids.size() <= 2
+              && request.auth.uid in incoming().hiddenForUids
+              && (!existing().keys().hasAny(['hiddenForUids']) || existing().hiddenForUids.size() == 0 || existing().hiddenForUids[0] in incoming().hiddenForUids)
+            ) || isAdmin()
+          );
         allow delete: if isValidId(conversationId)
           && isValidId(messageId)
           && isSignedIn()

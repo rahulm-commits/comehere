@@ -32,7 +32,9 @@ import {
 import { IncomingCallInfo, PublicProfile, RtcSignalMessage } from '../types';
 import {
   canUseNativeScreenShare,
+  classifyScreenShareError,
   requestNativeDisplayMedia,
+  ScreenCaptureIssue,
   StageShareModal,
   StageShareResult,
 } from './StageShareModal';
@@ -93,6 +95,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [screenSharing, setScreenSharing] = useState(false);
   const [stageShareOpen, setStageShareOpen] = useState(false);
+  const [stageShareIssue, setStageShareIssue] = useState<ScreenCaptureIssue>(null);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
@@ -760,31 +763,17 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       return;
     }
     if (!canUseNativeScreenShare()) {
+      setStageShareIssue('unsupported');
       setStageShareOpen(true);
       return;
     }
     try {
       const display = await requestNativeDisplayMedia();
+      setStageShareIssue(null);
       await attachScreenStream(display);
     } catch (err) {
-      const name = (err as { name?: string })?.name;
-      let isEmbedded = false;
-      try {
-        isEmbedded = window.self !== window.top;
-      } catch {
-        isEmbedded = true;
-      }
-      if (
-        name === 'NotSupportedError' ||
-        name === 'TypeError' ||
-        name === 'OverconstrainedError' ||
-        name === 'InvalidStateError' ||
-        (isEmbedded && name === 'NotAllowedError')
-      ) {
-        setStageShareOpen(true);
-      } else {
-        setNotice('Screen share cancelled.');
-      }
+      setStageShareIssue(classifyScreenShareError(err));
+      setStageShareOpen(true);
     }
   };
 
@@ -1231,8 +1220,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
           <StageShareModal
             open={stageShareOpen}
+            initialIssue={stageShareIssue}
             onClose={() => setStageShareOpen(false)}
             onStartStream={(res: StageShareResult) => {
+              setStageShareIssue(null);
               void attachScreenStream(res.stream, res.cleanup);
               setNotice(`Sharing ${res.label}`);
             }}

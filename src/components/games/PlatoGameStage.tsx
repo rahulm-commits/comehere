@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   Gamepad2,
+  MessageCircle,
   Play,
   RotateCcw,
   Trophy,
@@ -243,6 +244,11 @@ interface PlatoGameStageProps {
   currentUid: string;
   isHost: boolean;
   roomParticipants: RoomParticipant[];
+  isStandalone?: boolean;
+  tableCode?: string;
+  chatUnreadCount?: number;
+  onOpenChat?: () => void;
+  onOpenInvite?: () => void;
   onJoinSeat: () => void;
   onAssignPlayer: (targetUid: string) => void;
   onRemovePlayer: (targetUid: string) => void;
@@ -260,6 +266,11 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
   currentUid,
   isHost,
   roomParticipants,
+  isStandalone = false,
+  tableCode,
+  chatUnreadCount = 0,
+  onOpenChat,
+  onOpenInvite,
   onJoinSeat,
   onAssignPlayer,
   onRemovePlayer,
@@ -427,14 +438,50 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-base shrink-0">{meta.badgeIcon}</span>
           <div className="min-w-0">
-            <p className="font-display text-xs sm:text-sm font-bold text-white truncate">
-              {meta.name}
-            </p>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <p className="font-display text-xs sm:text-sm font-bold text-white truncate">
+                {meta.name}
+              </p>
+              {tableCode && (
+                <span className="px-1.5 py-0.5 rounded bg-white/10 font-mono-tabular text-[10px] font-bold text-zinc-200 shrink-0">
+                  #{tableCode}
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-zinc-400 truncate">{game.lastEvent}</p>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenChat && (
+            <button
+              type="button"
+              onClick={onOpenChat}
+              aria-label="Open game chat"
+              title={isStandalone ? 'Game Chat' : 'Live Chat'}
+              className="relative h-8 px-2.5 rounded-full bg-violet-600/25 hover:bg-violet-600/40 border border-violet-400/35 text-violet-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Chat</span>
+              {chatUnreadCount > 0 && (
+                <span className="min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                  {chatUnreadCount > 9 ? '9+' : chatUnreadCount}
+                </span>
+              )}
+            </button>
+          )}
+          {onOpenInvite && (
+            <button
+              type="button"
+              onClick={onOpenInvite}
+              aria-label="Invite friends"
+              title="Invite friends to play"
+              className="h-8 px-2.5 rounded-full bg-[#1B1F2C] hover:bg-[#252A3B] text-emerald-300 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Invite</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setMuted((m) => !m)}
@@ -637,7 +684,9 @@ export const PlatoGameStage: React.FC<PlatoGameStageProps> = ({
                   ? '3/4 seated — Carroms uses 2 or 4 players. Add 1 more player or bot to start 4P.'
                   : canStartLobby
                     ? `${game.players.length} of ${game.maxPlayers} seated — start now as a ${game.players.length}-player match or wait for more players.`
-                    : `Waiting for players (${game.players.length}/${game.maxPlayers} seated). Anyone in live can tap Join, ${isHost ? 'select players below, or ' : 'or '}add a Bot.`}
+                    : isStandalone
+                      ? `Waiting for players (${game.players.length}/${game.maxPlayers} seated). Play vs Bot now or invite friends${tableCode ? ` with code #${tableCode}` : ''}.`
+                      : `Waiting for players (${game.players.length}/${game.maxPlayers} seated). Anyone in live can tap Join, ${isHost ? 'select players below, or ' : 'or '}add a Bot.`}
               </p>
             </div>
             {game.gameId === 'carroms' && onSetMaxPlayers && (
