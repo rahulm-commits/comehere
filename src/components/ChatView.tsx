@@ -53,7 +53,7 @@ import {
   PublicProfile,
   ReactionRecord,
 } from '../types';
-import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
+import { formatCompactLastSeen, getTimestampMs, resolveLastSeenMs } from '../lib/presence';
 import { FullProfileModal } from './FullProfileModal';
 
 const MAX_VOICE_SECONDS = 42;
@@ -633,7 +633,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
     : '';
   const peerProfile = peerUid ? allKnownProfiles.get(peerUid) || null : null;
   const isPeerOnline = Boolean(peerUid && onlineUids.includes(peerUid));
-  const peerLastSeenMs = resolveLastSeenMs(peerUid, lastSeenByUid, peerProfile);
+  const peerConvoActivityMs =
+    selectedConvo && selectedConvo.lastSenderId === peerUid
+      ? getTimestampMs(selectedConvo.updatedAt)
+      : null;
+  const peerLastSeenMs = resolveLastSeenMs(
+    peerUid,
+    lastSeenByUid,
+    peerProfile,
+    peerConvoActivityMs
+  );
   const peerLastSeenLabel = !isPeerOnline ? formatCompactLastSeen(peerLastSeenMs, nowMs) : null;
   const isPeerTyping = Boolean(
     selectedConvo && peerUid && typingByConvo?.[selectedConvo.id] === peerUid
@@ -928,7 +937,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           selectedConvo.lastSenderId === currentUser.uid
         ) {
           await updateDoc(doc(db, 'conversations', selectedConvo.id), {
-            lastMessage: cleanText,
+            lastMessage: cleanText.slice(0, 480),
             lastSenderId: currentUser.uid,
             updatedAt: serverTimestamp(),
             lastMessageDeliveredAt: deleteField(),
@@ -940,12 +949,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         stopTypingSignal();
         flashStatus('Message edited');
       } catch (err) {
+        console.error('Failed to edit message', err);
         setSendError('Could not edit message (only available within 1 hour).');
-        handleFirestoreError(
-          err,
-          OperationType.UPDATE,
-          `conversations/${selectedConvo.id}/messages/${editingMessage.id}`
-        );
       } finally {
         setSending(false);
       }
@@ -967,10 +972,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         createdAt: serverTimestamp(),
       });
 
-      const lastLabel =
+      const lastLabel = (
         customLastMessage ||
         cleanText ||
-        (isAudioMediaUrl(mediaUrl) ? 'Voice message' : 'Sent a photo');
+        (isAudioMediaUrl(mediaUrl) ? 'Voice message' : 'Sent a photo')
+      ).slice(0, 480);
 
       await updateDoc(doc(db, 'conversations', selectedConvo.id), {
         lastMessage: lastLabel,
@@ -982,12 +988,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setText('');
       setReplyingTo(null);
     } catch (err) {
+      console.error('Failed to send message', err);
       setSendError('Could not send message. Please check your connection.');
-      handleFirestoreError(
-        err,
-        OperationType.WRITE,
-        `conversations/${selectedConvo.id}/messages`
-      );
     } finally {
       setSending(false);
     }
@@ -1623,9 +1625,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 const otherUid = convo.participants.find((id) => id !== currentUser.uid) || '';
                 const other = allKnownProfiles.get(otherUid);
                 const isOnline = onlineUids.includes(otherUid);
+                const convoActivityMs =
+                  convo.lastSenderId === otherUid ? getTimestampMs(convo.updatedAt) : null;
                 const otherLastSeen = !isOnline
                   ? formatCompactLastSeen(
-                      resolveLastSeenMs(otherUid, lastSeenByUid, other),
+                      resolveLastSeenMs(otherUid, lastSeenByUid, other, convoActivityMs),
                       nowMs
                     )
                   : null;

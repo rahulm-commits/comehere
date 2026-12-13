@@ -2,7 +2,9 @@ import { PublicProfile } from '../types';
 
 export function getTimestampMs(ts: unknown): number | null {
   if (!ts) return null;
-  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) return ts;
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    return ts < 1e12 ? ts * 1000 : ts;
+  }
   if (ts instanceof Date) {
     const ms = ts.getTime();
     return Number.isFinite(ms) ? ms : null;
@@ -23,15 +25,27 @@ export function getTimestampMs(ts: unknown): number | null {
 export function resolveLastSeenMs(
   uid: string,
   lastSeenByUid?: Record<string, number>,
-  profile?: PublicProfile | null
+  profile?: PublicProfile | null,
+  extraActivityMs?: number | null
 ): number | null {
-  const wsMs = lastSeenByUid && typeof lastSeenByUid[uid] === 'number' ? lastSeenByUid[uid] : null;
-  if (profile?.isStarter) return wsMs;
-  const profileLastSeenMs = getTimestampMs(profile?.lastSeenAt);
-  const profileUpdatedMs = getTimestampMs(profile?.updatedAt);
-  const dbMs = profileLastSeenMs ?? profileUpdatedMs;
-  if (wsMs && dbMs) return Math.max(wsMs, dbMs);
-  return wsMs ?? dbMs ?? null;
+  const candidates: number[] = [];
+  const wsMs =
+    lastSeenByUid && typeof lastSeenByUid[uid] === 'number'
+      ? getTimestampMs(lastSeenByUid[uid])
+      : null;
+  if (wsMs) candidates.push(wsMs);
+
+  if (!profile?.isStarter) {
+    const profileLastSeenMs = getTimestampMs(profile?.lastSeenAt);
+    const profileUpdatedMs = getTimestampMs(profile?.updatedAt);
+    if (profileLastSeenMs) candidates.push(profileLastSeenMs);
+    if (profileUpdatedMs) candidates.push(profileUpdatedMs);
+    const extraMs = getTimestampMs(extraActivityMs);
+    if (extraMs) candidates.push(extraMs);
+  }
+
+  if (candidates.length === 0) return null;
+  return Math.max(...candidates);
 }
 
 export function formatCompactLastSeen(

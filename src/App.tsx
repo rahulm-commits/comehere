@@ -31,7 +31,7 @@ import { StandaloneGameModal } from './components/games/StandaloneGameModal';
 import { ProfileModal } from './components/ProfileModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReactionsView } from './components/ReactionsView';
-import { CoinsModal, SearchModal, SectionSearchBar } from './components/SearchAndCoinsModals';
+import { CoinsModal, SearchModal } from './components/SearchAndCoinsModals';
 import { SwipeView } from './components/SwipeView';
 import { TopBar } from './components/TopBar';
 import { useSocket } from './hooks/useSocket';
@@ -96,6 +96,8 @@ function MainApp() {
   const [banDoc, setBanDoc] = useState<ModerationBanDoc | null>(null);
 
   const [firestoreProfiles, setFirestoreProfiles] = useState<PublicProfile[]>([]);
+  const [extraPeerProfiles, setExtraPeerProfiles] = useState<Record<string, PublicProfile>>({});
+  const fetchedMissingPeerUidsRef = useRef<Set<string>>(new Set());
   const [swipesSent, setSwipesSent] = useState<SwipeRecord[]>([]);
   const [swipesReceived, setSwipesReceived] = useState<SwipeRecord[]>([]);
   const [starterSwipedIds, setStarterSwipedIds] = useState<string[]>([]);
@@ -177,6 +179,9 @@ function MainApp() {
     for (const c of COMMUNITY_PROFILES) {
       map.set(c.uid, c);
     }
+    for (const p of Object.values(extraPeerProfiles)) {
+      map.set(p.uid, p);
+    }
     for (const p of firestoreProfiles) {
       map.set(p.uid, p);
     }
@@ -184,7 +189,7 @@ function MainApp() {
       map.set(profile.uid, profile);
     }
     return map;
-  }, [firestoreProfiles, profile]);
+  }, [firestoreProfiles, extraPeerProfiles, profile]);
 
   const allKnownRef = useRef(allKnownProfiles);
   allKnownRef.current = allKnownProfiles;
@@ -703,7 +708,7 @@ function MainApp() {
     };
   }, [firebaseUser?.uid, profile?.uid]);
 
-  // Sparse Firestore lastSeenAt persistence (login, periodic 3m, and pagehide)
+  // Sparse Firestore lastSeenAt persistence (login, 60s active, visibility change, and pagehide)
   useEffect(() => {
     if (!firebaseUser || !profile) return;
     const uid = firebaseUser.uid;
@@ -711,7 +716,7 @@ function MainApp() {
 
     const stampLastSeen = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastWriteAt < 45_000) return;
+      if (!force && now - lastWriteAt < 20_000) return;
       lastWriteAt = now;
       void updateDoc(doc(db, 'publicProfiles', uid), {
         lastSeenAt: serverTimestamp(),
@@ -724,18 +729,72 @@ function MainApp() {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         stampLastSeen(false);
       }
-    }, 180_000);
+    }, 60_000);
 
+    const onVisibilityChange = () => {
+      stampLastSeen(false);
+    };
     const onPageHide = () => {
       stampLastSeen(false);
     };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
 
     return () => {
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
     };
   }, [firebaseUser?.uid, profile?.uid]);
+
+  // Fetch publicProfile docs for friends/chat peers who may have isDiscoverable=false
+  useEffect(() => {
+    if (!firebaseUser || !profile) return;
+    const myUid = profile.uid;
+    const discoverableSet = new Set(firestoreProfiles.map((p) => p.uid));
+    const communitySet = new Set(COMMUNITY_PROFILES.map((p) => p.uid));
+    const neededUids = new Set<string>();
+
+    for (const f of friendships) {
+      for (const id of f.participants) {
+        if (id && id !== myUid) neededUids.add(id);
+      }
+    }
+    for (const c of conversations) {
+      for (const id of c.participants) {
+        if (id && id !== myUid) neededUids.add(id);
+      }
+    }
+
+    const toFetch = Array.from(neededUids).filter(
+      (id) =>
+        !discoverableSet.has(id) &&
+        !communitySet.has(id) &&
+        !fetchedMissingPeerUidsRef.current.has(id)
+    );
+    if (toFetch.length === 0) return;
+
+    toFetch.forEach((id) => fetchedMissingPeerUidsRef.current.add(id));
+    let cancelled = false;
+
+    void Promise.all(
+      toFetch.slice(0, 25).map(async (targetUid) => {
+        try {
+          const snap = await getDoc(doc(db, 'publicProfiles', targetUid));
+          if (snap.exists() && !cancelled) {
+            const data = snap.data() as PublicProfile;
+            setExtraPeerProfiles((prev) => ({ ...prev, [targetUid]: data }));
+          }
+        } catch {
+          fetchedMissingPeerUidsRef.current.delete(targetUid);
+        }
+      })
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, profile?.uid, friendships, conversations, firestoreProfiles]);
 
   const ensureConversation = useCallback(
     async (otherUid: string, initialMsg = 'Connected on Knect') => {
@@ -1464,30 +1523,6 @@ function MainApp() {
                 // Ignore storage restrictions
               }
             }}
-          />
-        )}
-
-        {activeTab !== 'swipe' && activeTab !== 'chat' && !inMobileChatThread && (
-          <SectionSearchBar
-            profiles={[...firestoreProfiles, ...COMMUNITY_PROFILES]}
-            liveRooms={socket.liveRooms}
-            currentUid={profile.uid}
-            onlineUids={socket.onlineUids}
-            lastSeenByUid={socket.lastSeenByUid}
-            friendUids={friendUids}
-            onAddFriend={handleSendFriendRequest}
-            onJoinRoom={(room) => {
-              pushOverlayHistory('live', room.id);
-              void requestCallNotificationPermission();
-              if (socket.activeRoom?.id === room.id) {
-                setLiveExpandNonce((n) => n + 1);
-              } else {
-                socket.joinRoom(room.id);
-              }
-            }}
-            onViewProfile={(p) => setViewedSearchProfile(p)}
-            onOpenChat={handleOpenChatWithFriend}
-            onOpenFullSearch={() => setSearchOpen(true)}
           />
         )}
 

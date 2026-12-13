@@ -37,6 +37,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROFILE_VIDEOS_DIR = path.resolve(__dirname, 'uploads', 'profile-videos');
+const LAST_SEEN_STORE_PATH = path.resolve(__dirname, 'uploads', 'last-seen.json');
 fs.mkdirSync(PROFILE_VIDEOS_DIR, { recursive: true });
 
 const PORT = Number(process.env.PORT || 3000);
@@ -141,6 +142,55 @@ interface ActiveDirectCall {
 const clients = new Map<WebSocket, ConnectedClient>();
 const userSockets = new Map<string, Set<WebSocket>>();
 const lastSeenByUid = new Map<string, number>();
+let lastSeenSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+try {
+  if (fs.existsSync(LAST_SEEN_STORE_PATH)) {
+    const raw = fs.readFileSync(LAST_SEEN_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+    for (const [uid, ts] of Object.entries(parsed)) {
+      if (typeof ts === 'number' && Number.isFinite(ts) && ts > cutoff) {
+        lastSeenByUid.set(uid, ts);
+      }
+    }
+  }
+} catch {
+  // ignore corrupted cache
+}
+
+function flushLastSeenSync() {
+  if (lastSeenSaveTimer) {
+    clearTimeout(lastSeenSaveTimer);
+    lastSeenSaveTimer = null;
+  }
+  try {
+    fs.writeFileSync(
+      LAST_SEEN_STORE_PATH,
+      JSON.stringify(Object.fromEntries(lastSeenByUid.entries())),
+      'utf8'
+    );
+  } catch {
+    // ignore disk errors
+  }
+}
+
+function recordUserLastSeen(uid: string, ts = Date.now()) {
+  if (!uid) return;
+  lastSeenByUid.set(uid, ts);
+  if (lastSeenSaveTimer) return;
+  lastSeenSaveTimer = setTimeout(() => {
+    lastSeenSaveTimer = null;
+    fs.promises
+      .writeFile(
+        LAST_SEEN_STORE_PATH,
+        JSON.stringify(Object.fromEntries(lastSeenByUid.entries())),
+        'utf8'
+      )
+      .catch(() => {});
+  }, 1500);
+}
+
 const socketAlive = new WeakMap<WebSocket, boolean>();
 const liveRooms = new Map<string, LiveRoom>();
 const standaloneGames = new Map<string, StandaloneGameSession>();
@@ -274,7 +324,7 @@ function broadcastPresence() {
     if (socks.size === 0) {
       userSockets.delete(uid);
       if (!lastSeenByUid.has(uid)) {
-        lastSeenByUid.set(uid, now);
+        recordUserLastSeen(uid, now);
       }
     }
   }
@@ -1208,12 +1258,12 @@ async function startServer() {
       socks.delete(ws);
       if (socks.size === 0) {
         userSockets.delete(client.uid);
-        lastSeenByUid.set(client.uid, Date.now());
+        recordUserLastSeen(client.uid, Date.now());
         carromArena.handleUserDisconnected(client.uid);
         terminateCallsForUser(client.uid, 'Disconnected', false);
       }
     } else {
-      lastSeenByUid.set(client.uid, Date.now());
+      recordUserLastSeen(client.uid, Date.now());
     }
     broadcastPresence();
   };
@@ -1296,7 +1346,7 @@ async function startServer() {
           prevSocks?.delete(ws);
           if (prevSocks && prevSocks.size === 0) {
             userSockets.delete(existingClient.uid);
-            lastSeenByUid.set(existingClient.uid, Date.now());
+            recordUserLastSeen(existingClient.uid, Date.now());
           }
         }
 
@@ -1319,6 +1369,7 @@ async function startServer() {
           userSockets.set(uid, new Set());
         }
         userSockets.get(uid)!.add(ws);
+        recordUserLastSeen(uid, Date.now());
 
         if (idToken) {
           void verifyFirebaseUserToken(idToken).then((decoded) => {
@@ -3196,6 +3247,10 @@ async function startServer() {
     shuttingDown = true;
     console.log(`Shutting down Knect server (${signal})...`);
     clearInterval(presenceHeartbeatTimer);
+    for (const uid of userSockets.keys()) {
+      recordUserLastSeen(uid, Date.now());
+    }
+    flushLastSeenSync();
     carromArena.destroy();
     for (const room of liveRooms.values()) {
       clearRoomBotTimer(room);

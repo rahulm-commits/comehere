@@ -257,14 +257,19 @@ service cloud.firestore {
     match /conversations/{conversationId} {
       function isValidConversation(data) {
         return data.keys().hasAll(['participants', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt'])
-          && data.keys().hasOnly(['participants', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt'])
+          && data.keys().hasOnly([
+            'participants', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt',
+            'lastMessageDeliveredAt', 'lastMessageSeenAt'
+          ])
           && data.participants is list && data.participants.size() == 2
           && data.participants[0] is string && data.participants[0].size() <= 128
           && data.participants[1] is string && data.participants[1].size() <= 128
           && data.lastMessage is string && data.lastMessage.size() <= 500
           && data.lastSenderId is string && data.lastSenderId in data.participants
           && data.createdAt is timestamp
-          && data.updatedAt is timestamp;
+          && data.updatedAt is timestamp
+          && (!data.keys().hasAny(['lastMessageDeliveredAt']) || data.lastMessageDeliveredAt is timestamp)
+          && (!data.keys().hasAny(['lastMessageSeenAt']) || data.lastMessageSeenAt is timestamp);
       }
 
       allow get: if isValidId(conversationId)
@@ -278,16 +283,34 @@ service cloud.firestore {
         && request.auth.uid in request.resource.data.participants
         && request.resource.data.lastSenderId == request.auth.uid
         && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.updatedAt == request.time
+        && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt']);
       allow update: if isValidId(conversationId)
         && isVerifiedUser()
         && isValidConversation(request.resource.data)
         && request.auth.uid in resource.data.participants
         && request.resource.data.participants == resource.data.participants
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.lastSenderId == request.auth.uid
-        && request.resource.data.updatedAt == request.time
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'lastSenderId', 'updatedAt']);
+        && (
+          (
+            request.resource.data.lastSenderId == request.auth.uid
+            && request.resource.data.updatedAt == request.time
+            && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt'])
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'lastMessage', 'lastSenderId', 'updatedAt', 'lastMessageDeliveredAt', 'lastMessageSeenAt'
+            ])
+          ) || (
+            resource.data.lastSenderId != request.auth.uid
+            && request.resource.data.lastMessage == resource.data.lastMessage
+            && request.resource.data.lastSenderId == resource.data.lastSenderId
+            && request.resource.data.updatedAt == resource.data.updatedAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'lastMessageDeliveredAt', 'lastMessageSeenAt'
+            ])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageDeliveredAt']) || request.resource.data.lastMessageDeliveredAt == request.time)
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageSeenAt']) || request.resource.data.lastMessageSeenAt == request.time)
+          )
+        );
       allow delete: if false;
 
       match /messages/{messageId} {
@@ -299,7 +322,8 @@ service cloud.firestore {
           return data.keys().hasAll(['conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt'])
             && data.keys().hasOnly([
               'conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt',
-              'editedAt', 'deletedForEveryone', 'deletedAt', 'hiddenForUids', 'replyPreview', 'isForwarded'
+              'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
+              'hiddenForUids', 'replyPreview', 'isForwarded', 'callEvent'
             ])
             && data.conversationId == conversationId
             && data.participants is list && data.participants.size() == 2
@@ -310,6 +334,8 @@ service cloud.firestore {
             && data.mediaUrl is string && data.mediaUrl.size() <= 350000
             && (data.text.size() > 0 || data.mediaUrl.size() > 0 || isMessageDeleted(data))
             && data.createdAt is timestamp
+            && (!data.keys().hasAny(['deliveredAt']) || data.deliveredAt is timestamp)
+            && (!data.keys().hasAny(['seenAt']) || data.seenAt is timestamp)
             && (!data.keys().hasAny(['editedAt']) || data.editedAt is timestamp)
             && (!data.keys().hasAny(['deletedForEveryone']) || data.deletedForEveryone is bool)
             && (!data.keys().hasAny(['deletedAt']) || data.deletedAt is timestamp)
@@ -320,7 +346,8 @@ service cloud.firestore {
               && (data.hiddenForUids.size() <= 1 || (data.hiddenForUids[1] is string && data.hiddenForUids[1] in data.participants))
             ))
             && (!data.keys().hasAny(['replyPreview']) || (data.replyPreview is string && data.replyPreview.size() <= 200))
-            && (!data.keys().hasAny(['isForwarded']) || data.isForwarded is bool);
+            && (!data.keys().hasAny(['isForwarded']) || data.isForwarded is bool)
+            && (!data.keys().hasAny(['callEvent']) || (data.callEvent is string && data.callEvent.size() <= 160));
         }
 
         allow get: if isValidId(conversationId)
@@ -335,7 +362,7 @@ service cloud.firestore {
           && isValidMessage(request.resource.data)
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.createdAt == request.time
-          && !request.resource.data.keys().hasAny(['editedAt', 'deletedForEveryone', 'deletedAt', 'hiddenForUids'])
+          && !request.resource.data.keys().hasAny(['deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt', 'hiddenForUids'])
           && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants;
         allow update: if isValidId(conversationId)
@@ -349,6 +376,11 @@ service cloud.firestore {
           && request.resource.data.createdAt == resource.data.createdAt
           && (
             (
+              resource.data.senderId != request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deliveredAt', 'seenAt'])
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deliveredAt']) || request.resource.data.deliveredAt == request.time)
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['seenAt']) || request.resource.data.seenAt == request.time)
+            ) || (
               resource.data.senderId == request.auth.uid
               && !isMessageDeleted(resource.data)
               && resource.data.mediaUrl == ''
