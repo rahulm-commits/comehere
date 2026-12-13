@@ -174,6 +174,22 @@ export function stopCallRingtone(): void {
   }
 }
 
+export function playCallEndedTone(): void {
+  const ctx = getRingAudioContext();
+  if (!ctx) return;
+  const playNotes = () => {
+    if (ctx.state !== 'running') return;
+    // Soft descending two-note disconnect chime
+    scheduleTone(ctx, 587.33, 0, 0.13, 0.065, 'sine');
+    scheduleTone(ctx, 392.0, 0.12, 0.2, 0.06, 'sine');
+  };
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(playNotes).catch(() => {});
+  } else {
+    playNotes();
+  }
+}
+
 export async function requestCallNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
   if (!isNotificationSupported()) return 'unsupported';
   try {
@@ -218,8 +234,34 @@ export function syncCallMediaSession(opts: {
   }
 }
 
+export function playMessageNotificationChime(): void {
+  const ctx = getRingAudioContext();
+  if (!ctx) return;
+  const playNotes = () => {
+    if (ctx.state !== 'running') return;
+    scheduleTone(ctx, 880, 0, 0.09, 0.055, 'sine');
+    scheduleTone(ctx, 1174.66, 0.08, 0.16, 0.06, 'sine');
+  };
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(playNotes).catch(() => {});
+  } else {
+    playNotes();
+  }
+}
+
+function resolveNotificationIcon(photoUrl?: string): string {
+  if (photoUrl && (photoUrl.startsWith('https://') || photoUrl.startsWith('/')) && photoUrl.length < 400) {
+    return photoUrl;
+  }
+  return '/pwa-192x192.png';
+}
+
 export async function showIncomingCallNotification(opts: {
+  callId?: string;
+  calleeUid?: string;
+  callerUid?: string;
   peerName: string;
+  peerPhoto?: string;
   mode: 'video' | 'audio';
   onOpen: () => void;
 }): Promise<void> {
@@ -228,12 +270,55 @@ export async function showIncomingCallNotification(opts: {
 
   const title = opts.peerName;
   const body = `Incoming ${opts.mode === 'video' ? 'video' : 'voice'} call · Tap to answer`;
-  const tag = 'knect-incoming-call';
+  const tag = opts.callId ? `knect-call-${opts.callId}` : 'knect-incoming-call';
+  const icon = resolveNotificationIcon(opts.peerPhoto);
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.active) {
+        const swOptions: NotificationOptions & {
+          renotify?: boolean;
+          vibrate?: number[];
+          actions?: Array<{ action: string; title: string }>;
+        } = {
+          body,
+          icon,
+          badge: '/pwa-192x192.png',
+          tag,
+          renotify: true,
+          requireInteraction: true,
+          silent: false,
+          vibrate: [400, 180, 400, 180, 400],
+          data: {
+            kind: 'call',
+            callId: opts.callId || '',
+            calleeUid: opts.calleeUid || '',
+            callerUid: opts.callerUid || '',
+            mode: opts.mode,
+            url: opts.callId
+              ? `/?call=${encodeURIComponent(opts.callId)}&callAction=open`
+              : '/',
+          },
+          actions: opts.callId
+            ? [
+                { action: 'answer', title: 'Answer' },
+                { action: 'decline', title: 'Decline' },
+              ]
+            : [],
+        };
+        await reg.showNotification(title, swOptions);
+        return;
+      }
+    }
+  } catch {
+    // Fall back to standard Notification constructor
+  }
 
   try {
     const n = new Notification(title, {
       body,
-      icon: '/pwa-192x192.png',
+      icon,
       badge: '/pwa-192x192.png',
       tag,
       requireInteraction: true,
@@ -249,29 +334,12 @@ export async function showIncomingCallNotification(opts: {
       n.close();
     };
     incomingNotification = n;
-    return;
-  } catch {
-    // Fall back to Service Worker notification on Android Chrome
-  }
-
-  try {
-    if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.ready;
-      await reg.showNotification(title, {
-        body,
-        icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
-        tag,
-        requireInteraction: true,
-        silent: false,
-      });
-    }
   } catch {
     // Ignore notification restrictions
   }
 }
 
-export async function clearIncomingCallNotification(): Promise<void> {
+export async function clearIncomingCallNotification(callId?: string): Promise<void> {
   try {
     incomingNotification?.close();
   } catch {
@@ -283,12 +351,186 @@ export async function clearIncomingCallNotification(): Promise<void> {
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.getRegistration();
       if (reg) {
-        const list = await reg.getNotifications({ tag: 'knect-incoming-call' });
-        list.forEach((n) => n.close());
+        const list = await reg.getNotifications();
+        list.forEach((n) => {
+          if (
+            n.tag === 'knect-incoming-call' ||
+            (callId && n.tag === `knect-call-${callId}`) ||
+            (!callId && n.tag.startsWith('knect-call-'))
+          ) {
+            n.close();
+          }
+        });
       }
     }
   } catch {
     // ignore
+  }
+}
+
+export async function showMessageNotification(opts: {
+  senderName: string;
+  senderPhoto?: string;
+  previewText: string;
+  conversationId: string;
+  onOpen: () => void;
+}): Promise<void> {
+  if (!isNotificationSupported()) return;
+  if (Notification.permission !== 'granted') return;
+
+  const title = opts.senderName || 'New message';
+  const body = (opts.previewText || 'Sent a message').slice(0, 180);
+  const tag = `knect-chat-${opts.conversationId}`;
+  const icon = resolveNotificationIcon(opts.senderPhoto);
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.active) {
+        const swOptions: NotificationOptions & {
+          renotify?: boolean;
+          vibrate?: number[];
+        } = {
+          body,
+          icon,
+          badge: '/pwa-192x192.png',
+          tag,
+          renotify: true,
+          silent: false,
+          vibrate: [180, 90, 180],
+          data: {
+            kind: 'message',
+            conversationId: opts.conversationId,
+            url: `/?chat=${encodeURIComponent(opts.conversationId)}`,
+          },
+        };
+        await reg.showNotification(title, swOptions);
+        return;
+      }
+    }
+  } catch {
+    // Fall back to Notification constructor
+  }
+
+  try {
+    const n = new Notification(title, {
+      body,
+      icon,
+      badge: '/pwa-192x192.png',
+      tag,
+      silent: false,
+    });
+    n.onclick = () => {
+      try {
+        window.focus();
+      } catch {
+        // ignore focus restriction
+      }
+      opts.onOpen();
+      n.close();
+    };
+  } catch {
+    // Ignore notification restrictions
+  }
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export async function registerWebPushSubscription(
+  getIdToken: () => Promise<string | null>
+): Promise<boolean> {
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    Notification.permission !== 'granted' ||
+    !('serviceWorker' in navigator) ||
+    !('PushManager' in window)
+  ) {
+    return false;
+  }
+
+  try {
+    const token = await getIdToken();
+    if (!token) return false;
+
+    const keyRes = await fetch('/api/push/vapid-public-key');
+    if (!keyRes.ok) return false;
+    const keyData = (await keyRes.json()) as { publicKey?: string };
+    const publicKey = String(keyData.publicKey || '').trim();
+    if (!publicKey) return false;
+
+    const reg = await navigator.serviceWorker.ready;
+    const expectedKey = urlBase64ToUint8Array(publicKey);
+    let sub = await reg.pushManager.getSubscription();
+
+    if (sub?.options?.applicationServerKey) {
+      const existing = new Uint8Array(sub.options.applicationServerKey);
+      const matches =
+        existing.length === expectedKey.length &&
+        existing.every((b, idx) => b === expectedKey[idx]);
+      if (!matches) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
+
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: expectedKey as unknown as BufferSource,
+      });
+    }
+
+    const res = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ subscription: sub.toJSON() }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function notifyRecipientMessagePush(opts: {
+  getIdToken: () => Promise<string | null>;
+  toUid: string;
+  conversationId: string;
+  previewText: string;
+  senderName: string;
+  senderPhoto?: string;
+}): Promise<void> {
+  try {
+    const token = await opts.getIdToken();
+    if (!token) return;
+    await fetch('/api/notify/message', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        toUid: opts.toUid,
+        conversationId: opts.conversationId,
+        previewText: opts.previewText,
+        senderName: opts.senderName,
+        senderPhoto: opts.senderPhoto || '',
+      }),
+    });
+  } catch {
+    // Ignore transient push dispatch errors
   }
 }
 
@@ -304,6 +546,28 @@ export async function showOngoingCallNotification(opts: {
   const title = `On ${opts.mode} call with ${opts.peerName}`;
   const body = `${opts.statusLabel} · Tap to return to call`;
   const tag = 'knect-active-call';
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.active) {
+        await reg.showNotification(title, {
+          body,
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag,
+          silent: true,
+          data: {
+            kind: 'call',
+            url: '/',
+          },
+        });
+        return;
+      }
+    }
+  } catch {
+    // Fall back to Notification constructor
+  }
 
   try {
     const n = new Notification(title, {
@@ -324,22 +588,6 @@ export async function showOngoingCallNotification(opts: {
       n.close();
     };
     activeNotification = n;
-    return;
-  } catch {
-    // Android Chrome throws Illegal constructor for `new Notification`; fall back to SW notification
-  }
-
-  try {
-    if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.ready;
-      await reg.showNotification(title, {
-        body,
-        icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
-        tag,
-        silent: true,
-      });
-    }
   } catch {
     // Ignore notification restrictions inside embedded iframes
   }

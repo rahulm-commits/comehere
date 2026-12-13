@@ -149,18 +149,69 @@ export async function updateModerationReportStatus(
   }
 }
 
+function extractMillis(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number' && Number.isFinite(ts)) {
+    return ts < 1e12 ? ts * 1000 : ts;
+  }
+  if (typeof ts === 'object') {
+    const obj = ts as { toMillis?: () => number; seconds?: number };
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+      return obj.seconds * 1000;
+    }
+  }
+  return 0;
+}
+
+function sortConversationsDesc(list: ConversationRecord[]): ConversationRecord[] {
+  return [...list].sort((a, b) => extractMillis(b.updatedAt) - extractMillis(a.updatedAt));
+}
+
+function sortMessagesAsc(list: MessageRecord[]): MessageRecord[] {
+  return [...list].sort((a, b) => {
+    const aMs = extractMillis(a.createdAt) || Number.MAX_SAFE_INTEGER;
+    const bMs = extractMillis(b.createdAt) || Number.MAX_SAFE_INTEGER;
+    return aMs - bMs;
+  });
+}
+
 export async function fetchAllConversations(): Promise<ConversationRecord[]> {
   try {
-    const snap = await getDocs(
-      query(collection(db, 'conversations'), orderBy('updatedAt', 'desc'), limit(60))
+    const snap = await getDocs(query(collection(db, 'conversations'), limit(150)));
+    return sortConversationsDesc(
+      snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ConversationRecord, 'id'>),
+      }))
     );
-    return snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<ConversationRecord, 'id'>),
-    }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'conversations');
   }
+}
+
+export function subscribeAllConversations(
+  onUpdate: (conversations: ConversationRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    query(collection(db, 'conversations'), limit(150)),
+    (snap) => {
+      const list = sortConversationsDesc(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ConversationRecord, 'id'>),
+        }))
+      );
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
 }
 
 export async function fetchConversationMessages(
@@ -170,30 +221,126 @@ export async function fetchConversationMessages(
     const snap = await getDocs(
       query(
         collection(db, 'conversations', conversationId, 'messages'),
-        orderBy('createdAt', 'asc'),
-        limit(100)
+        orderBy('createdAt', 'desc'),
+        limit(300)
       )
     );
-    return snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<MessageRecord, 'id'>),
-    }));
+    return sortMessagesAsc(
+      snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<MessageRecord, 'id'>),
+      }))
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `conversations/${conversationId}/messages`);
   }
 }
 
-export async function deleteDirectMessage(
+export function subscribeConversationMessages(
   conversationId: string,
-  messageId: string
+  onUpdate: (messages: MessageRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    query(
+      collection(db, 'conversations', conversationId, 'messages'),
+      orderBy('createdAt', 'desc'),
+      limit(300)
+    ),
+    (snap) => {
+      const list = sortMessagesAsc(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MessageRecord, 'id'>),
+        }))
+      );
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export interface ArchivedDeletedMessageEntry {
+  conversation: ConversationRecord;
+  message: MessageRecord;
+  reasons: string[];
+}
+
+export async function fetchDeletedMessagesArchive(
+  conversations: ConversationRecord[]
+): Promise<ArchivedDeletedMessageEntry[]> {
+  const targets = conversations.slice(0, 60);
+  const results = await Promise.allSettled(
+    targets.map(async (convo) => {
+      const msgs = await fetchConversationMessages(convo.id);
+      const clearedEntries = Object.entries(convo.clearedAtByUid || {})
+        .map(([uid, ts]) => ({ uid, ms: extractMillis(ts) }))
+        .filter((e) => e.ms > 0);
+      const hiddenConvoUids = convo.hiddenForUids || [];
+
+      const matched: ArchivedDeletedMessageEntry[] = [];
+      for (const msg of msgs) {
+        const reasons: string[] = [];
+        if (msg.deletedByAdmin) {
+          reasons.push('Removed by Moderator');
+        } else if (msg.deletedForEveryone) {
+          reasons.push('Deleted for everyone');
+        }
+        if (msg.hiddenForUids && msg.hiddenForUids.length > 0) {
+          reasons.push(`Deleted for me (${msg.hiddenForUids.length})`);
+        }
+        const msgMs = extractMillis(msg.createdAt);
+        const clearedBy = clearedEntries
+          .filter((e) => msgMs > 0 && msgMs <= e.ms)
+          .map((e) => e.uid);
+        if (clearedBy.length > 0 || hiddenConvoUids.length > 0) {
+          if (clearedBy.length > 0) {
+            reasons.push('Cleared via deleted conversation');
+          }
+        }
+        if (reasons.length > 0) {
+          matched.push({ conversation: convo, message: msg, reasons });
+        }
+      }
+      return matched;
+    })
+  );
+
+  const combined: ArchivedDeletedMessageEntry[] = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      combined.push(...r.value);
+    }
+  }
+  return combined.sort((a, b) => {
+    const aMs = extractMillis(a.message.deletedAt) || extractMillis(a.message.createdAt);
+    const bMs = extractMillis(b.message.deletedAt) || extractMillis(b.message.createdAt);
+    return bMs - aMs;
+  });
+}
+
+export async function deleteDirectMessage(
+  msg: MessageRecord,
+  adminUid: string
 ): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'conversations', conversationId, 'messages', messageId));
+    await updateDoc(doc(db, 'conversations', msg.conversationId, 'messages', msg.id), {
+      text: '',
+      mediaUrl: '',
+      archivedText: msg.archivedText ?? msg.text ?? '',
+      archivedMediaUrl: msg.archivedMediaUrl ?? msg.mediaUrl ?? '',
+      deletedForEveryone: true,
+      deletedByAdmin: true,
+      deletedByUid: adminUid,
+      deletedAt: serverTimestamp(),
+    });
   } catch (err) {
     handleFirestoreError(
       err,
-      OperationType.DELETE,
-      `conversations/${conversationId}/messages/${messageId}`
+      OperationType.UPDATE,
+      `conversations/${msg.conversationId}/messages/${msg.id}`
     );
   }
 }

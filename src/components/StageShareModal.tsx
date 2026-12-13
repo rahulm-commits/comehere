@@ -150,6 +150,7 @@ interface StageShareModalProps {
   initialIssue?: ScreenCaptureIssue;
   onClose: () => void;
   onStartStream: (result: StageShareResult) => void;
+  onStartInteractiveWhiteboard?: () => void;
 }
 
 const INK_COLORS = ['#FFFFFF', '#F43F5E', '#38BDF8', '#FACC15', '#34D399'];
@@ -159,6 +160,7 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
   initialIssue = null,
   onClose,
   onStartStream,
+  onStartInteractiveWhiteboard,
 }) => {
   const [tab, setTab] = useState<'menu' | 'board' | 'slides' | 'note'>('menu');
   const [inkColor, setInkColor] = useState('#FFFFFF');
@@ -737,13 +739,20 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
 
             <button
               type="button"
-              onClick={() => setTab('board')}
+              onClick={() => {
+                if (onStartInteractiveWhiteboard) {
+                  onStartInteractiveWhiteboard();
+                  onClose();
+                } else {
+                  setTab('board');
+                }
+              }}
               className="w-full min-h-[54px] px-4 rounded-2xl bg-[#1A1E2B] hover:bg-[#242A3B] border border-white/10 text-white font-semibold text-sm flex items-center gap-3 cursor-pointer"
             >
               <PenTool className="w-5 h-5 text-emerald-300 shrink-0" />
               <div className="min-w-0 text-left">
-                <p className="font-display font-bold leading-tight">Share Sketch / Whiteboard</p>
-                <p className="text-[11px] text-zinc-400">Draw & stream live onto stage</p>
+                <p className="font-display font-bold leading-tight">Share Interactive Whiteboard</p>
+                <p className="text-[11px] text-zinc-400">Draw, erase &amp; collaborate live on stage</p>
               </div>
             </button>
           </div>

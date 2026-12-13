@@ -22,6 +22,7 @@ import {
   Minimize2,
   MonitorOff,
   MonitorUp,
+  PenTool,
   PhoneOff,
   RefreshCw,
   Send,
@@ -60,17 +61,21 @@ import {
   RoomChatMessage,
   RoomParticipant,
   RtcSignalMessage,
+  WhiteboardStroke,
 } from '../types';
 import {
   canUseNativeScreenShare,
   ScreenCaptureIssue,
   StageShareModal,
 } from './StageShareModal';
+import { LiveWhiteboardBoard } from './LiveWhiteboardBoard';
 import { PlatoGamePickerModal, PlatoGameStage } from './games/PlatoGameStage';
 
 interface LiveRoomModalProps {
   room: LiveRoomInfo;
   currentUser: PublicProfile;
+  isAdmin?: boolean;
+  allProfiles?: PublicProfile[];
   initialLens?: LensId;
   expandNonce?: number;
   minimized: boolean;
@@ -111,6 +116,11 @@ interface LiveRoomModalProps {
   onSendChat: (text: string) => void;
   onSendReaction: (emoji: string) => void;
   onAddParticipantFriend: (participant: RoomParticipant) => void;
+  onStartWhiteboard: () => void;
+  onStopWhiteboard: () => void;
+  onSendWhiteboardStroke: (stroke: WhiteboardStroke) => void;
+  onUndoWhiteboardStroke: () => void;
+  onClearWhiteboard: () => void;
   onStartRoomGame: (gameId: PlatoGameId, playerUids?: string[], maxPlayers?: number) => void;
   onJoinGameSeat: () => void;
   onAssignGamePlayer: (targetUid: string) => void;
@@ -183,24 +193,45 @@ const StreamVideoPlayer: React.FC<{
 
 const RemoteAudioPlayer: React.FC<{
   stream: MediaStream | null;
+  minimized?: boolean;
   onAutoplayBlocked?: () => void;
-}> = ({ stream, onAutoplayBlocked }) => {
+}> = ({ stream, minimized, onAutoplayBlocked }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
+    el.muted = false;
+    el.volume = 1;
     el.srcObject = stream;
-    if (stream && stream.getAudioTracks().length > 0) {
+    const tryPlay = () => {
+      if (!stream || stream.getAudioTracks().length === 0) return;
       el.play().catch((err) => {
         if (err?.name === 'NotAllowedError') {
           onAutoplayBlocked?.();
         }
       });
-    }
-  }, [stream]);
+    };
+    tryPlay();
+    const audioTracks = stream?.getAudioTracks() || [];
+    audioTracks.forEach((t) => {
+      t.onunmute = tryPlay;
+    });
+    return () => {
+      audioTracks.forEach((t) => {
+        t.onunmute = null;
+      });
+    };
+  }, [stream, minimized]);
 
-  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
+  return (
+    <audio
+      ref={audioRef}
+      autoPlay
+      playsInline
+      className="sr-only w-0 h-0 opacity-0 pointer-events-none"
+    />
+  );
 };
 
 function getZeroScrollGridClass(count: number): string {
@@ -222,6 +253,8 @@ function getSpotlightStripGridClass(count: number): string {
 export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   room,
   currentUser,
+  isAdmin = false,
+  allProfiles = [],
   initialLens = 'none',
   expandNonce,
   minimized,
@@ -250,6 +283,11 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   onSendChat,
   onSendReaction,
   onAddParticipantFriend,
+  onStartWhiteboard,
+  onStopWhiteboard,
+  onSendWhiteboardStroke,
+  onUndoWhiteboardStroke,
+  onClearWhiteboard,
   onStartRoomGame,
   onJoinGameSeat,
   onAssignGamePlayer,
@@ -268,6 +306,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
   const myRole = myParticipant?.role || (isHost ? 'stage' : 'watcher');
   const isOnStage = myRole === 'stage';
   const hasRaisedHand = Boolean(myParticipant?.handRaised);
+  const whiteboardState = room.whiteboard || { active: false, startedByUid: null, strokes: [] };
+  const canEditWhiteboard = Boolean(isHost || isOnStage || isAdmin);
+  const canToggleWhiteboard = canEditWhiteboard;
+  const inviteCandidates = isAdmin && allProfiles.length > 0 ? allProfiles : friendsProfiles;
 
   const stageParticipants = room.participants.filter((p) => p.role === 'stage');
   const watchers = room.participants.filter((p) => p.role === 'watcher');
@@ -1188,7 +1230,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     (p) => !videoStageParticipants.some((vp) => vp.uid === p.uid)
   );
 
-  const hasVideoGrid = videoStageParticipants.length > 0 || Boolean(spotlightScreenStream);
+  const hasVideoGrid =
+    videoStageParticipants.length > 0 ||
+    Boolean(spotlightScreenStream) ||
+    whiteboardState.active;
 
   const bannedFromLive = room.bannedFromLive || [];
   const activeChatBans = (room.chatBans || []).filter(
@@ -1479,12 +1524,14 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
           <RemoteAudioPlayer
             key={`aud_${p.uid}`}
             stream={remoteStreams[p.uid]?.cameraStream || null}
+            minimized={minimized}
             onAutoplayBlocked={() => setAutoplayBlocked(true)}
           />
         ))}
       {remoteSharer && spotlightScreenStream && (
         <RemoteAudioPlayer
           stream={spotlightScreenStream}
+          minimized={minimized}
           onAutoplayBlocked={() => setAutoplayBlocked(true)}
         />
       )}
@@ -1623,9 +1670,28 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
               )}
             </div>
 
-            {/* Top-Right Games & Quick Settings Controls inside Live */}
+            {/* Top-Right Whiteboard, Games & Quick Settings Controls inside Live */}
             {overlayMode !== 'people' && (
               <div className="pointer-events-none absolute top-3 right-3 z-30 flex items-center gap-1.5">
+                {canToggleWhiteboard && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      whiteboardState.active ? onStopWhiteboard() : onStartWhiteboard()
+                    }
+                    aria-label={whiteboardState.active ? 'Hide Whiteboard' : 'Open Whiteboard'}
+                    title={whiteboardState.active ? 'Close Whiteboard' : 'Open Live Whiteboard'}
+                    className={`pointer-events-auto min-h-[34px] px-3 rounded-full backdrop-blur-md border text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                      whiteboardState.active
+                        ? 'bg-emerald-500/90 border-emerald-300/60 text-zinc-950'
+                        : 'bg-black/55 hover:bg-black/75 border-white/15 text-white'
+                    }`}
+                  >
+                    <PenTool className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Board</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setGamePickerOpen(true)}
@@ -1859,8 +1925,29 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
           </div>
         ) : (
           <>
-            {/* Screen Share Spotlight (when active) */}
-            {spotlightScreenStream && (
+            {/* Interactive Collaborative Live Whiteboard Spotlight */}
+            {whiteboardState.active && (
+              <div
+                data-plato-board
+                className={`relative w-full min-h-0 flex flex-col pt-10 sm:pt-11 ${
+                  expandedStage ? 'flex-1' : 'flex-[1.7]'
+                }`}
+              >
+                <LiveWhiteboardBoard
+                  whiteboard={whiteboardState}
+                  currentUid={currentUser.uid}
+                  currentDisplayName={currentUser.displayName}
+                  canEdit={canEditWhiteboard}
+                  onAddStroke={onSendWhiteboardStroke}
+                  onUndo={onUndoWhiteboardStroke}
+                  onClear={onClearWhiteboard}
+                  onStop={canEditWhiteboard ? onStopWhiteboard : undefined}
+                />
+              </div>
+            )}
+
+            {/* Screen Share Spotlight (when active and whiteboard not occupying primary focus) */}
+            {spotlightScreenStream && !whiteboardState.active && (
               <div
                 className={`relative w-full min-h-0 rounded-2xl overflow-hidden bg-black border border-white/10 ${
                   expandedStage ? 'flex-1' : 'flex-[1.6]'
@@ -1899,10 +1986,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
             {/* WhatsApp-Style Zero-Scroll Video Grid OR Centered Audio Stage */}
             {hasVideoGrid ? (
-              videoStageParticipants.length > 0 && !(spotlightScreenStream && expandedStage) && (
+              videoStageParticipants.length > 0 && !((spotlightScreenStream || whiteboardState.active) && expandedStage) && (
                 <div
                   className={`min-h-0 w-full grid gap-1.5 sm:gap-2 ${
-                    spotlightScreenStream
+                    spotlightScreenStream || whiteboardState.active
                       ? `h-28 sm:h-36 shrink-0 ${getSpotlightStripGridClass(videoStageParticipants.length)}`
                       : `flex-1 ${getZeroScrollGridClass(videoStageParticipants.length)}`
                   }`}
@@ -2262,7 +2349,9 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         {panelSubView === 'invite' ? (
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
             <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-bold text-white">Invite Friends (Add with Us)</span>
+              <span className="text-xs font-bold text-white">
+                {isAdmin ? 'Invite Users (Moderator)' : 'Invite Friends (Add with Us)'}
+              </span>
               <button
                 type="button"
                 onClick={() => setPanelSubView('main')}
@@ -2271,55 +2360,57 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
                 Back
               </button>
             </div>
-            {friendsProfiles.length === 0 ? (
+            {inviteCandidates.length === 0 ? (
               <p className="text-xs text-zinc-400 text-center py-6">
                 Add friends first to invite them directly into your live!
               </p>
             ) : (
-              friendsProfiles.map((f) => {
-                const alreadyInRoom = room.participants.some((p) => p.uid === f.uid);
-                const sent = invitedUids.includes(f.uid);
-                return (
-                  <div
-                    key={f.uid}
-                    className="p-2.5 rounded-2xl bg-[#181B25] flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <img
-                        src={f.photoUrl}
-                        alt={f.displayName}
-                        referrerPolicy="no-referrer"
-                        className="w-9 h-9 rounded-full object-cover shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-white truncate">{f.displayName}</p>
-                        <p className="text-[10px] text-zinc-400 truncate">@{f.username}</p>
+              inviteCandidates
+                .filter((f) => f.uid !== currentUser.uid)
+                .map((f) => {
+                  const alreadyInRoom = room.participants.some((p) => p.uid === f.uid);
+                  const sent = invitedUids.includes(f.uid);
+                  return (
+                    <div
+                      key={f.uid}
+                      className="p-2.5 rounded-2xl bg-[#181B25] flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={f.photoUrl}
+                          alt={f.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-9 h-9 rounded-full object-cover shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-white truncate">{f.displayName}</p>
+                          <p className="text-[10px] text-zinc-400 truncate">@{f.username}</p>
+                        </div>
                       </div>
+                      {alreadyInRoom ? (
+                        <span className="text-[11px] font-semibold text-emerald-400 shrink-0">
+                          In room
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={sent}
+                          onClick={() => {
+                            onInviteFriend(f.uid);
+                            setInvitedUids((prev) => [...prev, f.uid]);
+                          }}
+                          className={`min-h-[34px] px-3 rounded-full text-xs font-semibold cursor-pointer shrink-0 ${
+                            sent
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-white text-zinc-950 hover:bg-zinc-200'
+                          }`}
+                        >
+                          {sent ? 'Invited' : 'Invite'}
+                        </button>
+                      )}
                     </div>
-                    {alreadyInRoom ? (
-                      <span className="text-[11px] font-semibold text-emerald-400 shrink-0">
-                        In room
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={sent}
-                        onClick={() => {
-                          onInviteFriend(f.uid);
-                          setInvitedUids((prev) => [...prev, f.uid]);
-                        }}
-                        className={`min-h-[34px] px-3 rounded-full text-xs font-semibold cursor-pointer shrink-0 ${
-                          sent
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-white text-zinc-950 hover:bg-zinc-200'
-                        }`}
-                      >
-                        {sent ? 'Invited' : 'Invite'}
-                      </button>
-                    )}
-                  </div>
-                );
-              })
+                  );
+                })
             )}
           </div>
         ) : panelSubView === 'report' ? (
@@ -2912,23 +3003,52 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
               </button>
             </div>
 
-            {/* Plato Games Launcher inside Live Controls */}
-            <button
-              type="button"
-              onClick={() => {
-                setSettingsOpen(false);
-                setGamePickerOpen(true);
-              }}
-              className="w-full min-h-[44px] px-3.5 rounded-2xl bg-violet-600/20 hover:bg-violet-600/35 border border-violet-400/30 text-white text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer"
-            >
-              <span className="flex items-center gap-2">
-                <Gamepad2 className="w-4 h-4 text-violet-300" />
-                <span>{roomGame ? 'Switch Plato Game / Players' : 'Play Plato Games in Live'}</span>
-              </span>
-              <span className="text-[11px] font-bold text-violet-200">
-                {roomGame ? 'ACTIVE' : 'OPEN'}
-              </span>
-            </button>
+            {/* Interactive Live Whiteboard & Plato Games Launchers */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {canToggleWhiteboard && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    if (whiteboardState.active) {
+                      onStopWhiteboard();
+                    } else {
+                      onStartWhiteboard();
+                    }
+                  }}
+                  className={`w-full min-h-[44px] px-3.5 rounded-2xl border text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer ${
+                    whiteboardState.active
+                      ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-100'
+                      : 'bg-[#1D2230] hover:bg-[#252B3C] border-white/10 text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <PenTool className="w-4 h-4 text-emerald-300" />
+                    <span>{whiteboardState.active ? 'Close Live Whiteboard' : 'Live Whiteboard'}</span>
+                  </span>
+                  <span className="text-[11px] font-bold text-emerald-300">
+                    {whiteboardState.active ? 'ACTIVE' : 'DRAW'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setGamePickerOpen(true);
+                }}
+                className="w-full min-h-[44px] px-3.5 rounded-2xl bg-violet-600/20 hover:bg-violet-600/35 border border-violet-400/30 text-white text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Gamepad2 className="w-4 h-4 text-violet-300" />
+                  <span>{roomGame ? 'Switch Plato Game' : 'Play Plato Games'}</span>
+                </span>
+                <span className="text-[11px] font-bold text-violet-200">
+                  {roomGame ? 'ACTIVE' : 'OPEN'}
+                </span>
+              </button>
+            </div>
 
             {/* Snapchat-style Lenses Strip */}
             <div className="space-y-2">
@@ -3169,6 +3289,11 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         open={stageShareOpen}
         initialIssue={stageShareIssue}
         onClose={() => setStageShareOpen(false)}
+        onStartInteractiveWhiteboard={() => {
+          onStartWhiteboard();
+          setStageShareOpen(false);
+          setSettingsOpen(false);
+        }}
         onStartStream={(result) => {
           setStageShareOpen(false);
           setStageShareIssue(null);

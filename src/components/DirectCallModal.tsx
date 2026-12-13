@@ -211,6 +211,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const [remoteHasVideo, setRemoteHasVideo] = useState(false);
 
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const remoteScreenAudioRef = useRef<HTMLAudioElement | null>(null);
   const callChatScrollRef = useRef<HTMLDivElement | null>(null);
   const overlayChatScrollRef = useRef<HTMLDivElement | null>(null);
   const endArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -251,11 +252,25 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
   };
 
+  const resumeRemoteAudioPlayback = () => {
+    for (const el of [remoteAudioRef.current, remoteScreenAudioRef.current]) {
+      if (!el || !el.srcObject) continue;
+      el.muted = false;
+      el.volume = 1;
+      el.play().catch((err) => {
+        if (err?.name === 'NotAllowedError') {
+          setAutoplayBlocked(true);
+        }
+      });
+    }
+  };
+
   const expandCall = () => {
     requestNotifOnce();
     minimizedRef.current = false;
     pushOverlayHistory('call', callState.callId);
     onMinimizedChange(false);
+    resumeRemoteAudioPlayback();
   };
 
   const minimizeCall = () => {
@@ -263,6 +278,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     minimizedRef.current = true;
     onMinimizedChange(true);
     popOverlayHistoryIfActive(callState.callId);
+    resumeRemoteAudioPlayback();
+    setTimeout(resumeRemoteAudioPlayback, 80);
   };
 
   useEffect(() => {
@@ -828,19 +845,74 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     };
   }, [callState.status, callState.callId]);
 
-  // Attach remote audio element cleanly
+  // Attach remote audio elements cleanly and keep audio playing across minimize/expand
   useEffect(() => {
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.srcObject = remoteCamStream;
-      if (remoteCamStream && remoteCamStream.getAudioTracks().length > 0) {
-        remoteAudioRef.current.play().catch((err) => {
-          if (err?.name === 'NotAllowedError') {
-            setAutoplayBlocked(true);
-          }
-        });
+    const bindAudio = (el: HTMLAudioElement | null, stream: MediaStream | null) => {
+      if (!el) return () => {};
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
       }
+      el.muted = false;
+      el.volume = 1;
+      const playNow = () => {
+        if (stream && stream.getAudioTracks().length > 0) {
+          el.play().catch((err) => {
+            if (err?.name === 'NotAllowedError') {
+              setAutoplayBlocked(true);
+            }
+          });
+        }
+      };
+      playNow();
+      const tracks = stream?.getAudioTracks() || [];
+      tracks.forEach((t) => {
+        t.addEventListener('unmute', playNow);
+      });
+      return () => {
+        tracks.forEach((t) => {
+          t.removeEventListener('unmute', playNow);
+        });
+      };
+    };
+
+    const cleanCam = bindAudio(remoteAudioRef.current, remoteCamStream);
+    const cleanScreen = bindAudio(remoteScreenAudioRef.current, remoteScreenStream);
+    return () => {
+      cleanCam();
+      cleanScreen();
+    };
+  }, [remoteCamStream, remoteScreenStream, minimized]);
+
+  // Periodically retry WebRTC ready/offer handshake while stuck connecting
+  useEffect(() => {
+    if (callState.status !== 'active' || connState === 'connected' || !socketConnected) {
+      return;
     }
-  }, [remoteCamStream]);
+    let attempts = 0;
+    const retryTimer = setInterval(() => {
+      attempts += 1;
+      if (attempts > 8) {
+        clearInterval(retryTimer);
+        return;
+      }
+      const pc = pcRef.current;
+      if (callStateRef.current.direction === 'incoming') {
+        if (!pc || (!pc.remoteDescription && pc.signalingState === 'stable')) {
+          onSendRtcSignal({
+            toUid: callStateRef.current.peer.uid,
+            callId: callStateRef.current.callId,
+            signalType: 'ready',
+            payload: null,
+          });
+        }
+      } else if (callStateRef.current.direction === 'outgoing') {
+        if (!pc || pc.signalingState === 'stable') {
+          void sendOffer(Boolean(pc?.localDescription));
+        }
+      }
+    }, 2500);
+    return () => clearInterval(retryTimer);
+  }, [callState.status, callState.callId, connState, socketConnected]);
 
   // Auto-recover WebRTC if WebSocket drops and reconnects during an active call
   useEffect(() => {
@@ -945,22 +1017,35 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       startCallRingtone(callState.direction === 'incoming' ? 'incoming' : 'outgoing');
       if (callState.direction === 'incoming') {
         void showIncomingCallNotification({
+          callId: callState.callId,
+          calleeUid: currentUser.uid,
+          callerUid: callState.peer.uid,
           peerName: callState.peer.displayName,
+          peerPhoto: callState.peer.photoUrl,
           mode: callState.mode,
           onOpen: expandCall,
         });
       } else {
-        void clearIncomingCallNotification();
+        void clearIncomingCallNotification(callState.callId);
       }
     } else {
       stopCallRingtone();
-      void clearIncomingCallNotification();
+      void clearIncomingCallNotification(callState.callId);
     }
     return () => {
       stopCallRingtone();
-      void clearIncomingCallNotification();
+      void clearIncomingCallNotification(callState.callId);
     };
-  }, [callState.callId, callState.status, callState.direction, callState.mode, callState.peer.displayName]);
+  }, [
+    callState.callId,
+    callState.status,
+    callState.direction,
+    callState.mode,
+    callState.peer.displayName,
+    callState.peer.uid,
+    callState.peer.photoUrl,
+    currentUser.uid,
+  ]);
 
   useEffect(() => {
     const statusText =
@@ -1059,7 +1144,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const unlockAudio = () => {
     setAutoplayBlocked(false);
     unlockCallRingAudio();
-    remoteAudioRef.current?.play().catch(() => {});
+    resumeRemoteAudioPlayback();
   };
 
   const toggleMic = async () => {
@@ -1484,7 +1569,18 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
   return (
     <>
-      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+      <audio
+        ref={remoteAudioRef}
+        autoPlay
+        playsInline
+        className="sr-only w-0 h-0 opacity-0 pointer-events-none"
+      />
+      <audio
+        ref={remoteScreenAudioRef}
+        autoPlay
+        playsInline
+        className="sr-only w-0 h-0 opacity-0 pointer-events-none"
+      />
       {callNotificationBar}
 
       {minimized && hasMiniVideo && (
@@ -1893,7 +1989,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                 </div>
               )}
 
-              {/* Translucent On-Screen Call Chat Stream + Quick Input when Full Drawer Collapsed */}
+              {/* Transparent On-Screen Call Chat Stream + Clear Readable Messages */}
               {!chatOpen && (
                 <div
                   className={`absolute bottom-3 left-3 z-20 flex flex-col gap-1.5 ${
@@ -1916,18 +2012,18 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                           <div
                             key={m.id}
                             onClick={() => setChatOpen(true)}
-                            className={`px-3 py-1.5 rounded-2xl backdrop-blur-sm border text-xs text-white cursor-pointer transition-colors ${
+                            className={`px-3 py-1.5 rounded-2xl backdrop-blur-[2px] border text-xs text-white cursor-pointer transition-colors [text-shadow:0_1px_4px_rgba(0,0,0,0.95)] ${
                               isMod
-                                ? 'bg-amber-500/20 border-amber-300/30'
+                                ? 'bg-amber-500/15 border-amber-300/35'
                                 : isMine
-                                  ? 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-300/20'
-                                  : 'bg-black/25 hover:bg-black/35 border-white/10'
+                                  ? 'bg-violet-500/20 hover:bg-violet-500/30 border-violet-300/25'
+                                  : 'bg-black/15 hover:bg-black/25 border-white/15'
                             }`}
                           >
                             <span className="font-bold text-violet-200 mr-1.5">
                               {isMine ? 'You' : m.displayName}:
                             </span>
-                            <span className="text-zinc-100 break-words">{m.text}</span>
+                            <span className="text-white font-medium break-words">{m.text}</span>
                           </div>
                         );
                       })}
@@ -1952,14 +2048,14 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                       onBlur={() => setTimeout(() => setChatInputFocused(false), 120)}
                       onChange={(e) => setChatDraft(e.target.value)}
                       placeholder="Temp message (clears on end)..."
-                      className="flex-1 min-w-0 h-9 px-3.5 rounded-full bg-black/30 backdrop-blur-md border border-white/15 text-xs text-white placeholder:text-zinc-300/70 focus:outline-none focus:border-violet-400"
+                      className="flex-1 min-w-0 h-9 px-3.5 rounded-full bg-transparent focus:bg-black/25 backdrop-blur-sm border border-white/30 text-xs font-medium text-white placeholder:text-white/80 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)] focus:outline-none focus:border-violet-400"
                     />
                     <button
                       type="submit"
                       disabled={!chatDraft.trim()}
                       onMouseDown={(e) => e.preventDefault()}
                       aria-label="Send temporary call message"
-                      className="w-9 h-9 rounded-full bg-violet-600/90 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
+                      className="w-9 h-9 rounded-full bg-violet-600/80 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 backdrop-blur-sm border border-white/20"
                     >
                       <Send className="w-3.5 h-3.5" />
                     </button>
@@ -1968,16 +2064,16 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
               )}
             </div>
 
-            {/* Semi-Transparent Temporary In-Call Chat Panel */}
+            {/* Transparent Temporary In-Call Chat Panel */}
             {chatOpen && (
-              <aside className="h-64 md:h-full w-full md:w-80 lg:w-96 bg-black/50 md:bg-[#0D1018]/75 backdrop-blur-lg border-t md:border-t-0 md:border-l border-white/12 flex flex-col overflow-hidden shrink-0 z-20 shadow-2xl">
-                <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+              <aside className="h-64 md:h-full w-full md:w-80 lg:w-96 bg-black/30 md:bg-[#0D1018]/50 backdrop-blur-md border-t md:border-t-0 md:border-l border-white/15 flex flex-col overflow-hidden shrink-0 z-20 shadow-2xl">
+                <div className="px-4 py-2.5 border-b border-white/[0.1] flex items-center justify-between gap-2 shrink-0">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <MessageCircle className="w-4 h-4 text-violet-400 shrink-0" />
                       <h3 className="text-sm font-bold text-white truncate">In-Call Chat</h3>
                     </div>
-                    <p className="text-[11px] text-zinc-400 truncate">
+                    <p className="text-[11px] text-zinc-200/80 truncate">
                       Temporary · disappears when call ends
                     </p>
                   </div>
@@ -1996,11 +2092,11 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                   className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2"
                 >
                   {callChatMessages.length === 0 ? (
-                    <div className="h-full flex flex-col items-center justify-center text-center px-4 py-6 space-y-1.5">
-                      <p className="text-xs font-semibold text-zinc-300">
+                    <div className="h-full flex flex-col items-center justify-center text-center px-4 py-6 space-y-1.5 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">
+                      <p className="text-xs font-semibold text-white">
                         No temporary messages yet
                       </p>
-                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                      <p className="text-[11px] text-zinc-200 leading-relaxed">
                         Messages sent here are only visible while this call is active and disappear
                         once it ends.
                       </p>
@@ -2017,23 +2113,23 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                           }`}
                         >
                           <div
-                            className={`max-w-[85%] rounded-2xl px-3 py-1.5 text-xs leading-snug break-words border ${
+                            className={`max-w-[85%] rounded-2xl px-3 py-1.5 text-xs leading-snug break-words border backdrop-blur-[2px] [text-shadow:0_1px_3px_rgba(0,0,0,0.95)] ${
                               isModerator
-                                ? 'bg-amber-500/20 border-amber-400/40 text-amber-100 text-center'
+                                ? 'bg-amber-500/20 border-amber-400/40 text-amber-50 text-center'
                                 : isMine
-                                  ? 'bg-violet-600/75 border-violet-400/25 text-white rounded-br-sm'
-                                  : 'bg-white/10 border-white/10 text-zinc-100 rounded-bl-sm'
+                                  ? 'bg-violet-600/35 border-violet-300/30 text-white rounded-br-sm'
+                                  : 'bg-black/20 border-white/15 text-white rounded-bl-sm'
                             }`}
                           >
                             {!isMine && (
-                              <p className="text-[10px] font-bold opacity-80 mb-0.5">
+                              <p className="text-[10px] font-bold text-violet-200 mb-0.5">
                                 {m.displayName}
                               </p>
                             )}
-                            <p>{m.text}</p>
+                            <p className="font-medium">{m.text}</p>
                             <p
                               className={`text-[9px] mt-0.5 text-right ${
-                                isMine ? 'text-white/70' : 'text-zinc-300/80'
+                                isMine ? 'text-white/80' : 'text-zinc-200/85'
                               }`}
                             >
                               {new Date(m.createdAt).toLocaleTimeString([], {
@@ -2071,7 +2167,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                     onSendCallChat(clean);
                     setChatDraft('');
                   }}
-                  className="p-2.5 border-t border-white/[0.08] bg-black/40 flex items-center gap-2 shrink-0"
+                  className="p-2.5 border-t border-white/[0.1] bg-transparent flex items-center gap-2 shrink-0"
                 >
                   <input
                     type="text"
@@ -2081,14 +2177,14 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                     onBlur={() => setTimeout(() => setChatInputFocused(false), 120)}
                     onChange={(e) => setChatDraft(e.target.value)}
                     placeholder="Type temporary message..."
-                    className="flex-1 min-w-0 h-9 px-3.5 rounded-full bg-white/10 border border-white/15 text-xs text-white placeholder:text-zinc-300/75 focus:outline-none focus:border-violet-400"
+                    className="flex-1 min-w-0 h-9 px-3.5 rounded-full bg-transparent focus:bg-black/25 border border-white/25 text-xs font-medium text-white placeholder:text-white/80 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)] focus:outline-none focus:border-violet-400"
                   />
                   <button
                     type="submit"
                     disabled={!chatDraft.trim()}
                     onMouseDown={(e) => e.preventDefault()}
                     aria-label="Send call chat message"
-                    className="w-9 h-9 rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
+                    className="w-9 h-9 rounded-full bg-violet-600/85 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0"
                   >
                     <Send className="w-4 h-4" />
                   </button>

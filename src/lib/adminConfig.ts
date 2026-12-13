@@ -1,5 +1,4 @@
 export const BOOTSTRAP_ADMIN_EMAILS: ReadonlyArray<string> = [
-  'rahulmathumal@gmail.com',
   'rahul.mathumal211@gmail.com',
 ];
 

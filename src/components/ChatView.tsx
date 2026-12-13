@@ -13,6 +13,7 @@ import {
   Lock,
   Mic,
   MoreHorizontal,
+  MoreVertical,
   Pause,
   Pencil,
   Phone,
@@ -23,8 +24,11 @@ import {
   Reply,
   Send,
   Sparkles,
+  Star,
+  Sticker,
   Trash2,
   Video,
+  Volume2,
   X,
   Zap,
 } from 'lucide-react';
@@ -32,8 +36,10 @@ import {
   addDoc,
   arrayUnion,
   collection,
+  deleteDoc,
   deleteField,
   doc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -42,19 +48,38 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  auth,
   compressImageFileToDataUrl,
   db,
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase';
+import { notifyRecipientMessagePush } from '../lib/callNotification';
 import {
   ConversationRecord,
   MessageRecord,
   PublicProfile,
   ReactionRecord,
+  StickerRecord,
 } from '../types';
 import { formatCompactLastSeen, getTimestampMs, resolveLastSeenMs } from '../lib/presence';
+import {
+  describeStickerSound,
+  loadRecentStickerIds,
+  MAX_STICKER_AUDIO_CHARS,
+  MAX_STICKER_IMAGE_CHARS,
+  playStickerSound,
+  saveRecentStickerId,
+  stopStickerSound,
+} from '../lib/stickers';
 import { FullProfileModal } from './FullProfileModal';
+import {
+  SendStickerInput,
+  StickerDrawer,
+  ToggleFavoriteInput,
+} from './stickers/StickerDrawer';
+import { StickerSavePayload, StickerStudioModal } from './stickers/StickerStudioModal';
+import { StickerImportModal } from './stickers/StickerImportModal';
 
 const MAX_VOICE_SECONDS = 42;
 const MAX_MEDIA_DATAURL_CHARS = 340000;
@@ -391,6 +416,7 @@ interface ChatViewProps {
   onlineUids: string[];
   lastSeenByUid?: Record<string, number>;
   typingByConvo?: Record<string, string>;
+  inChatByConvo?: Record<string, string>;
   pendingReactions: ReactionRecord[];
   selectedConversationId: string | null;
   unreadConversationIds?: Set<string>;
@@ -483,6 +509,10 @@ function summarizeMessage(msg: MessageRecord): string {
       return `Canceled ${kind.toLowerCase()}`;
     }
   }
+  if (msg.isSticker) {
+    const base = msg.stickerAudioUrl ? '🔊 Sticker' : 'Sticker';
+    return msg.stickerName ? `${base}: ${msg.stickerName}` : base;
+  }
   if (msg.text) return msg.text;
   if (isAudioMediaUrl(msg.mediaUrl)) return 'Voice message';
   if (msg.mediaUrl) return 'Photo';
@@ -529,6 +559,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onlineUids,
   lastSeenByUid,
   typingByConvo,
+  inChatByConvo,
   pendingReactions,
   selectedConversationId,
   unreadConversationIds,
@@ -567,6 +598,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewProgress, setPreviewProgress] = useState(0);
   const [peerProfileOpen, setPeerProfileOpen] = useState(false);
+  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [confirmDeleteConvo, setConfirmDeleteConvo] = useState<ConversationRecord | null>(null);
+  const [convoActionMenu, setConvoActionMenu] = useState<ConversationRecord | null>(null);
+  const [deletingConvo, setDeletingConvo] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -578,15 +613,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   // Message Long-press, Edit, Delete, Reply & Forward state
   const [actionMessage, setActionMessage] = useState<MessageRecord | null>(null);
+  const [confirmDeleteMessage, setConfirmDeleteMessage] = useState<{
+    msg: MessageRecord;
+    mode: 'me' | 'everyone';
+  } | null>(null);
+  const [deletingMessage, setDeletingMessage] = useState(false);
   const [editingMessage, setEditingMessage] = useState<MessageRecord | null>(null);
   const [replyingTo, setReplyingTo] = useState<MessageRecord | null>(null);
   const [forwardingMessage, setForwardingMessage] = useState<MessageRecord | null>(null);
   const [forwardingToUid, setForwardingToUid] = useState<string | null>(null);
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
 
+  // Custom, Imported & Sound Stickers state
+  const [stickerDrawerOpen, setStickerDrawerOpen] = useState(false);
+  const [stickerStudioTarget, setStickerStudioTarget] = useState<
+    Partial<StickerRecord> | null | undefined
+  >(undefined);
+  const [stickerImportOpen, setStickerImportOpen] = useState(false);
+  const [userStickers, setUserStickers] = useState<StickerRecord[]>([]);
+  const [recentStickerIds, setRecentStickerIds] = useState<string[]>(() =>
+    loadRecentStickerIds(currentUser.uid)
+  );
+  const [playingSoundMsgId, setPlayingSoundMsgId] = useState<string | null>(null);
+  const [stickerSheetMsg, setStickerSheetMsg] = useState<MessageRecord | null>(null);
+
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const seenStickerSoundIdsRef = useRef<Set<string>>(new Set());
+  const stickerSoundHydratedConvoRef = useRef<string | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const convoLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const convoLongPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const convoSuppressClickRef = useRef(false);
   const swipeGestureRef = useRef<{
     msg: MessageRecord;
     pointerId: number;
@@ -626,8 +684,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     releasedEarly: false,
   });
 
+  const visibleConversations = conversations.filter(
+    (c) => !(c.hiddenForUids || []).includes(currentUser.uid)
+  );
   const selectedConvo =
-    conversations.find((c) => c.id === selectedConversationId) || null;
+    visibleConversations.find((c) => c.id === selectedConversationId) || null;
   const peerUid = selectedConvo
     ? selectedConvo.participants.find((id) => id !== currentUser.uid) || ''
     : '';
@@ -646,6 +707,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const peerLastSeenLabel = !isPeerOnline ? formatCompactLastSeen(peerLastSeenMs, nowMs) : null;
   const isPeerTyping = Boolean(
     selectedConvo && peerUid && typingByConvo?.[selectedConvo.id] === peerUid
+  );
+  const isPeerInChat = Boolean(
+    selectedConvo && peerUid && inChatByConvo?.[selectedConvo.id] === peerUid
   );
 
   const markingReceiptsRef = useRef<Set<string>>(new Set());
@@ -704,6 +768,66 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     return () => unsub();
   }, [selectedConvo?.id, currentUser.uid]);
+
+  // Subscribe to user's custom, imported & favorite stickers
+  useEffect(() => {
+    setRecentStickerIds(loadRecentStickerIds(currentUser.uid));
+    const q = query(
+      collection(db, 'userStickers'),
+      where('ownerUid', '==', currentUser.uid),
+      limit(250)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const rows: StickerRecord[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<StickerRecord, 'id'>),
+          }))
+          .sort((a, b) => {
+            const bSec = (b.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
+            const aSec = (a.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
+            return bSec - aSec;
+          });
+        setUserStickers(rows);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'userStickers')
+    );
+    return () => unsub();
+  }, [currentUser.uid]);
+
+  // Auto-play newly arrived incoming sound stickers without blasting old chat history
+  useEffect(() => {
+    if (!selectedConvo) {
+      stickerSoundHydratedConvoRef.current = null;
+      seenStickerSoundIdsRef.current.clear();
+      return;
+    }
+    if (stickerSoundHydratedConvoRef.current !== selectedConvo.id) {
+      if (messages.length > 0) {
+        stickerSoundHydratedConvoRef.current = selectedConvo.id;
+        seenStickerSoundIdsRef.current = new Set(messages.map((m) => m.id));
+      }
+      return;
+    }
+
+    for (const msg of messages) {
+      if (seenStickerSoundIdsRef.current.has(msg.id)) continue;
+      seenStickerSoundIdsRef.current.add(msg.id);
+      if (
+        msg.senderId !== currentUser.uid &&
+        !msg.deletedForEveryone &&
+        msg.isSticker &&
+        msg.stickerAudioUrl
+      ) {
+        setPlayingSoundMsgId(msg.id);
+        void playStickerSound(msg.stickerAudioUrl, () => {
+          setPlayingSoundMsgId((cur) => (cur === msg.id ? null : cur));
+        });
+      }
+    }
+  }, [selectedConvo?.id, messages, currentUser.uid]);
 
   // Mark incoming messages as delivered (always) and seen (when tab is visible & focused)
   useEffect(() => {
@@ -869,10 +993,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     stopTypingSignal();
     setPeerProfileOpen(false);
+    setThreadMenuOpen(false);
+    setReportMenuOpen(false);
     setActionMessage(null);
     setEditingMessage(null);
     setReplyingTo(null);
     setForwardingMessage(null);
+    setStickerDrawerOpen(false);
+    setStickerSheetMsg(null);
+    stopStickerSound();
+    setPlayingSoundMsgId(null);
     setSwipeOffsets({});
     cleanupVoiceSession();
   }, [selectedConvo?.id]);
@@ -880,7 +1010,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     return () => {
       stopTypingSignal();
+      stopStickerSound();
       if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      if (convoLongPressTimerRef.current) clearTimeout(convoLongPressTimerRef.current);
       if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
       stopLiveWaveformMeter();
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -894,6 +1026,45 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, []);
 
+  const clearConvoLongPress = () => {
+    if (convoLongPressTimerRef.current) {
+      clearTimeout(convoLongPressTimerRef.current);
+      convoLongPressTimerRef.current = null;
+    }
+    convoLongPressStartRef.current = null;
+  };
+
+  const handleConvoPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    convo: ConversationRecord
+  ) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    clearConvoLongPress();
+    convoSuppressClickRef.current = false;
+    convoLongPressStartRef.current = { x: e.clientX, y: e.clientY };
+    convoLongPressTimerRef.current = setTimeout(() => {
+      convoLongPressTimerRef.current = null;
+      convoLongPressStartRef.current = null;
+      convoSuppressClickRef.current = true;
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(15);
+        } catch {
+          // ignore
+        }
+      }
+      setConvoActionMenu(convo);
+    }, 450);
+  };
+
+  const handleConvoPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const start = convoLongPressStartRef.current;
+    if (!start) return;
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
+      clearConvoLongPress();
+    }
+  };
+
   const flashStatus = (msg: string) => {
     setStatusNotice(msg);
     setTimeout(() => {
@@ -901,9 +1072,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }, 2400);
   };
 
-  const visibleMessages = messages.filter(
-    (m) => !(m.hiddenForUids || []).includes(currentUser.uid)
-  );
+  const myClearedAtMs = selectedConvo?.clearedAtByUid?.[currentUser.uid]
+    ? getTimestampMs(selectedConvo.clearedAtByUid[currentUser.uid])
+    : null;
+
+  const visibleMessages = messages.filter((m) => {
+    if ((m.hiddenForUids || []).includes(currentUser.uid)) return false;
+    if (myClearedAtMs) {
+      const msgMs = getTimestampMs(m.createdAt);
+      if (msgMs && msgMs <= myClearedAtMs) return false;
+    }
+    return true;
+  });
 
   const sendMessage = async (payloadText: string, mediaUrl = '', customLastMessage?: string) => {
     if (!selectedConvo) return;
@@ -982,9 +1162,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
         lastMessage: lastLabel,
         lastSenderId: currentUser.uid,
         updatedAt: serverTimestamp(),
+        hiddenForUids: [],
         lastMessageDeliveredAt: deleteField(),
         lastMessageSeenAt: deleteField(),
       });
+      const peerUid = selectedConvo.participants.find((id) => id !== currentUser.uid);
+      if (peerUid) {
+        void notifyRecipientMessagePush({
+          getIdToken: async () => (auth.currentUser ? await auth.currentUser.getIdToken() : null),
+          toUid: peerUid,
+          conversationId: selectedConvo.id,
+          previewText: lastLabel,
+          senderName: currentUser.displayName,
+          senderPhoto: currentUser.photoUrl,
+        });
+      }
       setText('');
       setReplyingTo(null);
     } catch (err) {
@@ -992,6 +1184,210 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setSendError('Could not send message. Please check your connection.');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSendSticker = async (sticker: SendStickerInput) => {
+    if (!selectedConvo) return;
+    if (!sticker.imageUrl || sticker.imageUrl.length > MAX_STICKER_IMAGE_CHARS) {
+      setSendError('Sticker image is too large.');
+      return;
+    }
+    if (sticker.audioUrl && sticker.audioUrl.length > MAX_STICKER_AUDIO_CHARS) {
+      setSendError('Sticker sound clip is too large.');
+      return;
+    }
+
+    stopTypingSignal();
+    setSending(true);
+    setSendError(null);
+    const nextRecent = saveRecentStickerId(currentUser.uid, sticker.id);
+    setRecentStickerIds(nextRecent);
+
+    const ownedSticker = userStickers.find(
+      (s) => s.id === sticker.id || s.imageUrl === sticker.imageUrl
+    );
+    if (ownedSticker) {
+      void updateDoc(doc(db, 'userStickers', ownedSticker.id), {
+        lastUsedMs: Math.floor(Date.now()),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    const replyPreview = replyingTo ? summarizeMessage(replyingTo).slice(0, 180) : '';
+    const cleanStickerName = (sticker.name || 'Sticker').trim().slice(0, 60) || 'Sticker';
+    try {
+      await addDoc(collection(db, 'conversations', selectedConvo.id, 'messages'), {
+        conversationId: selectedConvo.id,
+        participants: selectedConvo.participants,
+        senderId: currentUser.uid,
+        text: '',
+        mediaUrl: sticker.imageUrl,
+        isSticker: true,
+        stickerName: cleanStickerName,
+        ...(sticker.audioUrl ? { stickerAudioUrl: sticker.audioUrl } : {}),
+        ...(replyPreview ? { replyPreview } : {}),
+        createdAt: serverTimestamp(),
+      });
+
+      await updateDoc(doc(db, 'conversations', selectedConvo.id), {
+        lastMessage: sticker.audioUrl ? '🔊 Sticker' : 'Sticker',
+        lastSenderId: currentUser.uid,
+        updatedAt: serverTimestamp(),
+        hiddenForUids: [],
+        lastMessageDeliveredAt: deleteField(),
+        lastMessageSeenAt: deleteField(),
+      });
+      const peerUid = selectedConvo.participants.find((id) => id !== currentUser.uid);
+      if (peerUid) {
+        void notifyRecipientMessagePush({
+          getIdToken: async () => (auth.currentUser ? await auth.currentUser.getIdToken() : null),
+          toUid: peerUid,
+          conversationId: selectedConvo.id,
+          previewText: sticker.audioUrl ? `🔊 ${cleanStickerName}` : `Sticker: ${cleanStickerName}`,
+          senderName: currentUser.displayName,
+          senderPhoto: currentUser.photoUrl,
+        });
+      }
+      setReplyingTo(null);
+    } catch (err) {
+      console.error('Failed to send sticker', err);
+      setSendError('Could not send sticker. Please check your connection.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSaveStudioSticker = async (payload: StickerSavePayload, andSend: boolean) => {
+    const cleanName = payload.name.trim().slice(0, 60) || 'Custom Sticker';
+    const cleanPack = payload.packName.trim().slice(0, 48) || 'My Stickers';
+    const cleanTags = payload.tags
+      .map((t) => String(t).trim().slice(0, 24))
+      .filter(Boolean)
+      .slice(0, 8);
+    const cleanAudio = (payload.audioUrl || '').slice(0, MAX_STICKER_AUDIO_CHARS);
+
+    let savedId = payload.id || '';
+    const existingOwned = payload.id
+      ? userStickers.find((s) => s.id === payload.id && s.ownerUid === currentUser.uid)
+      : undefined;
+
+    if (existingOwned) {
+      await updateDoc(doc(db, 'userStickers', existingOwned.id), {
+        name: cleanName,
+        packName: cleanPack,
+        imageUrl: payload.imageUrl,
+        audioUrl: cleanAudio,
+        tags: cleanTags,
+        lastUsedMs: Math.floor(Date.now()),
+        updatedAt: serverTimestamp(),
+      });
+      savedId = existingOwned.id;
+      flashStatus('Sticker updated');
+    } else {
+      const ref = await addDoc(collection(db, 'userStickers'), {
+        ownerUid: currentUser.uid,
+        name: cleanName,
+        packName: cleanPack,
+        imageUrl: payload.imageUrl,
+        audioUrl: cleanAudio,
+        isFavorite: true,
+        lastUsedMs: Math.floor(Date.now()),
+        source: 'created',
+        tags: cleanTags,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      savedId = ref.id;
+      flashStatus('Saved to My Stickers');
+    }
+
+    setStickerStudioTarget(undefined);
+    if (andSend && selectedConvo) {
+      if (cleanAudio) {
+        void playStickerSound(cleanAudio);
+      }
+      await handleSendSticker({
+        id: savedId || `custom_${Date.now()}`,
+        name: cleanName,
+        imageUrl: payload.imageUrl,
+        audioUrl: cleanAudio,
+      });
+      setStickerDrawerOpen(false);
+    }
+  };
+
+  const handleImportStickers = async (
+    packName: string,
+    items: Array<{ name: string; imageUrl: string; audioUrl: string }>
+  ) => {
+    const cleanPack = packName.trim().slice(0, 48) || 'WhatsApp Pack';
+    const batch = writeBatch(db);
+    let count = 0;
+    for (const item of items.slice(0, 30)) {
+      if (!item.imageUrl || item.imageUrl.length > 220000) continue;
+      const ref = doc(collection(db, 'userStickers'));
+      batch.set(ref, {
+        ownerUid: currentUser.uid,
+        name: item.name.trim().slice(0, 60) || 'Imported Sticker',
+        packName: cleanPack,
+        imageUrl: item.imageUrl,
+        audioUrl: (item.audioUrl || '').slice(0, 220000),
+        isFavorite: false,
+        source: 'imported',
+        tags: ['imported'],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      count += 1;
+    }
+    if (count > 0) {
+      await batch.commit();
+      flashStatus(`Imported ${count} sticker${count === 1 ? '' : 's'} to ${cleanPack}`);
+    }
+    setStickerImportOpen(false);
+  };
+
+  const handleToggleFavoriteSticker = async (sticker: ToggleFavoriteInput) => {
+    try {
+      const existing = userStickers.find(
+        (s) => (sticker.id && s.id === sticker.id) || s.imageUrl === sticker.imageUrl
+      );
+      if (existing) {
+        const nextFav = !existing.isFavorite;
+        await updateDoc(doc(db, 'userStickers', existing.id), {
+          isFavorite: nextFav,
+          updatedAt: serverTimestamp(),
+        });
+        flashStatus(nextFav ? 'Added to Favorites' : 'Removed from Favorites');
+      } else {
+        await addDoc(collection(db, 'userStickers'), {
+          ownerUid: currentUser.uid,
+          name: (sticker.name || 'Sticker').trim().slice(0, 60) || 'Sticker',
+          packName: (sticker.packName || 'Saved Favorites').trim().slice(0, 48) || 'Saved Favorites',
+          imageUrl: sticker.imageUrl,
+          audioUrl: (sticker.audioUrl || '').slice(0, 220000),
+          isFavorite: true,
+          source: 'saved',
+          tags: (sticker.tags || []).map((t) => String(t).trim().slice(0, 24)).filter(Boolean).slice(0, 8),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        flashStatus('Added to Favorites');
+      }
+    } catch (err) {
+      setSendError('Could not update sticker favorite.');
+      handleFirestoreError(err, OperationType.WRITE, 'userStickers');
+    }
+  };
+
+  const handleDeleteCustomSticker = async (sticker: StickerRecord) => {
+    try {
+      await deleteDoc(doc(db, 'userStickers', sticker.id));
+      flashStatus('Sticker deleted');
+    } catch (err) {
+      setSendError('Could not delete sticker.');
+      handleFirestoreError(err, OperationType.DELETE, `userStickers/${sticker.id}`);
     }
   };
 
@@ -1025,6 +1421,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
       await updateDoc(doc(db, 'conversations', selectedConvo.id, 'messages', msg.id), {
         text: '',
         mediaUrl: '',
+        ...(msg.stickerAudioUrl ? { stickerAudioUrl: '' } : {}),
+        archivedText: msg.text || '',
+        archivedMediaUrl: msg.mediaUrl || '',
+        deletedByUid: currentUser.uid,
         deletedForEveryone: true,
         deletedAt: serverTimestamp(),
       });
@@ -1049,6 +1449,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const handleDeleteConversation = async (convo: ConversationRecord) => {
+    if (deletingConvo) return;
+    setDeletingConvo(true);
+    setSendError(null);
+    try {
+      await updateDoc(doc(db, 'conversations', convo.id), {
+        hiddenForUids: arrayUnion(currentUser.uid),
+        [`clearedAtByUid.${currentUser.uid}`]: serverTimestamp(),
+      });
+      setConfirmDeleteConvo(null);
+      setThreadMenuOpen(false);
+      setReportMenuOpen(false);
+      if (selectedConversationId === convo.id) {
+        onSelectConversation(null);
+      }
+      flashStatus('Conversation deleted');
+    } catch (err) {
+      setSendError('Could not delete conversation.');
+      handleFirestoreError(err, OperationType.UPDATE, `conversations/${convo.id}`);
+    } finally {
+      setDeletingConvo(false);
+    }
+  };
+
   const handleForwardToUser = async (target: PublicProfile) => {
     if (!forwardingMessage || forwardingToUid) return;
     if (forwardingMessage.deletedForEveryone) {
@@ -1070,8 +1494,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const fwdParticipants = [currentUser.uid, target.uid].sort();
       const fwdText = forwardingMessage.text || '';
       const fwdMedia = forwardingMessage.mediaUrl || '';
-      const lastLabel =
-        fwdText || (isAudioMediaUrl(fwdMedia) ? 'Forwarded voice message' : 'Forwarded a photo');
+      const isFwdSticker = Boolean(forwardingMessage.isSticker && fwdMedia);
+      const lastLabel = isFwdSticker
+        ? forwardingMessage.stickerAudioUrl
+          ? '🔊 Sticker'
+          : 'Sticker'
+        : fwdText || (isAudioMediaUrl(fwdMedia) ? 'Forwarded voice message' : 'Forwarded a photo');
 
       await addDoc(collection(db, 'conversations', targetConvId, 'messages'), {
         conversationId: targetConvId,
@@ -1079,6 +1507,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
         senderId: currentUser.uid,
         text: fwdText,
         mediaUrl: fwdMedia,
+        ...(isFwdSticker
+          ? {
+              isSticker: true,
+              stickerName: (forwardingMessage.stickerName || 'Sticker').slice(0, 60),
+              ...(forwardingMessage.stickerAudioUrl
+                ? { stickerAudioUrl: forwardingMessage.stickerAudioUrl }
+                : {}),
+            }
+          : {}),
         isForwarded: true,
         createdAt: serverTimestamp(),
       });
@@ -1087,8 +1524,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
         lastMessage: lastLabel.slice(0, 480),
         lastSenderId: currentUser.uid,
         updatedAt: serverTimestamp(),
+        hiddenForUids: [],
         lastMessageDeliveredAt: deleteField(),
         lastMessageSeenAt: deleteField(),
+      });
+
+      void notifyRecipientMessagePush({
+        getIdToken: async () => (auth.currentUser ? await auth.currentUser.getIdToken() : null),
+        toUid: target.uid,
+        conversationId: targetConvId,
+        previewText: lastLabel,
+        senderName: currentUser.displayName,
+        senderPhoto: currentUser.photoUrl,
       });
 
       setForwardingMessage(null);
@@ -1612,7 +2059,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {/* Conversations List */}
         <div className="space-y-3">
           <h2 className="font-display text-lg font-bold text-white">Conversations</h2>
-          {conversations.length === 0 ? (
+          {visibleConversations.length === 0 ? (
             <div className="bg-[#14161D] border border-white/[0.08] rounded-3xl p-6 text-center space-y-2">
               <p className="text-sm font-semibold text-white">No conversations yet</p>
               <p className="text-xs text-zinc-400">
@@ -1621,7 +2068,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {conversations.map((convo) => {
+              {visibleConversations.map((convo) => {
                 const otherUid = convo.participants.find((id) => id !== currentUser.uid) || '';
                 const other = allKnownProfiles.get(otherUid);
                 const isOnline = onlineUids.includes(otherUid);
@@ -1636,14 +2083,37 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 const isSelected = selectedConvo?.id === convo.id;
                 const isUnread = Boolean(unreadConversationIds?.has(convo.id));
                 const convoTyping = Boolean(otherUid && typingByConvo?.[convo.id] === otherUid);
+                const convoInChat = Boolean(otherUid && inChatByConvo?.[convo.id] === otherUid);
                 const isLastMine = convo.lastSenderId === currentUser.uid;
+                const myConvoClearedMs = convo.clearedAtByUid?.[currentUser.uid]
+                  ? getTimestampMs(convo.clearedAtByUid[currentUser.uid])
+                  : null;
+                const convoUpdatedMs = getTimestampMs(convo.updatedAt);
+                const hasMessagesAfterClear =
+                  !myConvoClearedMs || !convoUpdatedMs || convoUpdatedMs > myConvoClearedMs;
 
                 return (
                   <button
                     key={convo.id}
                     type="button"
-                    onClick={() => onSelectConversation(convo.id)}
-                    className={`w-full min-h-[68px] p-2.5 rounded-2xl flex items-center gap-3.5 text-left transition-colors cursor-pointer ${
+                    onPointerDown={(e) => handleConvoPointerDown(e, convo)}
+                    onPointerMove={handleConvoPointerMove}
+                    onPointerUp={clearConvoLongPress}
+                    onPointerCancel={clearConvoLongPress}
+                    onPointerLeave={clearConvoLongPress}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      clearConvoLongPress();
+                      setConvoActionMenu(convo);
+                    }}
+                    onClick={() => {
+                      if (convoSuppressClickRef.current) {
+                        convoSuppressClickRef.current = false;
+                        return;
+                      }
+                      onSelectConversation(convo.id);
+                    }}
+                    className={`w-full min-h-[68px] p-2.5 rounded-2xl flex items-center gap-3.5 text-left cursor-pointer select-none transition-colors ${
                       isSelected ? 'bg-[#1D202C]' : 'hover:bg-[#151720]'
                     }`}
                   >
@@ -1684,6 +2154,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <p className="text-xs text-emerald-400 font-semibold truncate mt-0.5">
                           typing...
                         </p>
+                      ) : convoInChat ? (
+                        <p className="text-xs text-[#25D366] font-semibold truncate mt-0.5">
+                          In chat
+                        </p>
                       ) : (
                         <div
                           className={`flex items-center gap-1 text-xs truncate mt-0.5 ${
@@ -1691,6 +2165,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           }`}
                         >
                           {isLastMine &&
+                            hasMessagesAfterClear &&
                             (convo.lastMessageSeenAt ? (
                               <CheckCheck
                                 className="w-3.5 h-3.5 text-[#25D366] shrink-0"
@@ -1708,7 +2183,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               />
                             ))}
                           <span className="truncate">
-                            {convo.lastMessage} · {formatTimestamp(convo.updatedAt)}
+                            {hasMessagesAfterClear
+                              ? `${convo.lastMessage} · ${formatTimestamp(convo.updatedAt)}`
+                              : 'Say hi!'}
                           </span>
                         </div>
                       )}
@@ -1772,9 +2249,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         className="w-full h-full object-cover"
                       />
                     )}
-                    {isPeerOnline && (
-                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#12141C]" />
-                    )}
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-[15px] font-bold text-white leading-tight truncate">
@@ -1783,6 +2257,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     {isPeerTyping ? (
                       <p className="text-[11px] text-[#25D366] font-semibold leading-tight truncate">
                         typing...
+                      </p>
+                    ) : isPeerInChat ? (
+                      <p className="text-[11px] text-[#25D366] font-semibold leading-tight inline-flex items-center gap-1 truncate max-w-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#25D366] shrink-0" />
+                        <span>In chat</span>
                       </p>
                     ) : isPeerOnline ? (
                       <p className="text-[11px] text-emerald-400 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
@@ -1826,26 +2305,65 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </button>
                   </>
                 )}
-                {onReportConversation && peerUid && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReportSent(false);
-                      setReportMenuOpen((v) => !v);
-                    }}
-                    aria-label="Report conversation"
-                    title="Report user or message"
-                    className="w-8 h-8 rounded-full bg-[#1C1F2B] hover:bg-rose-500/20 text-zinc-300 hover:text-rose-200 flex items-center justify-center cursor-pointer transition-colors"
-                  >
-                    <Flag className="w-3.5 h-3.5" />
-                  </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReportMenuOpen(false);
+                    setReportSent(false);
+                    setThreadMenuOpen((v) => !v);
+                  }}
+                  aria-label="Conversation options"
+                  title="Conversation options"
+                  className="w-8 h-8 rounded-full bg-[#1C1F2B] hover:bg-[#272B3A] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  <MoreVertical className="w-3.5 h-3.5" />
+                </button>
+
+                {threadMenuOpen && (
+                  <div className="absolute right-0 top-11 z-30 w-56 rounded-2xl bg-[#161923] border border-white/15 p-1.5 shadow-2xl space-y-1">
+                    {onReportConversation && peerUid && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setThreadMenuOpen(false);
+                          setReportSent(false);
+                          setReportMenuOpen(true);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl hover:bg-white/[0.06] text-left text-xs font-medium text-zinc-200 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Flag className="w-3.5 h-3.5 text-amber-300" />
+                        <span>Report user</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThreadMenuOpen(false);
+                        setConfirmDeleteConvo(selectedConvo);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl hover:bg-rose-500/15 text-left text-xs font-semibold text-rose-300 flex items-center gap-2.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete conversation</span>
+                    </button>
+                  </div>
                 )}
 
                 {reportMenuOpen && onReportConversation && peerUid && (
                   <div className="absolute right-0 top-11 z-30 w-64 rounded-2xl bg-[#161923] border border-white/15 p-3 shadow-2xl space-y-1.5">
-                    <p className="text-xs font-bold text-white px-1 pb-1">
-                      Report {peerProfile?.displayName || 'User'}
-                    </p>
+                    <div className="flex items-center justify-between px-1 pb-1">
+                      <p className="text-xs font-bold text-white">
+                        Report {peerProfile?.displayName || 'User'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setReportMenuOpen(false)}
+                        className="text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                     {reportSent ? (
                       <p className="text-xs text-emerald-300 px-1 py-2">
                         Report sent to moderation team.
@@ -2026,7 +2544,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         (() => {
                           const hasText = Boolean(msg.text && msg.text.trim().length > 0);
                           const isAudio = Boolean(msg.mediaUrl && isAudioMediaUrl(msg.mediaUrl));
-                          const isImageOnly = Boolean(msg.mediaUrl && !isAudio && !hasText);
+                          const isStickerMsg = Boolean(msg.isSticker && !isDeleted && msg.mediaUrl);
+                          const isImageOnly = Boolean(msg.mediaUrl && !isAudio && !hasText && !isStickerMsg);
                           const statusMeta = (
                             <>
                               {Boolean(msg.editedAt) && <span>Edited</span>}
@@ -2052,6 +2571,83 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                 ))}
                             </>
                           );
+
+                          if (isStickerMsg) {
+                            const isPlayingThisSound = playingSoundMsgId === msg.id;
+                            return (
+                              <div className="space-y-1">
+                                {msg.isForwarded && (
+                                  <div className="flex items-center gap-1 text-[10px] font-semibold italic text-zinc-400 px-1">
+                                    <Forward className="w-3 h-3" />
+                                    <span>Forwarded</span>
+                                  </div>
+                                )}
+                                {msg.replyPreview && (
+                                  <div className="px-2.5 py-1 rounded-xl bg-[#191C26]/90 border-l-2 border-violet-400 text-[11px] leading-snug text-zinc-300 line-clamp-2 max-w-[180px]">
+                                    {msg.replyPreview}
+                                  </div>
+                                )}
+                                <div className="relative inline-block group/sticker">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (msg.stickerAudioUrl) {
+                                        if (isPlayingThisSound) {
+                                          stopStickerSound();
+                                          setPlayingSoundMsgId(null);
+                                        } else {
+                                          setPlayingSoundMsgId(msg.id);
+                                          void playStickerSound(msg.stickerAudioUrl, () => {
+                                            setPlayingSoundMsgId((cur) => (cur === msg.id ? null : cur));
+                                          });
+                                        }
+                                      }
+                                      setStickerSheetMsg(msg);
+                                    }}
+                                    title={msg.stickerName || 'Sticker'}
+                                    className="block rounded-2xl p-1 cursor-pointer active:scale-95 transition-transform"
+                                  >
+                                    <img
+                                      src={msg.mediaUrl}
+                                      alt={msg.stickerName || 'Sticker'}
+                                      referrerPolicy="no-referrer"
+                                      className="w-36 h-36 sm:w-40 sm:h-40 object-contain drop-shadow-[0_6px_16px_rgba(0,0,0,0.45)]"
+                                    />
+                                  </button>
+
+                                  {msg.stickerAudioUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (isPlayingThisSound) {
+                                          stopStickerSound();
+                                          setPlayingSoundMsgId(null);
+                                        } else {
+                                          setPlayingSoundMsgId(msg.id);
+                                          void playStickerSound(msg.stickerAudioUrl, () => {
+                                            setPlayingSoundMsgId((cur) => (cur === msg.id ? null : cur));
+                                          });
+                                        }
+                                      }}
+                                      aria-label={isPlayingThisSound ? 'Stop sticker sound' : 'Play sticker sound'}
+                                      className={`absolute top-1 right-1 w-7 h-7 rounded-full flex items-center justify-center shadow-lg cursor-pointer transition-transform ${
+                                        isPlayingThisSound
+                                          ? 'bg-emerald-400 text-black scale-110'
+                                          : 'bg-black/75 hover:bg-emerald-500 text-emerald-300 hover:text-white border border-emerald-400/40'
+                                      }`}
+                                    >
+                                      <Volume2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+
+                                  <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-full bg-black/70 backdrop-blur-sm inline-flex items-center gap-1 text-[10px] leading-none text-white whitespace-nowrap select-none">
+                                    {statusMeta}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          }
 
                           return (
                             <div
@@ -2246,6 +2842,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </button>
                 </div>
               </div>
+            )}
+
+            {/* WhatsApp-style Sticker Drawer */}
+            {stickerDrawerOpen && voiceState === 'idle' && !editingMessage && (
+              <StickerDrawer
+                currentUserUid={currentUser.uid}
+                userStickers={userStickers}
+                recentIds={recentStickerIds}
+                onSendSticker={handleSendSticker}
+                onToggleFavorite={handleToggleFavoriteSticker}
+                onDeleteCustomSticker={handleDeleteCustomSticker}
+                onOpenStudio={(target) => setStickerStudioTarget(target ?? null)}
+                onOpenImport={() => setStickerImportOpen(true)}
+                onClose={() => setStickerDrawerOpen(false)}
+              />
             )}
 
             {/* Composer */}
@@ -2482,18 +3093,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   ) : (
                     <>
                       {!editingMessage && (
-                        <label
-                          aria-label="Send photo"
-                          className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                        >
-                          <ImageIcon className="w-5 h-5" />
-                          <input
-                            type="file"
-                            accept="image/*"
-                            onChange={handlePhotoUpload}
-                            className="hidden"
-                          />
-                        </label>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setStickerDrawerOpen((open) => !open)}
+                            aria-label="Open stickers"
+                            title="Stickers, Create & Import"
+                            className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                              stickerDrawerOpen
+                                ? 'bg-violet-600 text-white'
+                                : 'bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-200'
+                            }`}
+                          >
+                            <Sticker className="w-5 h-5" />
+                          </button>
+
+                          <label
+                            aria-label="Send photo"
+                            className="min-w-[44px] min-h-[44px] rounded-full bg-[#1C1F2A] hover:bg-[#262A38] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                          >
+                            <ImageIcon className="w-5 h-5" />
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={handlePhotoUpload}
+                              className="hidden"
+                            />
+                          </label>
+                        </>
                       )}
 
                       <input
@@ -2672,7 +3299,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     isWithinOneHourWindow(actionMessage) && (
                       <button
                         type="button"
-                        onClick={() => void handleDeleteForEveryone(actionMessage)}
+                        onClick={() => {
+                          const target = actionMessage;
+                          setActionMessage(null);
+                          setConfirmDeleteMessage({ msg: target, mode: 'everyone' });
+                        }}
                         className="w-full min-h-[44px] px-3.5 rounded-2xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-sm font-semibold flex items-center justify-between gap-3 cursor-pointer"
                       >
                         <span className="flex items-center gap-3">
@@ -2687,7 +3318,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => void handleDeleteForMe(actionMessage)}
+                onClick={() => {
+                  const target = actionMessage;
+                  setActionMessage(null);
+                  setConfirmDeleteMessage({ msg: target, mode: 'me' });
+                }}
                 className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-rose-500/15 text-rose-200 text-sm font-medium flex items-center gap-3 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4 text-rose-300" />
@@ -2785,6 +3420,180 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
+      {/* Delete Message Confirmation Modal */}
+      {confirmDeleteMessage && (
+        <div
+          onClick={() => {
+            if (!deletingMessage) setConfirmDeleteMessage(null);
+          }}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="space-y-1.5">
+              <h3 className="font-display text-lg font-bold text-white">
+                {confirmDeleteMessage.mode === 'everyone'
+                  ? 'Delete for everyone?'
+                  : 'Delete message for you?'}
+              </h3>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {confirmDeleteMessage.mode === 'everyone'
+                  ? 'This message will be deleted for everyone in this conversation.'
+                  : 'This message will be removed from your view only.'}
+              </p>
+              <div className="px-3 py-2 rounded-xl bg-[#1B1F2C] border border-white/[0.06] text-xs text-zinc-200 truncate">
+                {summarizeMessage(confirmDeleteMessage.msg)}
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingMessage}
+                onClick={() => setConfirmDeleteMessage(null)}
+                className="min-h-[40px] px-4 rounded-xl bg-[#1E222E] hover:bg-[#272C3B] text-zinc-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingMessage}
+                onClick={async () => {
+                  const target = confirmDeleteMessage;
+                  setDeletingMessage(true);
+                  try {
+                    if (target.mode === 'everyone') {
+                      await handleDeleteForEveryone(target.msg);
+                    } else {
+                      await handleDeleteForMe(target.msg);
+                    }
+                    setConfirmDeleteMessage(null);
+                  } finally {
+                    setDeletingMessage(false);
+                  }
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {deletingMessage
+                  ? 'Deleting...'
+                  : confirmDeleteMessage.mode === 'everyone'
+                    ? 'Delete for everyone'
+                    : 'Delete for me'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Conversation Long-Press Action Sheet */}
+      {convoActionMenu && (
+        <div
+          onClick={() => setConvoActionMenu(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-xs bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-4 space-y-2 shadow-2xl"
+          >
+            {(() => {
+              const targetUid =
+                convoActionMenu.participants.find((id) => id !== currentUser.uid) || '';
+              const targetProfile = allKnownProfiles.get(targetUid);
+              return (
+                <div className="flex items-center gap-3 px-2 py-1.5 border-b border-white/[0.08]">
+                  <div className="w-10 h-10 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
+                    {targetProfile?.photoUrl && (
+                      <img
+                        src={targetProfile.photoUrl}
+                        alt={targetProfile.displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-white truncate">
+                      {targetProfile?.displayName || 'Friend'}
+                    </p>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      {convoActionMenu.lastMessage || 'Conversation'}
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = convoActionMenu;
+                setConvoActionMenu(null);
+                setConfirmDeleteConvo(target);
+              }}
+              className="w-full min-h-[44px] px-3.5 rounded-2xl bg-rose-500/12 hover:bg-rose-500/20 text-rose-300 text-sm font-semibold flex items-center gap-3 cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4 shrink-0" />
+              <span>Delete conversation</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setConvoActionMenu(null)}
+              className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1E222E] hover:bg-[#272C3B] text-zinc-200 text-sm font-semibold cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Conversation Confirmation Modal */}
+      {confirmDeleteConvo && (
+        <div
+          onClick={() => {
+            if (!deletingConvo) setConfirmDeleteConvo(null);
+          }}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="space-y-1.5">
+              <h3 className="font-display text-lg font-bold text-white">Delete conversation?</h3>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                This will remove the chat thread with{' '}
+                <span className="font-semibold text-zinc-200">
+                  {allKnownProfiles.get(
+                    confirmDeleteConvo.participants.find((id) => id !== currentUser.uid) || ''
+                  )?.displayName || 'this friend'}
+                </span>{' '}
+                from your inbox.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingConvo}
+                onClick={() => setConfirmDeleteConvo(null)}
+                className="h-9 px-4 rounded-xl bg-[#1E222E] hover:bg-[#272C3B] text-zinc-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingConvo}
+                onClick={() => void handleDeleteConversation(confirmDeleteConvo)}
+                className="h-9 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {deletingConvo ? 'Deleting...' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Full Profile View Modal */}
       {peerProfileOpen && peerProfile && (
         <FullProfileModal
@@ -2804,6 +3613,149 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   )
               : undefined
           }
+        />
+      )}
+
+      {/* WhatsApp Sticker Tap Quick Sheet */}
+      {stickerSheetMsg && !stickerSheetMsg.deletedForEveryone && (
+        <div
+          onClick={() => setStickerSheetMsg(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center gap-3.5">
+              <div className="w-16 h-16 rounded-2xl bg-white/[0.04] border border-white/10 p-1.5 flex items-center justify-center shrink-0">
+                <img
+                  src={stickerSheetMsg.mediaUrl}
+                  alt={stickerSheetMsg.stickerName || 'Sticker'}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-contain"
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold text-white truncate">
+                  {stickerSheetMsg.stickerName || 'Sticker'}
+                </p>
+                <p className="text-xs text-zinc-400">
+                  {describeStickerSound(stickerSheetMsg.stickerAudioUrl)
+                    ? `Sound: ${describeStickerSound(stickerSheetMsg.stickerAudioUrl)}`
+                    : 'Silent sticker'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStickerSheetMsg(null)}
+                aria-label="Close sticker details"
+                className="w-8 h-8 rounded-full bg-[#1E2230] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(() => {
+              const matchedFav = userStickers.find(
+                (s) => s.imageUrl === stickerSheetMsg.mediaUrl
+              );
+              const isFav = Boolean(matchedFav?.isFavorite);
+              return (
+                <div className="space-y-2">
+                  {stickerSheetMsg.stickerAudioUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlayingSoundMsgId(stickerSheetMsg.id);
+                        void playStickerSound(stickerSheetMsg.stickerAudioUrl, () => {
+                          setPlayingSoundMsgId((cur) =>
+                            cur === stickerSheetMsg.id ? null : cur
+                          );
+                        });
+                      }}
+                      className="w-full min-h-[44px] px-3.5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-sm font-semibold flex items-center gap-3 cursor-pointer"
+                    >
+                      <Volume2 className="w-4 h-4" />
+                      <span>Play Sticker Sound</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = stickerSheetMsg;
+                      setStickerSheetMsg(null);
+                      void handleToggleFavoriteSticker({
+                        id: matchedFav?.id,
+                        name: target.stickerName || 'Sticker',
+                        packName: matchedFav?.packName || 'Saved Favorites',
+                        imageUrl: target.mediaUrl,
+                        audioUrl: target.stickerAudioUrl || '',
+                      });
+                    }}
+                    className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
+                  >
+                    <Star
+                      className={`w-4 h-4 ${
+                        isFav ? 'text-amber-400 fill-current' : 'text-amber-300'
+                      }`}
+                    />
+                    <span>{isFav ? 'Remove from Favorites' : 'Add to Favorites'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = stickerSheetMsg;
+                      setStickerSheetMsg(null);
+                      setStickerStudioTarget({
+                        ...(matchedFav || {}),
+                        name: target.stickerName || 'Custom Sticker',
+                        packName: matchedFav?.packName || 'My Stickers',
+                        imageUrl: target.mediaUrl,
+                        audioUrl: target.stickerAudioUrl || '',
+                      });
+                    }}
+                    className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
+                  >
+                    <Pencil className="w-4 h-4 text-violet-300" />
+                    <span>Edit / Remix in Studio</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = stickerSheetMsg;
+                      setStickerSheetMsg(null);
+                      setActionMessage(target);
+                    }}
+                    className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-zinc-300 text-sm font-medium flex items-center gap-3 cursor-pointer"
+                  >
+                    <MoreHorizontal className="w-4 h-4 text-zinc-400" />
+                    <span>Reply, Forward & Delete Options</span>
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Custom Sticker Creation & Remix Studio */}
+      {stickerStudioTarget !== undefined && (
+        <StickerStudioModal
+          initialSticker={stickerStudioTarget}
+          canSendToChat={Boolean(selectedConvo)}
+          onSave={handleSaveStudioSticker}
+          onClose={() => setStickerStudioTarget(undefined)}
+        />
+      )}
+
+      {/* WhatsApp .wastickers / Image Sticker Pack Importer */}
+      {stickerImportOpen && (
+        <StickerImportModal
+          onImportStickers={handleImportStickers}
+          onClose={() => setStickerImportOpen(false)}
         />
       )}
     </div>

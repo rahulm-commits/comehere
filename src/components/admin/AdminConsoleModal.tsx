@@ -8,6 +8,7 @@ import {
   Lock,
   MessageSquare,
   MicOff,
+  PenTool,
   Phone,
   Radio,
   RefreshCw,
@@ -18,12 +19,14 @@ import {
   ShieldCheck,
   Trash2,
   UserCheck,
+  UserPlus,
   UserX,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
   appendModerationLog,
+  ArchivedDeletedMessageEntry,
   CarromReportListItem,
   deleteDirectMessage,
   deleteReaction,
@@ -33,6 +36,7 @@ import {
   fetchAllConversations,
   fetchAllPublicProfiles,
   fetchConversationMessages,
+  fetchDeletedMessagesArchive,
   fetchModerationBans,
   fetchModerationLogs,
   fetchRecentReactions,
@@ -40,9 +44,13 @@ import {
   postAdminActionApi,
   revokeAdminRole,
   setModerationBan,
+  subscribeAllConversations,
+  subscribeConversationMessages,
   updateModerationReportStatus,
 } from '../../lib/moderationStore';
 import { isBootstrapAdminEmail } from '../../lib/adminConfig';
+import { getTimestampMs } from '../../lib/presence';
+import { LiveWhiteboardBoard } from '../LiveWhiteboardBoard';
 import {
   AdminOverviewPayload,
   AdminRoleDoc,
@@ -53,6 +61,7 @@ import {
   ModerationReportDoc,
   PublicProfile,
   ReactionRecord,
+  WhiteboardStroke,
 } from '../../types';
 
 type AdminSubTab = 'live' | 'messages' | 'reports' | 'users' | 'audit';
@@ -120,6 +129,8 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
   const [restOverview, setRestOverview] = useState<AdminOverviewPayload | null>(null);
   const [feedFilter, setFeedFilter] = useState<FeedFilter>('all');
   const [roomNoticeDrafts, setRoomNoticeDrafts] = useState<Record<string, string>>({});
+  const [roomInviteTargets, setRoomInviteTargets] = useState<Record<string, string>>({});
+  const [activeWbRoomId, setActiveWbRoomId] = useState<string | null>(null);
   const [carromNoticeDrafts, setCarromNoticeDrafts] = useState<Record<string, string>>({});
   const [callNoticeDrafts, setCallNoticeDrafts] = useState<Record<string, string>>({});
 
@@ -128,6 +139,11 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
   const [selectedConvoId, setSelectedConvoId] = useState<string | null>(null);
   const [convoMessages, setConvoMessages] = useState<MessageRecord[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messageViewMode, setMessageViewMode] = useState<'threads' | 'deleted_archive'>('threads');
+  const [threadMsgFilter, setThreadMsgFilter] = useState<'all' | 'deleted'>('all');
+  const [convoSearch, setConvoSearch] = useState('');
+  const [deletedArchive, setDeletedArchive] = useState<ArchivedDeletedMessageEntry[]>([]);
+  const [deletedArchiveLoading, setDeletedArchiveLoading] = useState(false);
   const [reactions, setReactions] = useState<ReactionRecord[]>([]);
 
   // Reports state
@@ -183,51 +199,102 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
     }, 3500);
   };
 
+  const loadDeletedArchive = useCallback(async (convos: ConversationRecord[]) => {
+    setDeletedArchiveLoading(true);
+    try {
+      const entries = await fetchDeletedMessagesArchive(convos);
+      setDeletedArchive(entries);
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'Failed to scan deleted messages archive'
+      );
+    } finally {
+      setDeletedArchiveLoading(false);
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     setBannerError(null);
-    try {
-      const [
-        ov,
-        reportsRes,
-        convos,
-        reacts,
-        profiles,
-        banList,
-        mods,
-        logs,
-      ] = await Promise.all([
-        fetchAdminOverviewApi().catch((err) => {
-          setBannerError(err instanceof Error ? err.message : 'Could not load live server overview');
-          return null;
-        }),
-        fetchAdminReports(),
-        fetchAllConversations(),
-        fetchRecentReactions(),
-        fetchAllPublicProfiles(),
-        fetchModerationBans(),
-        fetchAdminsList(),
-        fetchModerationLogs(),
-      ]);
+    const errors: string[] = [];
 
-      if (ov) {
-        setRestOverview(ov);
-        onOverviewUpdated(ov);
-      }
-      setModerationReports(reportsRes.moderationReports);
-      setCarromReports(reportsRes.carromReports);
-      setConversations(convos);
-      setReactions(reacts);
-      setDirectoryProfiles(profiles);
-      setBans(banList);
-      setAdminsList(mods);
-      setAuditLogs(logs);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Failed to load moderation data');
-    } finally {
-      setLoading(false);
+    const [
+      ovRes,
+      reportsRes,
+      convosRes,
+      reactsRes,
+      profilesRes,
+      banListRes,
+      modsRes,
+      logsRes,
+    ] = await Promise.allSettled([
+      fetchAdminOverviewApi(),
+      fetchAdminReports(),
+      fetchAllConversations(),
+      fetchRecentReactions(),
+      fetchAllPublicProfiles(),
+      fetchModerationBans(),
+      fetchAdminsList(),
+      fetchModerationLogs(),
+    ]);
+
+    if (ovRes.status === 'fulfilled') {
+      setRestOverview(ovRes.value);
+      onOverviewUpdated(ovRes.value);
+    } else {
+      errors.push(
+        ovRes.reason instanceof Error
+          ? ovRes.reason.message
+          : 'Could not load live server overview'
+      );
     }
-  }, [onOverviewUpdated]);
+
+    if (reportsRes.status === 'fulfilled') {
+      setModerationReports(reportsRes.value.moderationReports);
+      setCarromReports(reportsRes.value.carromReports);
+    } else {
+      errors.push('Could not load safety reports');
+    }
+
+    if (convosRes.status === 'fulfilled') {
+      setConversations(convosRes.value);
+      if (convosRes.value.length > 0) {
+        setSelectedConvoId((cur) => cur || convosRes.value[0].id);
+      }
+      if (messageViewMode === 'deleted_archive') {
+        void loadDeletedArchive(convosRes.value);
+      }
+    } else {
+      errors.push('Could not load direct conversations');
+    }
+
+    if (reactsRes.status === 'fulfilled') {
+      setReactions(reactsRes.value);
+    }
+    if (profilesRes.status === 'fulfilled') {
+      setDirectoryProfiles(profilesRes.value);
+    }
+    if (banListRes.status === 'fulfilled') {
+      setBans(banListRes.value);
+    }
+    if (modsRes.status === 'fulfilled') {
+      setAdminsList(modsRes.value);
+    }
+    if (logsRes.status === 'fulfilled') {
+      setAuditLogs(logsRes.value);
+    }
+
+    if (selectedConvoId) {
+      fetchConversationMessages(selectedConvoId)
+        .then(setConvoMessages)
+        .catch(() => {});
+    }
+
+    if (errors.length > 0) {
+      setBannerError(errors.join(' · '));
+    }
+    setLoading(false);
+  }, [onOverviewUpdated, selectedConvoId, messageViewMode, loadDeletedArchive]);
 
   useEffect(() => {
     let active = true;
@@ -237,8 +304,20 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
       }
     });
     void refreshAll();
+    const unsubConvos = subscribeAllConversations(
+      (list) => {
+        setConversations(list);
+        if (list.length > 0) {
+          setSelectedConvoId((cur) => cur || list[0].id);
+        }
+      },
+      (err) => {
+        setBannerError(err instanceof Error ? err.message : 'Could not sync conversations');
+      }
+    );
     return () => {
       active = false;
+      unsubConvos();
       onUnsubscribeAdmin();
     };
   }, []);
@@ -248,24 +327,30 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
       setConvoMessages([]);
       return;
     }
-    let cancelled = false;
     setMessagesLoading(true);
-    fetchConversationMessages(selectedConvoId)
-      .then((msgs) => {
-        if (!cancelled) setConvoMessages(msgs);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setBannerError(err instanceof Error ? err.message : 'Failed to load conversation messages');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setMessagesLoading(false);
-      });
+    const unsub = subscribeConversationMessages(
+      selectedConvoId,
+      (msgs) => {
+        setConvoMessages(msgs);
+        setMessagesLoading(false);
+      },
+      (err) => {
+        setBannerError(
+          err instanceof Error ? err.message : 'Failed to load conversation messages'
+        );
+        setMessagesLoading(false);
+      }
+    );
     return () => {
-      cancelled = true;
+      unsub();
     };
   }, [selectedConvoId]);
+
+  useEffect(() => {
+    if (activeTab === 'messages' && messageViewMode === 'deleted_archive' && conversations.length > 0) {
+      void loadDeletedArchive(conversations);
+    }
+  }, [activeTab, messageViewMode, conversations, loadDeletedArchive]);
 
   const runServerAction = async (
     key: string,
@@ -417,20 +502,37 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
     setBusyKey(`msg_${msg.id}`);
     setBannerError(null);
     try {
-      await deleteDirectMessage(msg.conversationId, msg.id);
-      setConvoMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      const preservedText = msg.archivedText ?? msg.text ?? '';
+      const preservedMedia = msg.archivedMediaUrl ?? msg.mediaUrl ?? '';
+      await deleteDirectMessage(msg, adminUid);
+      setConvoMessages((prev) =>
+        prev.map((m) =>
+          m.id === msg.id
+            ? {
+                ...m,
+                text: '',
+                mediaUrl: '',
+                archivedText: preservedText,
+                archivedMediaUrl: preservedMedia,
+                deletedForEveryone: true,
+                deletedByAdmin: true,
+                deletedByUid: adminUid,
+              }
+            : m
+        )
+      );
       await appendModerationLog({
         adminUid,
         adminEmail,
         action: 'message:delete',
         targetType: 'message',
         targetId: `${msg.conversationId}/${msg.id}`,
-        details: `Deleted DM from ${msg.senderId}: "${(msg.text || '[media]').slice(0, 100)}"`,
+        details: `Removed DM from ${msg.senderId}: "${(preservedText || '[media]').slice(0, 100)}"`,
       });
       setAuditLogs(await fetchModerationLogs());
-      showSuccess('Direct message deleted');
+      showSuccess('Message hidden from users and preserved in admin archive');
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Failed to delete message');
+      setBannerError(err instanceof Error ? err.message : 'Failed to remove message');
     } finally {
       setBusyKey(null);
     }
@@ -969,26 +1071,54 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                                 </p>
                               </div>
 
-                              <button
-                                type="button"
-                                disabled={busyKey === `end_${room.id}`}
-                                onClick={() =>
-                                  void runServerAction(
-                                    `end_${room.id}`,
-                                    { action: 'room:end', roomId: room.id, reason: 'Closed by moderator' },
-                                    {
-                                      action: 'room:end',
-                                      targetType: 'room',
-                                      targetId: room.id,
-                                      details: `Terminated live room "${room.title}"`,
-                                    },
-                                    `Terminated room "${room.title}"`
-                                  )
-                                }
-                                className="h-8 px-3 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/35 text-rose-200 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                              >
-                                Terminate Room
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (!room.whiteboard?.active) {
+                                      await postAdminActionApi({
+                                        action: 'room:wb-start',
+                                        roomId: room.id,
+                                      })
+                                        .then((res) => {
+                                          setRestOverview(res.overview);
+                                          onOverviewUpdated(res.overview);
+                                        })
+                                        .catch(() => {});
+                                    }
+                                    setActiveWbRoomId(room.id);
+                                  }}
+                                  className={`h-8 px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                                    room.whiteboard?.active
+                                      ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-200'
+                                      : 'bg-[#1B1F2B] hover:bg-[#242938] border-white/10 text-zinc-200'
+                                  }`}
+                                >
+                                  <PenTool className="w-3.5 h-3.5" />
+                                  <span>{room.whiteboard?.active ? 'Edit Board' : 'Whiteboard'}</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `end_${room.id}`}
+                                  onClick={() =>
+                                    void runServerAction(
+                                      `end_${room.id}`,
+                                      { action: 'room:end', roomId: room.id, reason: 'Closed by moderator' },
+                                      {
+                                        action: 'room:end',
+                                        targetType: 'room',
+                                        targetId: room.id,
+                                        details: `Terminated live room "${room.title}"`,
+                                      },
+                                      `Terminated room "${room.title}"`
+                                    )
+                                  }
+                                  className="h-8 px-3 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/35 text-rose-200 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                                >
+                                  Terminate Room
+                                </button>
+                              </div>
                             </div>
 
                             {/* Participants */}
@@ -1167,6 +1297,59 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                                 <span>Send Notice</span>
                               </button>
                             </form>
+
+                            {/* Moderator Invite User to Room */}
+                            {(() => {
+                              const inviteTarget = roomInviteTargets[room.id] || '';
+                              const invitableUsers = combinedUsers.filter(
+                                (u) => !room.participants.some((p) => p.uid === u.uid) && !u.bannedReason
+                              );
+                              return (
+                                <div className="flex items-center gap-2">
+                                  <select
+                                    value={inviteTarget}
+                                    onChange={(e) =>
+                                      setRoomInviteTargets((prev) => ({
+                                        ...prev,
+                                        [room.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#0F1117] border border-white/10 text-xs text-white focus:outline-none focus:border-emerald-400"
+                                  >
+                                    <option value="">Select user to invite to this live...</option>
+                                    {invitableUsers.map((u) => (
+                                      <option key={u.uid} value={u.uid}>
+                                        {u.displayName} (@{u.username}){u.online ? ' · Online' : ''}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={!inviteTarget || busyKey === `inv_${room.id}`}
+                                    onClick={() => {
+                                      const u = invitableUsers.find((x) => x.uid === inviteTarget);
+                                      void runServerAction(
+                                        `inv_${room.id}`,
+                                        { action: 'room:invite', roomId: room.id, targetUid: inviteTarget },
+                                        {
+                                          action: 'room:invite',
+                                          targetType: 'room',
+                                          targetId: room.id,
+                                          details: `Invited ${u?.displayName || inviteTarget} to "${room.title}"`,
+                                        },
+                                        `Invited ${u?.displayName || 'user'} to "${room.title}"`
+                                      ).then(() => {
+                                        setRoomInviteTargets((prev) => ({ ...prev, [room.id]: '' }));
+                                      });
+                                    }}
+                                    className="h-8 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/35 text-emerald-200 font-semibold text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+                                  >
+                                    <UserPlus className="w-3 h-3" />
+                                    <span>Invite</span>
+                                  </button>
+                                </div>
+                              );
+                            })()}
                           </div>
                         );
                       })}
@@ -1382,110 +1565,404 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
         )}
 
         {activeTab === 'messages' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* DM Conversations & Messages */}
-            <section className="lg:col-span-7 rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden flex flex-col min-h-[480px] max-h-[720px]">
-              <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between">
-                <h2 className="font-display text-sm font-bold text-white">
-                  Direct Conversations ({conversations.length})
-                </h2>
-                <span className="text-[11px] text-zinc-400">
-                  Select a thread to inspect & moderate
-                </span>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMessageViewMode('threads')}
+                  className={`h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer ${
+                    messageViewMode === 'threads'
+                      ? 'bg-white text-zinc-950'
+                      : 'bg-[#191C26] text-zinc-300 hover:bg-[#232736]'
+                  }`}
+                >
+                  Conversation Threads ({conversations.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMessageViewMode('deleted_archive')}
+                  className={`h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 ${
+                    messageViewMode === 'deleted_archive'
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-[#191C26] text-rose-200 hover:bg-rose-500/20'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>
+                    All Deleted Messages
+                    {deletedArchive.length > 0 ? ` (${deletedArchive.length})` : ''}
+                  </span>
+                </button>
               </div>
 
-              <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-12">
-                <div className="sm:col-span-5 border-b sm:border-b-0 sm:border-r border-white/[0.06] overflow-y-auto divide-y divide-white/[0.05]">
-                  {conversations.length === 0 ? (
-                    <p className="p-4 text-xs text-zinc-400">No direct conversations found.</p>
-                  ) : (
-                    conversations.map((c) => {
-                      const active = selectedConvoId === c.id;
-                      const names = c.participants.map(resolveUserLabel).join(' ↔ ');
+              {messageViewMode === 'deleted_archive' && (
+                <button
+                  type="button"
+                  disabled={deletedArchiveLoading}
+                  onClick={() => void loadDeletedArchive(conversations)}
+                  className="h-8 px-3 rounded-lg bg-[#191C26] hover:bg-[#232736] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${deletedArchiveLoading ? 'animate-spin' : ''}`} />
+                  <span>Rescan Deleted</span>
+                </button>
+              )}
+            </div>
+
+            {messageViewMode === 'deleted_archive' ? (
+              <section className="rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden">
+                <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-white">
+                      Deleted Messages &amp; Cleared Conversations Archive ({deletedArchive.length})
+                    </h2>
+                    <p className="text-[11px] text-zinc-400">
+                      Includes Delete for me, Delete for everyone, Moderator removals, and messages cleared when a user deleted a conversation.
+                    </p>
+                  </div>
+                </div>
+
+                {deletedArchiveLoading ? (
+                  <p className="p-8 text-center text-xs text-zinc-400">
+                    Scanning conversations for deleted messages...
+                  </p>
+                ) : deletedArchive.length === 0 ? (
+                  <p className="p-8 text-center text-xs text-zinc-400">
+                    No deleted or hidden messages found across direct conversations.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-white/[0.06] max-h-[680px] overflow-y-auto">
+                    {deletedArchive.map(({ conversation, message: msg, reasons }) => {
+                      const displayText = msg.archivedText || msg.text;
+                      const displayMedia = msg.archivedMediaUrl || msg.mediaUrl;
+                      const convoTitle = conversation.participants.map(resolveUserLabel).join(' ↔ ');
                       return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => setSelectedConvoId(c.id)}
-                          className={`w-full p-3 text-left transition-colors cursor-pointer ${
-                            active ? 'bg-[#1D212E]' : 'hover:bg-[#171A24]'
-                          }`}
+                        <div
+                          key={`${conversation.id}_${msg.id}`}
+                          className="p-4 flex flex-wrap items-start justify-between gap-3 hover:bg-[#171A24]"
                         >
-                          <p className="text-xs font-bold text-white truncate">{names}</p>
-                          <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                            {c.lastMessage || 'No messages'}
-                          </p>
-                          <p className="text-[10px] font-mono-tabular text-zinc-500 mt-1">
-                            {formatFirestoreTs(c.updatedAt)}
-                          </p>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-white">
+                                {resolveUserLabel(msg.senderId)}
+                              </span>
+                              <span className="text-[11px] text-zinc-400">
+                                in {convoTitle}
+                              </span>
+                              <span className="text-[11px] font-mono-tabular text-zinc-500">
+                                · Sent {formatFirestoreTs(msg.createdAt)}
+                                {msg.deletedAt ? ` · Deleted ${formatFirestoreTs(msg.deletedAt)}` : ''}
+                              </span>
+                            </div>
 
-                <div className="sm:col-span-7 overflow-y-auto p-3 space-y-2.5 bg-[#0F1117]">
-                  {!selectedConvoId ? (
-                    <p className="text-xs text-zinc-500 text-center py-10">
-                      Select a conversation on the left to inspect its messages.
-                    </p>
-                  ) : messagesLoading ? (
-                    <p className="text-xs text-zinc-400 text-center py-10">Loading messages...</p>
-                  ) : convoMessages.length === 0 ? (
-                    <p className="text-xs text-zinc-500 text-center py-10">
-                      No messages in this conversation.
-                    </p>
-                  ) : (
-                    convoMessages.map((msg) => (
-                      <div
-                        key={msg.id}
-                        className="p-2.5 rounded-lg bg-[#151822] border border-white/[0.06] flex items-start justify-between gap-2"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <p className="text-[11px] text-zinc-400">
-                            <span className="font-semibold text-zinc-200">
-                              {resolveUserLabel(msg.senderId)}
-                            </span>{' '}
-                            · {formatFirestoreTs(msg.createdAt)}
-                          </p>
-                          {msg.mediaUrl &&
-                            (msg.mediaUrl.startsWith('data:audio/') ? (
-                              <audio
-                                controls
-                                src={msg.mediaUrl}
-                                className="w-full max-w-xs h-9"
-                              />
-                            ) : (
-                              <img
-                                src={msg.mediaUrl}
-                                alt="Shared attachment"
-                                referrerPolicy="no-referrer"
-                                className="max-h-36 rounded object-cover"
-                              />
-                            ))}
-                          {msg.text && (
-                            <p className="text-xs text-zinc-100 break-words">{msg.text}</p>
-                          )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {reasons.map((r) => (
+                                <span
+                                  key={r}
+                                  className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] font-semibold text-rose-200"
+                                >
+                                  {r}
+                                </span>
+                              ))}
+                              {msg.deletedByUid && (
+                                <span className="px-2 py-0.5 rounded bg-white/[0.06] text-[10px] text-zinc-300">
+                                  Actor: {resolveUserLabel(msg.deletedByUid)}
+                                </span>
+                              )}
+                            </div>
+
+                            {displayMedia &&
+                              (displayMedia.startsWith('data:audio/') ? (
+                                <audio controls src={displayMedia} className="w-full max-w-xs h-9" />
+                              ) : (
+                                <img
+                                  src={displayMedia}
+                                  alt="Archived deleted attachment"
+                                  referrerPolicy="no-referrer"
+                                  className="max-h-36 rounded object-cover"
+                                />
+                              ))}
+
+                            {displayText ? (
+                              <p className="text-xs text-zinc-100 break-words bg-[#0F1117] border border-white/[0.06] rounded-lg px-3 py-2">
+                                {displayText}
+                              </p>
+                            ) : !displayMedia ? (
+                              <p className="text-[11px] italic text-zinc-500">
+                                Deleted prior to content archiving
+                              </p>
+                            ) : null}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedConvoId(conversation.id);
+                              setMessageViewMode('threads');
+                            }}
+                            className="h-8 px-3 rounded-lg bg-[#1C202E] hover:bg-[#252A3C] text-xs font-semibold text-zinc-200 shrink-0 cursor-pointer"
+                          >
+                            Open Thread
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          disabled={busyKey === `msg_${msg.id}`}
-                          onClick={() => void handleDeleteDirectMessage(msg)}
-                          title="Delete message"
-                          className="h-7 px-2 rounded bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 text-[11px] flex items-center gap-1 shrink-0 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>Delete</span>
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* DM Conversations & Messages */}
+                <section className="lg:col-span-7 rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden flex flex-col min-h-[480px] max-h-[720px]">
+                  {(() => {
+                    const selectedConvo =
+                      conversations.find((c) => c.id === selectedConvoId) || null;
+                    const clearedMapMs: Record<string, number> = {};
+                    if (selectedConvo?.clearedAtByUid) {
+                      for (const [uid, ts] of Object.entries(selectedConvo.clearedAtByUid)) {
+                        const ms = getTimestampMs(ts);
+                        if (ms) clearedMapMs[uid] = ms;
+                      }
+                    }
+                    const isMsgDeletedOrCleared = (m: MessageRecord) => {
+                      if (m.deletedForEveryone || m.deletedByAdmin) return true;
+                      if (m.hiddenForUids && m.hiddenForUids.length > 0) return true;
+                      const mMs = getTimestampMs(m.createdAt);
+                      if (mMs && Object.values(clearedMapMs).some((cMs) => mMs <= cMs)) return true;
+                      return false;
+                    };
+                    const deletedInConvoCount = convoMessages.filter(isMsgDeletedOrCleared).length;
+                    const shownMessages =
+                      threadMsgFilter === 'deleted'
+                        ? convoMessages.filter(isMsgDeletedOrCleared)
+                        : convoMessages;
+                    const q = convoSearch.trim().toLowerCase();
+                    const filteredConversations = conversations.filter((c) => {
+                      if (!q) return true;
+                      const label = c.participants.map(resolveUserLabel).join(' ').toLowerCase();
+                      return (
+                        label.includes(q) ||
+                        (c.lastMessage || '').toLowerCase().includes(q) ||
+                        c.id.toLowerCase().includes(q)
+                      );
+                    });
 
-            {/* Pre-Match Reactions */}
-            <section className="lg:col-span-5 rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden flex flex-col max-h-[720px]">
+                    return (
+                      <>
+                        <div className="px-4 py-3 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                          <h2 className="font-display text-sm font-bold text-white">
+                            Direct Conversations ({conversations.length})
+                          </h2>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={convoSearch}
+                              onChange={(e) => setConvoSearch(e.target.value)}
+                              placeholder="Filter participant..."
+                              className="h-7 w-40 px-2.5 rounded-lg bg-[#0F1117] border border-white/10 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/30"
+                            />
+                            {selectedConvoId && (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setThreadMsgFilter('all')}
+                                  className={`h-7 px-2 rounded text-[11px] font-semibold cursor-pointer ${
+                                    threadMsgFilter === 'all'
+                                      ? 'bg-white text-zinc-950'
+                                      : 'bg-[#191C26] text-zinc-300'
+                                  }`}
+                                >
+                                  All ({convoMessages.length})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setThreadMsgFilter('deleted')}
+                                  className={`h-7 px-2 rounded text-[11px] font-semibold cursor-pointer ${
+                                    threadMsgFilter === 'deleted'
+                                      ? 'bg-rose-500 text-white'
+                                      : 'bg-[#191C26] text-rose-200'
+                                  }`}
+                                >
+                                  Deleted ({deletedInConvoCount})
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-12">
+                          <div className="sm:col-span-5 border-b sm:border-b-0 sm:border-r border-white/[0.06] overflow-y-auto divide-y divide-white/[0.05]">
+                            {filteredConversations.length === 0 ? (
+                              <p className="p-4 text-xs text-zinc-400">
+                                No direct conversations found.
+                              </p>
+                            ) : (
+                              filteredConversations.map((c) => {
+                                const active = selectedConvoId === c.id;
+                                const names = c.participants.map(resolveUserLabel).join(' ↔ ');
+                                const deletedByUids = Array.from(
+                                  new Set([
+                                    ...(c.hiddenForUids || []),
+                                    ...Object.keys(c.clearedAtByUid || {}),
+                                  ])
+                                );
+                                return (
+                                  <button
+                                    key={c.id}
+                                    type="button"
+                                    onClick={() => setSelectedConvoId(c.id)}
+                                    className={`w-full p-3 text-left transition-colors cursor-pointer ${
+                                      active ? 'bg-[#1D212E]' : 'hover:bg-[#171A24]'
+                                    }`}
+                                  >
+                                    <p className="text-xs font-bold text-white truncate">{names}</p>
+                                    <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                                      {c.lastMessage || 'No messages'}
+                                    </p>
+                                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                      <span className="text-[10px] font-mono-tabular text-zinc-500">
+                                        {formatFirestoreTs(c.updatedAt)}
+                                      </span>
+                                      {deletedByUids.length > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] font-semibold text-rose-200">
+                                          Deleted by{' '}
+                                          {deletedByUids.map(resolveUserLabel).join(', ')}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+
+                          <div className="sm:col-span-7 overflow-y-auto p-3 space-y-2.5 bg-[#0F1117]">
+                            {!selectedConvoId ? (
+                              <p className="text-xs text-zinc-500 text-center py-10">
+                                Select a conversation on the left to inspect its messages.
+                              </p>
+                            ) : messagesLoading ? (
+                              <p className="text-xs text-zinc-400 text-center py-10">
+                                Loading messages...
+                              </p>
+                            ) : shownMessages.length === 0 ? (
+                              <p className="text-xs text-zinc-500 text-center py-10">
+                                {threadMsgFilter === 'deleted'
+                                  ? 'No deleted messages in this conversation.'
+                                  : 'No messages in this conversation.'}
+                              </p>
+                            ) : (
+                              shownMessages.map((msg) => {
+                                const displayText = msg.archivedText || msg.text;
+                                const displayMedia = msg.archivedMediaUrl || msg.mediaUrl;
+                                const hiddenBy = msg.hiddenForUids || [];
+                                const msgMs = getTimestampMs(msg.createdAt);
+                                const clearedByUsers = Object.entries(clearedMapMs)
+                                  .filter(([, cMs]) => Boolean(msgMs && msgMs <= cMs))
+                                  .map(([uid]) => uid);
+                                const isDeleted = isMsgDeletedOrCleared(msg);
+
+                                return (
+                                  <div
+                                    key={msg.id}
+                                    className={`p-2.5 rounded-lg border flex items-start justify-between gap-2 ${
+                                      isDeleted
+                                        ? 'bg-[#1B1319] border-rose-500/25'
+                                        : 'bg-[#151822] border-white/[0.06]'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 space-y-1.5">
+                                      <p className="text-[11px] text-zinc-400">
+                                        <span className="font-semibold text-zinc-200">
+                                          {resolveUserLabel(msg.senderId)}
+                                        </span>{' '}
+                                        · {formatFirestoreTs(msg.createdAt)}
+                                      </p>
+
+                                      <div className="flex flex-wrap items-center gap-1">
+                                        {msg.deletedByAdmin && (
+                                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-semibold text-rose-200">
+                                            Removed by Moderator
+                                          </span>
+                                        )}
+                                        {msg.deletedForEveryone && !msg.deletedByAdmin && (
+                                          <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] font-semibold text-rose-200">
+                                            Deleted for everyone
+                                            {msg.deletedByUid
+                                              ? ` by ${resolveUserLabel(msg.deletedByUid)}`
+                                              : ''}
+                                          </span>
+                                        )}
+                                        {hiddenBy.length > 0 && (
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-semibold text-amber-200">
+                                            Deleted for me by{' '}
+                                            {hiddenBy.map(resolveUserLabel).join(', ')}
+                                          </span>
+                                        )}
+                                        {clearedByUsers.length > 0 && (
+                                          <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-semibold text-violet-200">
+                                            Cleared convo ({clearedByUsers.map(resolveUserLabel).join(', ')})
+                                          </span>
+                                        )}
+                                        {msg.callEvent && (
+                                          <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] font-semibold text-sky-200">
+                                            Call log
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      {displayMedia &&
+                                        (displayMedia.startsWith('data:audio/') ? (
+                                          <audio
+                                            controls
+                                            src={displayMedia}
+                                            className="w-full max-w-xs h-9"
+                                          />
+                                        ) : (
+                                          <img
+                                            src={displayMedia}
+                                            alt="Shared attachment"
+                                            referrerPolicy="no-referrer"
+                                            className="max-h-36 rounded object-cover"
+                                          />
+                                        ))}
+
+                                      {displayText ? (
+                                        <p className="text-xs text-zinc-100 break-words">
+                                          {displayText}
+                                        </p>
+                                      ) : msg.deletedForEveryone && !displayMedia ? (
+                                        <p className="text-[11px] italic text-zinc-500">
+                                          Deleted prior to content archiving
+                                        </p>
+                                      ) : null}
+                                    </div>
+
+                                    {!msg.deletedForEveryone && (
+                                      <button
+                                        type="button"
+                                        disabled={busyKey === `msg_${msg.id}`}
+                                        onClick={() => void handleDeleteDirectMessage(msg)}
+                                        title="Hide message from users (preserved in admin archive)"
+                                        className="h-7 px-2 rounded bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 text-[11px] flex items-center gap-1 shrink-0 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                        <span>Delete</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </section>
+
+                {/* Pre-Match Reactions */}
+                <section className="lg:col-span-5 rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden flex flex-col max-h-[720px]">
               <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between">
                 <h2 className="font-display text-sm font-bold text-white">
                   Recent Reactions & Notes ({reactions.length})
@@ -1523,6 +2000,8 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                 )}
               </div>
             </section>
+              </div>
+            )}
           </div>
         )}
 
@@ -1748,7 +2227,28 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                       </div>
 
                       {!isSelf && (
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {adminsList.some((a) => a.uid === u.uid) ? (
+                            <span className="h-8 px-2.5 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 text-xs font-semibold flex items-center gap-1">
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>Admin</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewModUid(u.uid);
+                                setNewModName(u.displayName);
+                                setNewModEmail('');
+                              }}
+                              title="Pre-fill UID & Name in Grant Moderator Access form"
+                              className="h-8 px-2.5 rounded-lg bg-[#1B1F2B] hover:bg-amber-400/20 text-amber-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Shield className="w-3.5 h-3.5" />
+                              <span>Select for Admin</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             disabled={busyKey === `gmute_${u.uid}`}
@@ -1998,6 +2498,63 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
           </form>
         </div>
       )}
+
+      {/* Moderator Live Whiteboard Collaboration Modal */}
+      {activeWbRoomId && (() => {
+        const wbRoom = overview?.liveRooms.find((r) => r.id === activeWbRoomId);
+        if (!wbRoom) return null;
+        const wbState = wbRoom.whiteboard || { active: true, startedByUid: adminUid, strokes: [] };
+        const sendWbAction = async (payload: Record<string, unknown>) => {
+          try {
+            const res = await postAdminActionApi(payload);
+            setRestOverview(res.overview);
+            onOverviewUpdated(res.overview);
+          } catch (err) {
+            setBannerError(err instanceof Error ? err.message : 'Whiteboard sync failed');
+          }
+        };
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
+            <div className="w-full max-w-4xl h-[78dvh] bg-[#13151C] border border-white/15 rounded-2xl overflow-hidden flex flex-col shadow-2xl">
+              <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-bold text-white truncate">
+                    Live Whiteboard · {wbRoom.title}
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    Draw, erase, or clear in real time alongside stage participants
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveWbRoomId(null)}
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0 p-2">
+                <LiveWhiteboardBoard
+                  whiteboard={wbState}
+                  currentUid={adminUid}
+                  currentDisplayName="Moderator"
+                  canEdit
+                  headerLabel={`Moderator Board · ${wbRoom.title}`}
+                  onAddStroke={(stroke: WhiteboardStroke) =>
+                    void sendWbAction({ action: 'room:wb-stroke', roomId: wbRoom.id, stroke })
+                  }
+                  onUndo={() => void sendWbAction({ action: 'room:wb-undo', roomId: wbRoom.id })}
+                  onClear={() => void sendWbAction({ action: 'room:wb-clear', roomId: wbRoom.id })}
+                  onStop={() => {
+                    void sendWbAction({ action: 'room:wb-stop', roomId: wbRoom.id });
+                    setActiveWbRoomId(null);
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

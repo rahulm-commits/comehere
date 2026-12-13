@@ -24,7 +24,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email in ['rahulmathumal@gmail.com', 'rahul.mathumal211@gmail.com']
+        request.auth.token.email == 'rahul.mathumal211@gmail.com'
         || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -259,7 +259,7 @@ service cloud.firestore {
         return data.keys().hasAll(['participants', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt'])
           && data.keys().hasOnly([
             'participants', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt',
-            'lastMessageDeliveredAt', 'lastMessageSeenAt'
+            'lastMessageDeliveredAt', 'lastMessageSeenAt', 'hiddenForUids', 'clearedAtByUid'
           ])
           && data.participants is list && data.participants.size() == 2
           && data.participants[0] is string && data.participants[0].size() <= 128
@@ -269,7 +269,18 @@ service cloud.firestore {
           && data.createdAt is timestamp
           && data.updatedAt is timestamp
           && (!data.keys().hasAny(['lastMessageDeliveredAt']) || data.lastMessageDeliveredAt is timestamp)
-          && (!data.keys().hasAny(['lastMessageSeenAt']) || data.lastMessageSeenAt is timestamp);
+          && (!data.keys().hasAny(['lastMessageSeenAt']) || data.lastMessageSeenAt is timestamp)
+          && (!data.keys().hasAny(['hiddenForUids']) || (
+            data.hiddenForUids is list
+            && data.hiddenForUids.size() <= 2
+            && (data.hiddenForUids.size() == 0 || (data.hiddenForUids[0] is string && data.hiddenForUids[0] in data.participants))
+            && (data.hiddenForUids.size() <= 1 || (data.hiddenForUids[1] is string && data.hiddenForUids[1] in data.participants))
+          ))
+          && (!data.keys().hasAny(['clearedAtByUid']) || (
+            data.clearedAtByUid is map
+            && data.clearedAtByUid.size() <= 2
+            && data.clearedAtByUid.keys().hasOnly(data.participants)
+          ));
       }
 
       allow get: if isValidId(conversationId)
@@ -284,23 +295,26 @@ service cloud.firestore {
         && request.resource.data.lastSenderId == request.auth.uid
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
-        && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt']);
+        && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt', 'hiddenForUids', 'clearedAtByUid']);
       allow update: if isValidId(conversationId)
         && isVerifiedUser()
         && isValidConversation(request.resource.data)
-        && request.auth.uid in resource.data.participants
+        && (request.auth.uid in resource.data.participants || isAdmin())
         && request.resource.data.participants == resource.data.participants
         && request.resource.data.createdAt == resource.data.createdAt
         && (
           (
-            request.resource.data.lastSenderId == request.auth.uid
+            request.auth.uid in resource.data.participants
+            && request.resource.data.lastSenderId == request.auth.uid
             && request.resource.data.updatedAt == request.time
             && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hiddenForUids']) || request.resource.data.hiddenForUids.size() == 0)
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'lastMessage', 'lastSenderId', 'updatedAt', 'lastMessageDeliveredAt', 'lastMessageSeenAt'
+              'lastMessage', 'lastSenderId', 'updatedAt', 'lastMessageDeliveredAt', 'lastMessageSeenAt', 'hiddenForUids'
             ])
           ) || (
-            resource.data.lastSenderId != request.auth.uid
+            request.auth.uid in resource.data.participants
+            && resource.data.lastSenderId != request.auth.uid
             && request.resource.data.lastMessage == resource.data.lastMessage
             && request.resource.data.lastSenderId == resource.data.lastSenderId
             && request.resource.data.updatedAt == resource.data.updatedAt
@@ -309,6 +323,30 @@ service cloud.firestore {
             ])
             && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageDeliveredAt']) || request.resource.data.lastMessageDeliveredAt == request.time)
             && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageSeenAt']) || request.resource.data.lastMessageSeenAt == request.time)
+          ) || (
+            request.auth.uid in resource.data.participants
+            && request.resource.data.lastMessage == resource.data.lastMessage
+            && request.resource.data.lastSenderId == resource.data.lastSenderId
+            && request.resource.data.updatedAt == resource.data.updatedAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hiddenForUids', 'clearedAtByUid'])
+            && request.resource.data.keys().hasAll(['hiddenForUids', 'clearedAtByUid'])
+            && request.auth.uid in request.resource.data.hiddenForUids
+            && (!resource.data.keys().hasAny(['hiddenForUids']) || resource.data.hiddenForUids.size() == 0 || resource.data.hiddenForUids[0] in request.resource.data.hiddenForUids)
+            && request.resource.data.clearedAtByUid[request.auth.uid] == request.time
+            && (
+              (!resource.data.keys().hasAny(['clearedAtByUid']) && request.resource.data.clearedAtByUid.keys().hasOnly([request.auth.uid]))
+              || (resource.data.keys().hasAny(['clearedAtByUid']) && request.resource.data.clearedAtByUid.diff(resource.data.clearedAtByUid).affectedKeys().hasOnly([request.auth.uid]))
+            )
+          ) || (
+            request.auth.uid in resource.data.participants
+            && request.resource.data.lastMessage == resource.data.lastMessage
+            && request.resource.data.lastSenderId == resource.data.lastSenderId
+            && request.resource.data.updatedAt == resource.data.updatedAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hiddenForUids'])
+            && !(request.auth.uid in request.resource.data.hiddenForUids)
+          ) || (
+            isAdmin()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'updatedAt'])
           )
         );
       allow delete: if false;
@@ -323,7 +361,9 @@ service cloud.firestore {
             && data.keys().hasOnly([
               'conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt',
               'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
-              'hiddenForUids', 'replyPreview', 'isForwarded', 'callEvent'
+              'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl',
+              'hiddenForUids', 'replyPreview', 'isForwarded', 'callEvent',
+              'isSticker', 'stickerName', 'stickerAudioUrl'
             ])
             && data.conversationId == conversationId
             && data.participants is list && data.participants.size() == 2
@@ -339,6 +379,10 @@ service cloud.firestore {
             && (!data.keys().hasAny(['editedAt']) || data.editedAt is timestamp)
             && (!data.keys().hasAny(['deletedForEveryone']) || data.deletedForEveryone is bool)
             && (!data.keys().hasAny(['deletedAt']) || data.deletedAt is timestamp)
+            && (!data.keys().hasAny(['deletedByUid']) || (data.deletedByUid is string && data.deletedByUid.size() <= 128))
+            && (!data.keys().hasAny(['deletedByAdmin']) || data.deletedByAdmin is bool)
+            && (!data.keys().hasAny(['archivedText']) || (data.archivedText is string && data.archivedText.size() <= 1000))
+            && (!data.keys().hasAny(['archivedMediaUrl']) || (data.archivedMediaUrl is string && data.archivedMediaUrl.size() <= 350000))
             && (!data.keys().hasAny(['hiddenForUids']) || (
               data.hiddenForUids is list
               && data.hiddenForUids.size() <= 2
@@ -347,7 +391,10 @@ service cloud.firestore {
             ))
             && (!data.keys().hasAny(['replyPreview']) || (data.replyPreview is string && data.replyPreview.size() <= 200))
             && (!data.keys().hasAny(['isForwarded']) || data.isForwarded is bool)
-            && (!data.keys().hasAny(['callEvent']) || (data.callEvent is string && data.callEvent.size() <= 160));
+            && (!data.keys().hasAny(['callEvent']) || (data.callEvent is string && data.callEvent.size() <= 160))
+            && (!data.keys().hasAny(['isSticker']) || data.isSticker is bool)
+            && (!data.keys().hasAny(['stickerName']) || (data.stickerName is string && data.stickerName.size() <= 60))
+            && (!data.keys().hasAny(['stickerAudioUrl']) || (data.stickerAudioUrl is string && data.stickerAudioUrl.size() <= 220000));
         }
 
         allow get: if isValidId(conversationId)
@@ -362,26 +409,31 @@ service cloud.firestore {
           && isValidMessage(request.resource.data)
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.createdAt == request.time
-          && !request.resource.data.keys().hasAny(['deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt', 'hiddenForUids'])
+          && !request.resource.data.keys().hasAny([
+            'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
+            'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl', 'hiddenForUids'
+          ])
           && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants;
         allow update: if isValidId(conversationId)
           && isValidId(messageId)
           && isVerifiedUser()
           && isValidMessage(request.resource.data)
-          && request.auth.uid in resource.data.participants
+          && (request.auth.uid in resource.data.participants || isAdmin())
           && request.resource.data.conversationId == resource.data.conversationId
           && request.resource.data.participants == resource.data.participants
           && request.resource.data.senderId == resource.data.senderId
           && request.resource.data.createdAt == resource.data.createdAt
           && (
             (
-              resource.data.senderId != request.auth.uid
+              request.auth.uid in resource.data.participants
+              && resource.data.senderId != request.auth.uid
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deliveredAt', 'seenAt'])
               && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deliveredAt']) || request.resource.data.deliveredAt == request.time)
               && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['seenAt']) || request.resource.data.seenAt == request.time)
             ) || (
-              resource.data.senderId == request.auth.uid
+              request.auth.uid in resource.data.participants
+              && resource.data.senderId == request.auth.uid
               && !isMessageDeleted(resource.data)
               && resource.data.mediaUrl == ''
               && request.time < resource.data.createdAt + duration.value(3600, 's')
@@ -389,21 +441,43 @@ service cloud.firestore {
               && request.resource.data.text.size() > 0
               && request.resource.data.editedAt == request.time
             ) || (
-              resource.data.senderId == request.auth.uid
+              request.auth.uid in resource.data.participants
+              && resource.data.senderId == request.auth.uid
               && !isMessageDeleted(resource.data)
               && request.time < resource.data.createdAt + duration.value(3600, 's')
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'mediaUrl', 'deletedForEveryone', 'deletedAt'])
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'text', 'mediaUrl', 'stickerAudioUrl', 'deletedForEveryone', 'deletedAt',
+                'archivedText', 'archivedMediaUrl', 'deletedByUid'
+              ])
               && request.resource.data.deletedForEveryone == true
               && request.resource.data.text == ''
               && request.resource.data.mediaUrl == ''
+              && (!request.resource.data.keys().hasAny(['stickerAudioUrl']) || request.resource.data.stickerAudioUrl == '')
               && request.resource.data.deletedAt == request.time
+              && request.resource.data.archivedText == resource.data.text
+              && request.resource.data.archivedMediaUrl == resource.data.mediaUrl
+              && request.resource.data.deletedByUid == request.auth.uid
             ) || (
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hiddenForUids'])
+              request.auth.uid in resource.data.participants
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hiddenForUids'])
               && request.resource.data.hiddenForUids.size() >= 1
               && request.resource.data.hiddenForUids.size() <= 2
               && request.auth.uid in request.resource.data.hiddenForUids
               && (!resource.data.keys().hasAny(['hiddenForUids']) || resource.data.hiddenForUids.size() == 0 || resource.data.hiddenForUids[0] in request.resource.data.hiddenForUids)
-            ) || isAdmin()
+            ) || (
+              isAdmin()
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'text', 'mediaUrl', 'stickerAudioUrl', 'deletedForEveryone', 'deletedAt',
+                'archivedText', 'archivedMediaUrl', 'deletedByUid', 'deletedByAdmin'
+              ])
+              && request.resource.data.deletedForEveryone == true
+              && request.resource.data.deletedByAdmin == true
+              && request.resource.data.text == ''
+              && request.resource.data.mediaUrl == ''
+              && (!request.resource.data.keys().hasAny(['stickerAudioUrl']) || request.resource.data.stickerAudioUrl == '')
+              && request.resource.data.deletedAt == request.time
+              && request.resource.data.deletedByUid == request.auth.uid
+            )
           );
         allow delete: if isValidId(conversationId)
           && isValidId(messageId)
@@ -726,6 +800,60 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time;
       allow update: if false;
       allow delete: if false;
+    }
+
+    // 15. User Custom, Imported & Favorite Stickers
+    match /userStickers/{stickerId} {
+      function isValidUserSticker(data) {
+        return data.keys().hasAll([
+            'ownerUid', 'name', 'packName', 'imageUrl', 'audioUrl',
+            'isFavorite', 'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerUid', 'name', 'packName', 'imageUrl', 'audioUrl',
+            'isFavorite', 'lastUsedMs', 'source', 'tags', 'createdAt', 'updatedAt'
+          ])
+          && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 && data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$')
+          && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+          && data.packName is string && data.packName.size() >= 1 && data.packName.size() <= 48
+          && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 220000
+          && data.audioUrl is string && data.audioUrl.size() <= 220000
+          && data.isFavorite is bool
+          && (!data.keys().hasAny(['lastUsedMs']) || (data.lastUsedMs is int && data.lastUsedMs >= 0 && data.lastUsedMs <= 9999999999999))
+          && (!data.keys().hasAny(['source']) || (data.source is string && data.source in ['created', 'imported', 'saved']))
+          && (!data.keys().hasAny(['tags']) || (
+            data.tags is list
+            && data.tags.size() <= 8
+            && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 24))
+          ))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(stickerId)
+        && isSignedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(stickerId)
+        && isVerifiedUser()
+        && isValidUserSticker(request.resource.data)
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(stickerId)
+        && isVerifiedUser()
+        && isValidUserSticker(request.resource.data)
+        && (resource.data.ownerUid == request.auth.uid || isAdmin())
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'packName', 'imageUrl', 'audioUrl', 'isFavorite', 'lastUsedMs', 'tags', 'updatedAt'
+        ]);
+      allow delete: if isValidId(stickerId)
+        && isSignedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAdmin());
     }
   }
 }

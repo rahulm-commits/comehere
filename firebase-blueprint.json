@@ -95,13 +95,15 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "lastMessageDeliveredAt": { "type": "string", "format": "date-time" },
-        "lastMessageSeenAt": { "type": "string", "format": "date-time" }
+        "lastMessageSeenAt": { "type": "string", "format": "date-time" },
+        "hiddenForUids": { "type": "array", "description": "Up to 2 participant UIDs who deleted/hid this conversation from their list" },
+        "clearedAtByUid": { "type": "object", "description": "Map of participant UID to timestamp before which messages are cleared for that participant" }
       },
       "required": ["participants", "lastMessage", "lastSenderId", "createdAt", "updatedAt"]
     },
     "Message": {
       "title": "Message",
-      "description": "Individual chat message inside a conversation with support for delivery/read receipts, timed edits, delete for me/everyone, replies, and forwarding.",
+      "description": "Individual chat message inside a conversation with support for delivery/read receipts, timed edits, delete for me/everyone, archived deleted copies for admin oversight, replies, and forwarding.",
       "type": "object",
       "properties": {
         "conversationId": { "type": "string", "minLength": 1, "maxLength": 260 },
@@ -115,10 +117,17 @@
         "editedAt": { "type": "string", "format": "date-time" },
         "deletedForEveryone": { "type": "boolean" },
         "deletedAt": { "type": "string", "format": "date-time" },
+        "deletedByUid": { "type": "string", "maxLength": 128 },
+        "deletedByAdmin": { "type": "boolean" },
+        "archivedText": { "type": "string", "maxLength": 1000 },
+        "archivedMediaUrl": { "type": "string", "maxLength": 350000 },
         "hiddenForUids": { "type": "array", "description": "Up to 2 UIDs that deleted this message for themselves" },
         "replyPreview": { "type": "string", "maxLength": 200 },
         "isForwarded": { "type": "boolean" },
-        "callEvent": { "type": "string", "maxLength": 160 }
+        "callEvent": { "type": "string", "maxLength": 160 },
+        "isSticker": { "type": "boolean" },
+        "stickerName": { "type": "string", "maxLength": 60 },
+        "stickerAudioUrl": { "type": "string", "maxLength": 220000 }
       },
       "required": ["conversationId", "participants", "senderId", "text", "mediaUrl", "createdAt"]
     },
@@ -274,6 +283,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["adminUid", "adminEmail", "action", "targetType", "targetId", "details", "createdAt"]
+    },
+    "UserSticker": {
+      "title": "UserSticker",
+      "description": "Custom-created, WhatsApp-imported, or favorited sticker (with optional sound clip) owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "packName": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 220000 },
+        "audioUrl": { "type": "string", "maxLength": 220000 },
+        "isFavorite": { "type": "boolean" },
+        "lastUsedMs": { "type": "integer" },
+        "source": { "type": "string", "enum": ["created", "imported", "saved"] },
+        "tags": { "type": "array", "description": "Up to 8 sticker search tags" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "name", "packName", "imageUrl", "audioUrl", "isFavorite", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -336,6 +364,10 @@
     "/moderationLogs/{logId}": {
       "schema": { "$ref": "#/entities/ModerationLog" },
       "description": "Immutable audit trail of all moderator actions."
+    },
+    "/userStickers/{stickerId}": {
+      "schema": { "$ref": "#/entities/UserSticker" },
+      "description": "Custom, imported, and favorited user stickers synced across devices."
     }
   }
 }

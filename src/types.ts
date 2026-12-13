@@ -76,6 +76,8 @@ export interface ConversationRecord {
   updatedAt?: unknown;
   lastMessageDeliveredAt?: unknown;
   lastMessageSeenAt?: unknown;
+  hiddenForUids?: string[];
+  clearedAtByUid?: Record<string, unknown>;
 }
 
 export interface MessageRecord {
@@ -91,10 +93,32 @@ export interface MessageRecord {
   editedAt?: unknown;
   deletedForEveryone?: boolean;
   deletedAt?: unknown;
+  deletedByUid?: string;
+  deletedByAdmin?: boolean;
+  archivedText?: string;
+  archivedMediaUrl?: string;
   hiddenForUids?: string[];
   replyPreview?: string;
   isForwarded?: boolean;
   callEvent?: string;
+  isSticker?: boolean;
+  stickerName?: string;
+  stickerAudioUrl?: string;
+}
+
+export interface StickerRecord {
+  id: string;
+  ownerUid: string;
+  name: string;
+  packName: string;
+  imageUrl: string;
+  audioUrl: string;
+  isFavorite: boolean;
+  lastUsedMs?: number;
+  source?: 'created' | 'imported' | 'saved';
+  tags?: string[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type LiveParticipantRole = 'stage' | 'watcher';
@@ -137,6 +161,28 @@ export interface RoomChatBanEntry {
   expiresAt: number | null;
 }
 
+export interface WhiteboardPoint {
+  x: number;
+  y: number;
+}
+
+export interface WhiteboardStroke {
+  id: string;
+  uid: string;
+  displayName: string;
+  tool: 'pen' | 'eraser';
+  color: string;
+  size: number;
+  points: WhiteboardPoint[];
+  createdAt: number;
+}
+
+export interface LiveWhiteboardState {
+  active: boolean;
+  startedByUid: string | null;
+  strokes: WhiteboardStroke[];
+}
+
 export interface LiveRoomInfo {
   id: string;
   hostUid: string;
@@ -149,6 +195,7 @@ export interface LiveRoomInfo {
   participantCount: number;
   participants: RoomParticipant[];
   game?: LiveRoomGameSummary | null;
+  whiteboard?: LiveWhiteboardState;
   bannedFromLive?: RoomBanEntry[];
   chatBans?: RoomChatBanEntry[];
 }
@@ -524,6 +571,7 @@ export interface AdminLiveRoomSnapshot {
   participants: RoomParticipant[];
   chat: RoomChatMessage[];
   game: LiveRoomGameSummary | null;
+  whiteboard?: LiveWhiteboardState;
 }
 
 export interface AdminCarromTableSnapshot {

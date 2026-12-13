@@ -10,6 +10,7 @@
 7. **Carrom Match History & Reports**: `/carromMatches/{matchId}` records are immutable (`update/delete: false`) and visible only to listed `participantUids`. `/carromReports/{reportId}` records require `reporterUid == request.auth.uid != targetUid` and are immutable.
 8. **Size & Schema Bounds**: Every string and array is bounded with explicit `.size()` checks and strict `hasAll` + `hasOnly` key allowlists.
 9. **Admin RBAC & Audit Integrity**: Only verified admins (`email_verified == true` and allowlisted email or `/admins/{uid}` membership) may list all conversations/messages/reactions/reports, manage `/admins` or `/moderationBans`, or append to immutable `/moderationLogs`. Non-admins cannot self-escalate, unban themselves, or resolve reports.
+10. **Custom Sticker Ownership**: `/userStickers/{stickerId}` documents are strictly owned (`ownerUid == request.auth.uid`), bounded (`imageUrl <= 220000`, `audioUrl <= 220000`, `tags.size() <= 8`), and isolated from non-owners (`list`/`get` restricted to owner or verified admin).
 
 ## 2. Adversarial "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. **PII Cross-Read**: User B reads `/usersPrivate/userA` or `/carromVault/userA`.

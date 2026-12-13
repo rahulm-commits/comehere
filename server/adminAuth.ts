@@ -8,22 +8,28 @@ import { BOOTSTRAP_ADMIN_EMAILS } from '../src/lib/adminConfig.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function readProjectId(): string {
+function readFirebaseConfig(): { projectId: string; databaseId: string } {
   try {
     const raw = fs.readFileSync(
       path.resolve(__dirname, '..', 'firebase-applet-config.json'),
       'utf8'
     );
-    const parsed = JSON.parse(raw) as { projectId?: string };
-    return parsed.projectId && parsed.projectId !== 'remixed-project-id'
-      ? parsed.projectId
-      : '';
+    const parsed = JSON.parse(raw) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
+    const projectId =
+      parsed.projectId && parsed.projectId !== 'remixed-project-id'
+        ? parsed.projectId
+        : '';
+    const databaseId = parsed.firestoreDatabaseId || '(default)';
+    return { projectId, databaseId };
   } catch {
-    return '';
+    return { projectId: '', databaseId: '(default)' };
   }
 }
 
-const projectId = readProjectId();
+const { projectId, databaseId } = readFirebaseConfig();
 
 function getAdminAuth() {
   if (!projectId) {
@@ -59,6 +65,33 @@ export function isDecodedAdmin(decoded: DecodedIdToken | null): boolean {
   return getAllowedAdminEmails().has(decoded.email.toLowerCase());
 }
 
+async function hasFirestoreAdminGrant(uid: string, idToken: string): Promise<boolean> {
+  if (!projectId || !uid || !idToken) return false;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/databases/${encodeURIComponent(databaseId)}/documents/admins/${encodeURIComponent(uid)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function isAuthorizedAdmin(
+  decoded: DecodedIdToken | null,
+  idToken: string
+): Promise<boolean> {
+  if (!decoded || decoded.email_verified !== true) return false;
+  if (isDecodedAdmin(decoded)) return true;
+  return hasFirestoreAdminGrant(decoded.uid, idToken);
+}
+
 export async function verifyAdminBearerHeader(
   authHeader: string | undefined
 ): Promise<{ ok: true; decoded: DecodedIdToken } | { ok: false; status: number; error: string }> {
@@ -70,7 +103,7 @@ export async function verifyAdminBearerHeader(
   if (!decoded) {
     return { ok: false, status: 401, error: 'Invalid or expired Firebase ID token' };
   }
-  if (!isDecodedAdmin(decoded)) {
+  if (!(await isAuthorizedAdmin(decoded, token))) {
     return { ok: false, status: 403, error: 'Moderator privileges required' };
   }
   return { ok: true, decoded };

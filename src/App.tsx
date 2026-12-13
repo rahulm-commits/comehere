@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bell, X } from 'lucide-react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   addDoc,
+  arrayRemove,
   collection,
   deleteDoc,
   deleteField,
@@ -50,12 +52,16 @@ import {
   pushOverlayHistory,
 } from './lib/callHistory';
 import {
+  playCallEndedTone,
+  playMessageNotificationChime,
+  registerWebPushSubscription,
   requestCallNotificationPermission,
+  showMessageNotification,
   unlockCallRingAudio,
 } from './lib/callNotification';
 import { resolveLastSeenMs } from './lib/presence';
+import { isBootstrapAdminEmail } from './lib/adminConfig';
 import {
-  checkUserIsAdmin,
   submitModerationReport,
   subscribeUserBanStatus,
 } from './lib/moderationStore';
@@ -123,6 +129,15 @@ function MainApp() {
       return false;
     }
   });
+  const [notifBannerVisible, setNotifBannerVisible] = useState(() => {
+    try {
+      if (typeof window === 'undefined' || !('Notification' in window)) return false;
+      if (Notification.permission !== 'default') return false;
+      return localStorage.getItem('knect_notif_banner_dismissed') !== '1';
+    } catch {
+      return false;
+    }
+  });
 
   const [directCall, setDirectCall] = useState<{
     callId: string;
@@ -145,6 +160,15 @@ function MainApp() {
   const pendingDirectSignalsRef = useRef<RtcSignalMessage[]>([]);
   const joinedUrlRoomRef = useRef(false);
   const deliverySyncInFlightRef = useRef<Set<string>>(new Set());
+  const convosHydratedRef = useRef(false);
+  const lastNotifiedConvoTsRef = useRef<Record<string, number>>({});
+  const viewFocusRef = useRef({ activeTab, selectedConversationId });
+  viewFocusRef.current = { activeTab, selectedConversationId };
+  const pendingNotifCallRef = useRef<{
+    callId: string;
+    action: 'answer' | 'decline' | 'open';
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
   const callMetaRef = useRef<{
     callId: string;
     peerUid: string;
@@ -296,6 +320,8 @@ function MainApp() {
       const meta = callMetaRef.current;
       if (meta && meta.callId === callId) {
         callMetaRef.current = null;
+        playCallEndedTone();
+        setCallMinimized(false);
         void recordCallLogRef.current?.({
           callId,
           peerUid: meta.peerUid || fromUid,
@@ -309,19 +335,15 @@ function MainApp() {
       pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
         (s) => s.callId !== callId
       );
-      setDirectCall((prev) => {
-        if (prev && prev.callId === callId) {
-          setCallMinimized(false);
-          return null;
-        }
-        return prev;
-      });
+      setDirectCall((prev) => (prev && prev.callId === callId ? null : prev));
     },
     onCallEnded: (fromUid, callId, reason) => {
       clearCallRingTimer();
       const meta = callMetaRef.current;
       if (meta && meta.callId === callId) {
         callMetaRef.current = null;
+        playCallEndedTone();
+        setCallMinimized(false);
         const wasConnected = Boolean(meta.connectedAt);
         const durationSec =
           wasConnected && meta.connectedAt
@@ -346,17 +368,11 @@ function MainApp() {
       pendingDirectSignalsRef.current = pendingDirectSignalsRef.current.filter(
         (s) => s.callId !== callId
       );
-      setDirectCall((prev) => {
-        if (prev && prev.callId === callId) {
-          setCallMinimized(false);
-          return null;
-        }
-        return prev;
-      });
+      setDirectCall((prev) => (prev && prev.callId === callId ? null : prev));
     },
   });
 
-  // Auto-join ?live={roomId}&code={accessCode} or ?game={sessionId}&code={code} invite link once connected
+  // Auto-join ?live={roomId}&code={accessCode}, ?game={sessionId}&code={code}, ?chat={id}, or ?call={id}
   useEffect(() => {
     if (!profile || !socket.connected || joinedUrlRoomRef.current) return;
     joinedUrlRoomRef.current = true;
@@ -364,24 +380,227 @@ function MainApp() {
     const liveId = params.get('live');
     const gameId = params.get('game');
     const code = params.get('code') || undefined;
-    if (!liveId && !gameId) return;
+    const chatId = params.get('chat');
+    const callId = params.get('call');
+    const callAction = params.get('callAction');
+    if (!liveId && !gameId && !chatId && !callId) return;
 
     if (liveId) {
       socket.joinRoom(liveId, code);
     } else if (gameId) {
       socket.joinStandaloneGame({ sessionId: gameId, code });
     }
+    if (chatId) {
+      setSelectedConversationId(chatId);
+      setActiveTab('chat');
+    }
+    if (callId) {
+      const action: 'answer' | 'decline' | 'open' =
+        callAction === 'answer' ? 'answer' : callAction === 'decline' ? 'decline' : 'open';
+      if (pendingNotifCallRef.current?.timer) {
+        clearTimeout(pendingNotifCallRef.current.timer);
+      }
+      pendingNotifCallRef.current = {
+        callId,
+        action,
+        timer: setTimeout(() => {
+          if (pendingNotifCallRef.current?.callId === callId) {
+            pendingNotifCallRef.current = null;
+            setRoomToast('Call already ended or timed out');
+            setTimeout(() => setRoomToast((cur) => (cur === 'Call already ended or timed out' ? null : cur)), 3500);
+          }
+        }, 6500),
+      };
+    }
+
     const url = new URL(window.location.href);
     url.searchParams.delete('live');
     url.searchParams.delete('game');
     url.searchParams.delete('code');
+    url.searchParams.delete('chat');
+    url.searchParams.delete('call');
+    url.searchParams.delete('callAction');
     window.history.replaceState(window.history.state, '', url.toString());
     ensureAppBackTrap();
   }, [profile?.uid, socket.connected]);
 
+  // Register background Web Push subscription when permission is granted
+  useEffect(() => {
+    if (!firebaseUser || !profile?.uid) return;
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      setNotifBannerVisible(false);
+      void registerWebPushSubscription(getFirebaseIdToken);
+    }
+  }, [firebaseUser?.uid, profile?.uid, getFirebaseIdToken]);
+
+  // Execute pending or SW-posted notification actions (open chat, answer/decline/expand call)
+  useEffect(() => {
+    if (!directCall || !socket.connected) return;
+    const pending = pendingNotifCallRef.current;
+    if (!pending || pending.callId !== directCall.callId) return;
+
+    if (pending.timer) clearTimeout(pending.timer);
+    pendingNotifCallRef.current = null;
+
+    if (pending.action === 'answer' && directCall.direction === 'incoming' && directCall.status === 'ringing') {
+      clearCallRingTimer();
+      unlockCallRingAudio();
+      if (callMetaRef.current?.callId === directCall.callId) {
+        callMetaRef.current.connectedAt = Date.now();
+      }
+      socket.sendCallEvent('call:accept', directCall.peer.uid, directCall.callId, directCall.mode);
+      setCallMinimized(false);
+      setDirectCall((prev) => (prev && prev.callId === directCall.callId ? { ...prev, status: 'active' } : prev));
+    } else if (pending.action === 'decline' && directCall.status === 'ringing') {
+      clearCallRingTimer();
+      const meta = callMetaRef.current;
+      callMetaRef.current = null;
+      socket.sendCallEvent('call:decline', directCall.peer.uid, directCall.callId);
+      socket.clearCallChat();
+      playCallEndedTone();
+      setCallMinimized(false);
+      setDirectCall(null);
+      void recordCallLogRef.current?.({
+        callId: directCall.callId,
+        peerUid: directCall.peer.uid,
+        callerUid: meta?.callerUid || directCall.peer.uid,
+        mode: directCall.mode,
+        outcome: 'declined',
+        durationSec: 0,
+        isFallback: true,
+      });
+    } else {
+      setCallMinimized(false);
+    }
+  }, [directCall?.callId, directCall?.status, directCall?.direction, socket.connected]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const payload = event.data as
+        | {
+            type?: string;
+            kind?: string;
+            callId?: string;
+            conversationId?: string;
+            action?: string;
+          }
+        | undefined;
+      if (!payload || payload.type !== 'knect:notif-action') return;
+
+      if (payload.kind === 'message' && payload.conversationId) {
+        setSelectedConversationId(payload.conversationId);
+        setActiveTab('chat');
+        return;
+      }
+
+      if (payload.kind === 'call' && payload.callId) {
+        const action: 'answer' | 'decline' | 'open' =
+          payload.action === 'answer'
+            ? 'answer'
+            : payload.action === 'decline'
+              ? 'decline'
+              : 'open';
+
+        if (directCall && directCall.callId === payload.callId) {
+          if (action === 'answer' && directCall.direction === 'incoming' && directCall.status === 'ringing') {
+            clearCallRingTimer();
+            unlockCallRingAudio();
+            if (callMetaRef.current?.callId === directCall.callId) {
+              callMetaRef.current.connectedAt = Date.now();
+            }
+            socket.sendCallEvent('call:accept', directCall.peer.uid, directCall.callId, directCall.mode);
+            setCallMinimized(false);
+            setDirectCall((prev) => (prev && prev.callId === directCall.callId ? { ...prev, status: 'active' } : prev));
+          } else if (action === 'decline' && directCall.status === 'ringing') {
+            clearCallRingTimer();
+            const meta = callMetaRef.current;
+            callMetaRef.current = null;
+            socket.sendCallEvent('call:decline', directCall.peer.uid, directCall.callId);
+            socket.clearCallChat();
+            playCallEndedTone();
+            setCallMinimized(false);
+            setDirectCall(null);
+            void recordCallLogRef.current?.({
+              callId: directCall.callId,
+              peerUid: directCall.peer.uid,
+              callerUid: meta?.callerUid || directCall.peer.uid,
+              mode: directCall.mode,
+              outcome: 'declined',
+              durationSec: 0,
+              isFallback: true,
+            });
+          } else {
+            setCallMinimized(false);
+          }
+          return;
+        }
+
+        if (pendingNotifCallRef.current?.timer) {
+          clearTimeout(pendingNotifCallRef.current.timer);
+        }
+        pendingNotifCallRef.current = {
+          callId: payload.callId,
+          action,
+          timer: setTimeout(() => {
+            if (pendingNotifCallRef.current?.callId === payload.callId) {
+              pendingNotifCallRef.current = null;
+            }
+          }, 6500),
+        };
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [directCall, socket.connected]);
+
   useEffect(() => {
     setLiveMinimized(false);
   }, [socket.activeRoom?.id]);
+
+  // Resync direct call status on WebSocket reconnect so stale connecting overlays never stick
+  useEffect(() => {
+    if (!socket.connected || !directCall?.callId) return;
+    socket.syncCallState(directCall.callId);
+  }, [socket.connected, directCall?.callId, socket.syncCallState]);
+
+  // Broadcast real-time "In chat" presence when viewing & focusing an active conversation thread
+  useEffect(() => {
+    if (!socket.connected || !profile?.uid || activeTab !== 'chat' || !selectedConversationId) {
+      return;
+    }
+    const convo = conversations.find((c) => c.id === selectedConversationId);
+    const peerUid = convo?.participants.find((id) => id !== profile.uid);
+    if (!peerUid) return;
+
+    const sendFocusState = () => {
+      const visible =
+        typeof document === 'undefined' ||
+        (document.visibilityState === 'visible' && document.hasFocus());
+      socket.sendChatFocus(selectedConversationId, peerUid, visible);
+    };
+
+    sendFocusState();
+    document.addEventListener('visibilitychange', sendFocusState);
+    window.addEventListener('focus', sendFocusState);
+    window.addEventListener('blur', sendFocusState);
+    return () => {
+      document.removeEventListener('visibilitychange', sendFocusState);
+      window.removeEventListener('focus', sendFocusState);
+      window.removeEventListener('blur', sendFocusState);
+      socket.sendChatFocus(selectedConversationId, peerUid, false);
+    };
+  }, [
+    socket.connected,
+    socket.sendChatFocus,
+    profile?.uid,
+    activeTab,
+    selectedConversationId,
+    conversations,
+  ]);
 
   const backStateRef = useRef({
     directCall,
@@ -532,8 +751,6 @@ function MainApp() {
             throw firstErr;
           }
         }
-        const adminFlag = await checkUserIsAdmin(user);
-        setIsAdmin(adminFlag);
         if (snap.exists()) {
           setProfile(snap.data() as PublicProfile);
           setNeedsOnboarding(false);
@@ -549,6 +766,33 @@ function MainApp() {
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified) {
+      setIsAdmin(false);
+      setAdminOpen(false);
+      return;
+    }
+    if (isBootstrapAdminEmail(firebaseUser.email)) {
+      setIsAdmin(true);
+      return;
+    }
+    const unsubAdmin = onSnapshot(
+      doc(db, 'admins', firebaseUser.uid),
+      (snap) => {
+        const granted = snap.exists();
+        setIsAdmin(granted);
+        if (!granted) {
+          setAdminOpen(false);
+        }
+      },
+      () => {
+        setIsAdmin(false);
+        setAdminOpen(false);
+      }
+    );
+    return () => unsubAdmin();
+  }, [firebaseUser?.uid, firebaseUser?.email, firebaseUser?.emailVerified]);
 
   useEffect(() => {
     if (!firebaseUser) {
@@ -658,6 +902,62 @@ function MainApp() {
           });
         setConversations(list);
 
+        if (!convosHydratedRef.current) {
+          convosHydratedRef.current = true;
+          const initialTs: Record<string, number> = {};
+          for (const c of list) {
+            const ts = c.updatedAt as { toMillis?: () => number; seconds?: number } | null | undefined;
+            const ms =
+              typeof ts?.toMillis === 'function'
+                ? ts.toMillis()
+                : typeof ts?.seconds === 'number'
+                  ? ts.seconds * 1000
+                  : 0;
+            initialTs[c.id] = ms;
+          }
+          lastNotifiedConvoTsRef.current = initialTs;
+        } else {
+          const isAppFocusedAndVisible =
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'visible' &&
+            document.hasFocus();
+          for (const c of list) {
+            const ts = c.updatedAt as { toMillis?: () => number; seconds?: number } | null | undefined;
+            const updatedMs =
+              typeof ts?.toMillis === 'function'
+                ? ts.toMillis()
+                : typeof ts?.seconds === 'number'
+                  ? ts.seconds * 1000
+                  : 0;
+            const prevNotifiedMs = lastNotifiedConvoTsRef.current[c.id] ?? 0;
+            if (updatedMs <= prevNotifiedMs) continue;
+            lastNotifiedConvoTsRef.current[c.id] = updatedMs;
+
+            if (!c.lastSenderId || c.lastSenderId === uid) continue;
+            if ((c.hiddenForUids || []).includes(uid)) continue;
+
+            const isActivelyViewingThread =
+              isAppFocusedAndVisible &&
+              viewFocusRef.current.activeTab === 'chat' &&
+              viewFocusRef.current.selectedConversationId === c.id;
+
+            if (!isActivelyViewingThread) {
+              const sender = allKnownRef.current.get(c.lastSenderId);
+              playMessageNotificationChime();
+              void showMessageNotification({
+                senderName: sender?.displayName || 'New message',
+                senderPhoto: sender?.photoUrl,
+                previewText: c.lastMessage || 'Sent a message',
+                conversationId: c.id,
+                onOpen: () => {
+                  setSelectedConversationId(c.id);
+                  setActiveTab('chat');
+                },
+              });
+            }
+          }
+        }
+
         for (const c of list) {
           if (!c.lastSenderId || c.lastSenderId === uid || c.lastMessageDeliveredAt) continue;
           const updatedSec = (c.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
@@ -697,6 +997,7 @@ function MainApp() {
     );
 
     return () => {
+      convosHydratedRef.current = false;
       unsubPrivate();
       unsubProfiles();
       unsubSwipesSent();
@@ -800,10 +1101,20 @@ function MainApp() {
     async (otherUid: string, initialMsg = 'Connected on Knect') => {
       if (!profile) return null;
       const convId = deterministicPairId(profile.uid, otherUid);
-      if (conversations.some((c) => c.id === convId)) {
+      const localExisting = conversations.find((c) => c.id === convId);
+      const ref = doc(db, 'conversations', convId);
+      if (localExisting) {
+        if ((localExisting.hiddenForUids || []).includes(profile.uid)) {
+          try {
+            await updateDoc(ref, {
+              hiddenForUids: arrayRemove(profile.uid),
+            });
+          } catch {
+            // ignore
+          }
+        }
         return convId;
       }
-      const ref = doc(db, 'conversations', convId);
       try {
         const existing = await getDoc(ref);
         if (!existing.exists()) {
@@ -814,6 +1125,13 @@ function MainApp() {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+        } else {
+          const data = existing.data() as { hiddenForUids?: string[] };
+          if ((data.hiddenForUids || []).includes(profile.uid)) {
+            await updateDoc(ref, {
+              hiddenForUids: arrayRemove(profile.uid),
+            });
+          }
         }
         return convId;
       } catch (err) {
@@ -878,6 +1196,7 @@ function MainApp() {
             lastMessage: summaryText,
             lastSenderId: profile.uid,
             updatedAt: serverTimestamp(),
+            hiddenForUids: [],
             lastMessageDeliveredAt: deleteField(),
             lastMessageSeenAt: deleteField(),
           });
@@ -1028,6 +1347,7 @@ function MainApp() {
     const unread = new Set<string>();
     if (!profile?.uid) return unread;
     for (const c of conversations) {
+      if ((c.hiddenForUids || []).includes(profile.uid)) continue;
       if (!c.lastSenderId || c.lastSenderId === profile.uid) continue;
       if (activeTab === 'chat' && selectedConversationId === c.id) continue;
       const convoMs = getConversationUpdatedMs(c);
@@ -1368,7 +1688,12 @@ function MainApp() {
     unlockCallRingAudio();
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     pushOverlayHistory('call', callId);
-    void requestCallNotificationPermission();
+    void requestCallNotificationPermission().then((res) => {
+      if (res === 'granted') {
+        setNotifBannerVisible(false);
+        void registerWebPushSubscription(getFirebaseIdToken);
+      }
+    });
     setDirectCallPeerOnline(socket.onlineUids.includes(peer.uid));
     setCallMinimized(false);
 
@@ -1378,6 +1703,7 @@ function MainApp() {
       callMetaRef.current = null;
       socket.sendCallEvent('call:end', peer.uid, callId, mode, { reason: 'missed' });
       socket.clearCallChat();
+      playCallEndedTone();
       setCallMinimized(false);
       setDirectCall((prev) => (prev?.callId === callId ? null : prev));
       void recordCallLog({
@@ -1526,6 +1852,51 @@ function MainApp() {
           />
         )}
 
+        {notifBannerVisible && !inMobileChatThread && (
+          <div className="w-full px-3 sm:px-4 py-2 bg-[#13151C]/95 border-b border-white/[0.08] flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-violet-600/20 border border-violet-400/30 flex items-center justify-center text-violet-300 shrink-0">
+                <Bell className="w-4 h-4" />
+              </div>
+              <p className="text-xs text-zinc-200 truncate">
+                Turn on alerts so calls and messages notify you even when Knect is minimized or closed.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await requestCallNotificationPermission();
+                  if (res === 'granted') {
+                    await registerWebPushSubscription(getFirebaseIdToken);
+                    setNotifBannerVisible(false);
+                  } else if (res === 'denied') {
+                    setNotifBannerVisible(false);
+                  }
+                }}
+                className="min-h-[34px] px-3 rounded-full bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                Enable
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifBannerVisible(false);
+                  try {
+                    localStorage.setItem('knect_notif_banner_dismissed', '1');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                aria-label="Dismiss notification prompt"
+                className="w-8 h-8 rounded-full bg-[#1D202A] hover:bg-[#282C3A] text-zinc-400 hover:text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'swipe' && (
           <SwipeView
             profiles={discoverDeck}
@@ -1550,6 +1921,7 @@ function MainApp() {
             onlineUids={socket.onlineUids}
             lastSeenByUid={socket.lastSeenByUid}
             typingByConvo={socket.typingByConvo}
+            inChatByConvo={socket.inChatByConvo}
             pendingReactions={pendingIncomingReactions}
             selectedConversationId={selectedConversationId}
             unreadConversationIds={unreadConversationIds}
@@ -1783,6 +2155,8 @@ function MainApp() {
           key={socket.activeRoom.id}
           room={socket.activeRoom}
           currentUser={profile}
+          isAdmin={isAdmin}
+          allProfiles={Array.from(allKnownProfiles.values())}
           initialLens={liveInitialLens}
           expandNonce={liveExpandNonce}
           minimized={liveMinimized}
@@ -1842,6 +2216,11 @@ function MainApp() {
             };
             void handleSendFriendRequest(target);
           }}
+          onStartWhiteboard={() => socket.startRoomWhiteboard()}
+          onStopWhiteboard={() => socket.stopRoomWhiteboard()}
+          onSendWhiteboardStroke={(stroke) => socket.sendWhiteboardStroke(stroke)}
+          onUndoWhiteboardStroke={() => socket.undoWhiteboardStroke()}
+          onClearWhiteboard={() => socket.clearWhiteboard()}
           onStartRoomGame={socket.startRoomGame}
           onJoinGameSeat={socket.joinGameSeat}
           onAssignGamePlayer={socket.assignGamePlayer}
@@ -1892,6 +2271,7 @@ function MainApp() {
             callMetaRef.current = null;
             socket.sendCallEvent('call:decline', invite.fromUid, invite.callId);
             socket.clearCallChat();
+            playCallEndedTone();
             setCallMinimized(false);
             setDirectCall(null);
             void recordCallLog({
@@ -1924,6 +2304,7 @@ function MainApp() {
             );
             socket.sendCallEvent('call:end', directCall.peer.uid, directCall.callId);
             socket.clearCallChat();
+            playCallEndedTone();
             setCallMinimized(false);
             setDirectCall(null);
             void recordCallLog({

@@ -12,6 +12,7 @@ import {
   IncomingCallInfo,
   LiveRoomInfo,
   LiveRoomInvite,
+  LiveWhiteboardState,
   PlatoGameId,
   PlatoGameState,
   PublicProfile,
@@ -19,6 +20,7 @@ import {
   RtcSignalMessage,
   StandaloneGameInvite,
   StandaloneGameSessionInfo,
+  WhiteboardStroke,
 } from '../types';
 
 interface SocketCallbacks {
@@ -83,6 +85,8 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   // Direct message typing status (conversationId -> senderUid)
   const [typingByConvo, setTypingByConvo] = useState<Record<string, string>>({});
   const typingTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  // Peer actively viewing the chat thread (conversationId -> peerUid)
+  const [inChatByConvo, setInChatByConvo] = useState<Record<string, string>>({});
 
   // Temporary in-call chat state (clears completely when call ends)
   const [callChatState, setCallChatState] = useState<{
@@ -194,6 +198,30 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
           setRoomGame((data.game as PlatoGameState | null) || null);
         } else if (type === 'room:state') {
           setActiveRoom(data.room as LiveRoomInfo);
+        } else if (type === 'room:wb-state') {
+          const rid = String(data.roomId || '');
+          const wb = data.whiteboard as LiveWhiteboardState | undefined;
+          if (rid && wb) {
+            setActiveRoom((prev) => (prev && prev.id === rid ? { ...prev, whiteboard: wb } : prev));
+          }
+        } else if (type === 'room:wb-stroke') {
+          const rid = String(data.roomId || '');
+          const stroke = data.stroke as WhiteboardStroke | undefined;
+          if (rid && stroke) {
+            setActiveRoom((prev) => {
+              if (!prev || prev.id !== rid) return prev;
+              const existing = prev.whiteboard?.strokes || [];
+              if (existing.some((s) => s.id === stroke.id)) return prev;
+              return {
+                ...prev,
+                whiteboard: {
+                  active: true,
+                  startedByUid: prev.whiteboard?.startedByUid || stroke.uid,
+                  strokes: [...existing.slice(-499), stroke],
+                },
+              };
+            });
+          }
         } else if (type === 'game:state') {
           setRoomGame((data.game as PlatoGameState | null) || null);
         } else if (type === 'room:peer-joined') {
@@ -302,6 +330,22 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
               });
             }
           }
+        } else if (type === 'chat:peer-in-chat') {
+          const conversationId = String(data.conversationId || '');
+          const fromUid = String(data.fromUid || '');
+          const inChat = Boolean(data.inChat);
+          if (conversationId && fromUid) {
+            setInChatByConvo((prev) => {
+              if (inChat) {
+                if (prev[conversationId] === fromUid) return prev;
+                return { ...prev, [conversationId]: fromUid };
+              }
+              if (!(conversationId in prev)) return prev;
+              const next = { ...prev };
+              delete next[conversationId];
+              return next;
+            });
+          }
         } else if (type === 'call:invite') {
           setCallChatState({ callId: String(data.callId || ''), messages: [] });
           setCallError(null);
@@ -402,6 +446,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
         if (cancelled) return;
         setConnected(false);
         setOnlineUids([]);
+        setInChatByConvo({});
         if (pingTimer) clearInterval(pingTimer);
         reconnectTimer = setTimeout(connect, 1800);
       };
@@ -581,6 +626,42 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     [send]
   );
 
+  const sendChatFocus = useCallback(
+    (conversationId: string, peerUid: string, active: boolean) => {
+      send({ type: 'chat:focus', conversationId, peerUid, active });
+    },
+    [send]
+  );
+
+  const syncCallState = useCallback(
+    (callId: string) => {
+      if (callId) send({ type: 'call:sync', callId });
+    },
+    [send]
+  );
+
+  const startRoomWhiteboard = useCallback(
+    (roomId?: string) => send({ type: 'room:wb-start', ...(roomId ? { roomId } : {}) }),
+    [send]
+  );
+  const stopRoomWhiteboard = useCallback(
+    (roomId?: string) => send({ type: 'room:wb-stop', ...(roomId ? { roomId } : {}) }),
+    [send]
+  );
+  const sendWhiteboardStroke = useCallback(
+    (stroke: WhiteboardStroke, roomId?: string) =>
+      send({ type: 'room:wb-stroke', stroke, ...(roomId ? { roomId } : {}) }),
+    [send]
+  );
+  const undoWhiteboardStroke = useCallback(
+    (roomId?: string) => send({ type: 'room:wb-undo', ...(roomId ? { roomId } : {}) }),
+    [send]
+  );
+  const clearWhiteboard = useCallback(
+    (roomId?: string) => send({ type: 'room:wb-clear', ...(roomId ? { roomId } : {}) }),
+    [send]
+  );
+
   const startRoomGame = useCallback(
     (gameId: PlatoGameId, playerUids?: string[], maxPlayers?: number) => send({ type: 'game:start', gameId, playerUids, maxPlayers }),
     [send]
@@ -756,7 +837,15 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     sendCallChat,
     clearCallChat,
     typingByConvo,
+    inChatByConvo,
     sendTypingStatus,
+    sendChatFocus,
+    syncCallState,
+    startRoomWhiteboard,
+    stopRoomWhiteboard,
+    sendWhiteboardStroke,
+    undoWhiteboardStroke,
+    clearWhiteboard,
     startRoomGame,
     joinGameSeat,
     assignGamePlayer,
