@@ -656,6 +656,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const prevVisibleCountRef = useRef<number>(0);
   const prevLastMsgIdRef = useRef<string | null>(null);
   const initialPinUntilRef = useRef<number>(0);
+  const forceScrollBottomUntilRef = useRef<number>(0);
   const textInputRef = useRef<HTMLInputElement | null>(null);
   const seenStickerSoundIdsRef = useRef<Set<string>>(new Set());
   const stickerSoundHydratedConvoRef = useRef<string | null>(null);
@@ -754,6 +755,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     prevVisibleCountRef.current = 0;
     prevLastMsgIdRef.current = null;
     initialPinUntilRef.current = 0;
+    forceScrollBottomUntilRef.current = 0;
     setMessages([]);
 
     if (pendingPhotoPreviewUrlRef.current) {
@@ -1111,6 +1113,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return true;
   });
 
+  const scrollMessagesToBottom = (smooth = false) => {
+    const snap = () => {
+      const el = messagesScrollRef.current;
+      if (!el) return;
+      if (smooth) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+    snap();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(snap);
+    }
+  };
+
   useLayoutEffect(() => {
     if (!selectedConvo?.id || loadedConvoIdRef.current !== selectedConvo.id) return;
     const el = messagesScrollRef.current;
@@ -1139,7 +1157,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (appended) {
       const isMine = lastMsg?.senderId === currentUser.uid;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (isMine || distanceFromBottom < 180) {
+      const forceScroll = Date.now() < forceScrollBottomUntilRef.current;
+      if (isMine || forceScroll) {
+        scrollMessagesToBottom(false);
+      } else if (distanceFromBottom < 260) {
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
       }
     }
@@ -1198,6 +1219,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
 
     stopTypingSignal();
+    forceScrollBottomUntilRef.current = Date.now() + 2600;
     setSending(true);
     setSendError(null);
     const replyPreview = replyingTo ? summarizeMessage(replyingTo).slice(0, 180) : '';
@@ -1259,6 +1281,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
 
     stopTypingSignal();
+    forceScrollBottomUntilRef.current = Date.now() + 2600;
     setSending(true);
     setSendError(null);
     const nextRecent = saveRecentStickerId(currentUser.uid, sticker.id);
@@ -1775,6 +1798,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const targetPreviewUrl = pendingPhoto.previewUrl;
     const mediaToSend = pendingPhoto.dataUrl;
     const caption = text.trim();
+    forceScrollBottomUntilRef.current = Date.now() + 3000;
     setPendingPhoto((prev) =>
       prev && prev.previewUrl === targetPreviewUrl ? { ...prev, sending: true, error: null } : prev
     );
@@ -1782,6 +1806,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (pendingPhotoPreviewUrlRef.current === targetPreviewUrl) {
       clearPendingPhoto();
     }
+    forceScrollBottomUntilRef.current = Date.now() + 2000;
+    scrollMessagesToBottom(false);
   };
 
   const sendAudioBlob = async (blob: Blob) => {
@@ -2770,6 +2796,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                       src={msg.mediaUrl}
                                       alt={msg.stickerName || 'Sticker'}
                                       referrerPolicy="no-referrer"
+                                      onLoad={() => {
+                                        const el = messagesScrollRef.current;
+                                        if (!el) return;
+                                        const nearBottom =
+                                          el.scrollHeight - el.scrollTop - el.clientHeight < 360;
+                                        if (
+                                          Date.now() < initialPinUntilRef.current ||
+                                          Date.now() < forceScrollBottomUntilRef.current ||
+                                          isMine ||
+                                          nearBottom
+                                        ) {
+                                          el.scrollTop = el.scrollHeight;
+                                        }
+                                      }}
                                       className="w-36 h-36 sm:w-40 sm:h-40 object-contain drop-shadow-[0_6px_16px_rgba(0,0,0,0.45)]"
                                     />
                                   </button>
@@ -2862,9 +2902,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                             const el = messagesScrollRef.current;
                                             if (!el) return;
                                             const nearBottom =
-                                              el.scrollHeight - el.scrollTop - el.clientHeight < 180;
+                                              el.scrollHeight - el.scrollTop - el.clientHeight < 420;
                                             if (
                                               Date.now() < initialPinUntilRef.current ||
+                                              Date.now() < forceScrollBottomUntilRef.current ||
+                                              isMine ||
                                               nearBottom
                                             ) {
                                               el.scrollTop = el.scrollHeight;

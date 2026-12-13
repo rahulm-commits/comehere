@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Maximize2,
   MessageCircle,
   Mic,
@@ -9,8 +10,10 @@ import {
   Minimize2,
   MonitorOff,
   MonitorUp,
+  Move,
   Phone,
   PhoneOff,
+  PictureInPicture2,
   RefreshCw,
   Send,
   Sparkles,
@@ -195,6 +198,9 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
   const [elapsedSec, setElapsedSec] = useState(0);
   const [swappedView, setSwappedView] = useState(false);
+  const [floatingPos, setFloatingPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDraggingMini, setIsDraggingMini] = useState(false);
+  const [pipWindowOpen, setPipWindowOpen] = useState(false);
   const [rtcRttMs, setRtcRttMs] = useState<number | null>(null);
   const [netQuality, setNetQuality] = useState<'hd' | 'good' | 'fair' | 'poor'>('hd');
   const [chatOpen, setChatOpen] = useState(() =>
@@ -212,6 +218,18 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteScreenAudioRef = useRef<HTMLAudioElement | null>(null);
+  const floatingCardRef = useRef<HTMLDivElement | null>(null);
+  const floatingDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressMiniTapRef = useRef(false);
+  const pipCleanupRef = useRef<(() => void) | null>(null);
+  const pipSyncRef = useRef<(() => void) | null>(null);
   const callChatScrollRef = useRef<HTMLDivElement | null>(null);
   const overlayChatScrollRef = useRef<HTMLDivElement | null>(null);
   const endArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1395,18 +1413,576 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
   const hasMiniVideo =
     !isIncomingRinging &&
-    Boolean(remoteScreenStream || localScreenStream || showRemoteVideo || showLocalVideo);
-  const miniStream =
-    remoteScreenStream ||
-    localScreenStream ||
-    (showRemoteVideo ? remoteCamStream : null) ||
-    (showLocalVideo ? localStreamState : null);
-  const miniMirror =
-    !remoteScreenStream && !localScreenStream && !showRemoteVideo && facingMode === 'user';
+    (callState.mode === 'video' ||
+      Boolean(remoteScreenStream || localScreenStream || showRemoteVideo || showLocalVideo));
 
   // Local self-view mirrors ONLY front selfie camera (like WhatsApp/Instagram).
   // Remote stream is never mirrored so natural perspective is preserved.
   const localMirrorClass = facingMode === 'user' ? '-scale-x-100' : '';
+
+  const activeScreenStream = remoteScreenStream || localScreenStream;
+  const isShowingLocalScreen = !remoteScreenStream && Boolean(localScreenStream);
+
+  // Floating tab shows BOTH participants simultaneously: primary feed + corner inset
+  const miniPrimaryShowsLocal = !activeScreenStream && swappedView;
+  const miniPrimaryStream = activeScreenStream
+    ? activeScreenStream
+    : miniPrimaryShowsLocal
+      ? showLocalVideo
+        ? localStreamState
+        : null
+      : showRemoteVideo
+        ? remoteCamStream
+        : null;
+  const miniPrimaryIsLocal = Boolean(!activeScreenStream && miniPrimaryShowsLocal);
+  const miniSecondaryStream = activeScreenStream
+    ? isShowingLocalScreen
+      ? showRemoteVideo
+        ? remoteCamStream
+        : null
+      : showLocalVideo
+        ? localStreamState
+        : null
+    : miniPrimaryShowsLocal
+      ? showRemoteVideo
+        ? remoteCamStream
+        : null
+      : showLocalVideo
+        ? localStreamState
+        : null;
+  const miniSecondaryIsLocal = activeScreenStream ? !isShowingLocalScreen : !miniPrimaryShowsLocal;
+  const canSwapMiniViews = !activeScreenStream && (showRemoteVideo || showLocalVideo);
+
+  const clampFloatingPos = (x: number, y: number) => {
+    if (typeof window === 'undefined') return { x, y };
+    const cardW = floatingCardRef.current?.offsetWidth || (window.innerWidth >= 640 ? 176 : 144);
+    const cardH = floatingCardRef.current?.offsetHeight || Math.round((cardW * 4) / 3);
+    const pad = 10;
+    const minX = pad;
+    const minY = 56;
+    const maxX = Math.max(minX, window.innerWidth - cardW - pad);
+    const maxY = Math.max(minY, window.innerHeight - cardH - pad);
+    return {
+      x: Math.min(Math.max(x, minX), maxX),
+      y: Math.min(Math.max(y, minY), maxY),
+    };
+  };
+
+  useEffect(() => {
+    if (!minimized || !floatingPos) return;
+    const handleResize = () => {
+      setFloatingPos((prev) => (prev ? clampFloatingPos(prev.x, prev.y) : prev));
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [minimized, Boolean(floatingPos)]);
+
+  const handleMiniPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement | null)?.closest('button')) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const el = floatingCardRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    floatingDragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      moved: false,
+    };
+    suppressMiniTapRef.current = false;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleMiniPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = floatingDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startClientX;
+    const dy = e.clientY - drag.startClientY;
+    if (!drag.moved && Math.hypot(dx, dy) >= 6) {
+      drag.moved = true;
+      suppressMiniTapRef.current = true;
+      setIsDraggingMini(true);
+    }
+    if (drag.moved) {
+      e.preventDefault();
+      setFloatingPos(clampFloatingPos(drag.originX + dx, drag.originY + dy));
+    }
+  };
+
+  const handleMiniPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = floatingDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    floatingDragRef.current = null;
+    setIsDraggingMini(false);
+    try {
+      floatingCardRef.current?.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (drag.moved) {
+      setTimeout(() => {
+        suppressMiniTapRef.current = false;
+      }, 60);
+    }
+  };
+
+  const pipSnapshotRef = useRef({
+    primaryStream: miniPrimaryStream,
+    primaryIsLocal: miniPrimaryIsLocal,
+    secondaryStream: miniSecondaryStream,
+    secondaryIsLocal: miniSecondaryIsLocal,
+    mirrorLocal: facingMode === 'user',
+    peerName: callState.peer.displayName,
+    peerPhoto: callState.peer.photoUrl,
+    myName: currentUser.displayName,
+    myPhoto: currentUser.photoUrl,
+    statusLabel,
+    micOn,
+    canSwap: canSwapMiniViews,
+  });
+  pipSnapshotRef.current = {
+    primaryStream: miniPrimaryStream,
+    primaryIsLocal: miniPrimaryIsLocal,
+    secondaryStream: miniSecondaryStream,
+    secondaryIsLocal: miniSecondaryIsLocal,
+    mirrorLocal: facingMode === 'user',
+    peerName: callState.peer.displayName,
+    peerPhoto: callState.peer.photoUrl,
+    myName: currentUser.displayName,
+    myPhoto: currentUser.photoUrl,
+    statusLabel,
+    micOn,
+    canSwap: canSwapMiniViews,
+  };
+
+  const closeFloatingPip = () => {
+    if (pipCleanupRef.current) {
+      const fn = pipCleanupRef.current;
+      pipCleanupRef.current = null;
+      pipSyncRef.current = null;
+      fn();
+    }
+    setPipWindowOpen(false);
+  };
+
+  const openFloatingPip = async () => {
+    if (pipWindowOpen && pipCleanupRef.current) {
+      closeFloatingPip();
+      return;
+    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+    type DocPipApi = {
+      requestWindow: (opts?: { width?: number; height?: number }) => Promise<Window>;
+    };
+    const docPip = (window as unknown as { documentPictureInPicture?: DocPipApi })
+      .documentPictureInPicture;
+
+    if (docPip && typeof docPip.requestWindow === 'function') {
+      try {
+        const pipWin = await docPip.requestWindow({ width: 320, height: 420 });
+        const d = pipWin.document;
+        d.body.style.margin = '0';
+        d.body.style.background = '#090B12';
+        d.body.style.color = '#ffffff';
+        d.body.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+        d.body.style.overflow = 'hidden';
+        d.body.style.userSelect = 'none';
+
+        const root = d.createElement('div');
+        root.style.cssText =
+          'position:relative;width:100vw;height:100vh;background:#0D1018;overflow:hidden;';
+
+        const primaryVideo = d.createElement('video');
+        primaryVideo.autoplay = true;
+        primaryVideo.playsInline = true;
+        primaryVideo.muted = true;
+        primaryVideo.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
+
+        const primaryFallback = d.createElement('div');
+        primaryFallback.style.cssText =
+          'position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:radial-gradient(circle at top,#1c1f2e,#090b12);';
+        const primaryAvatar = d.createElement('img');
+        primaryAvatar.referrerPolicy = 'no-referrer';
+        primaryAvatar.style.cssText =
+          'width:76px;height:76px;border-radius:9999px;object-fit:cover;border:2px solid rgba(255,255,255,0.22);';
+        const primaryFallbackName = d.createElement('div');
+        primaryFallbackName.style.cssText = 'font-size:13px;font-weight:700;color:#fff;';
+        primaryFallback.append(primaryAvatar, primaryFallbackName);
+
+        const topBar = d.createElement('div');
+        topBar.style.cssText =
+          'position:absolute;top:0;left:0;right:0;padding:8px 10px;background:linear-gradient(to bottom,rgba(0,0,0,0.78),transparent);display:flex;align-items:center;justify-content:space-between;gap:8px;z-index:3;';
+        const titleEl = d.createElement('div');
+        titleEl.style.cssText =
+          'font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        const statusEl = d.createElement('div');
+        statusEl.style.cssText =
+          'font-size:11px;font-weight:600;color:#6ee7b7;flex-shrink:0;';
+        topBar.append(titleEl, statusEl);
+
+        const insetBtn = d.createElement('button');
+        insetBtn.type = 'button';
+        insetBtn.title = 'Swap camera views';
+        insetBtn.style.cssText =
+          'position:absolute;right:10px;bottom:56px;width:92px;height:122px;border-radius:14px;overflow:hidden;border:1.5px solid rgba(255,255,255,0.35);background:#151824;padding:0;cursor:pointer;z-index:4;box-shadow:0 10px 24px rgba(0,0,0,0.55);';
+        const secondaryVideo = d.createElement('video');
+        secondaryVideo.autoplay = true;
+        secondaryVideo.playsInline = true;
+        secondaryVideo.muted = true;
+        secondaryVideo.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
+        const secondaryFallback = d.createElement('div');
+        secondaryFallback.style.cssText =
+          'position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:#171A27;color:#e4e4e7;font-size:10px;font-weight:600;';
+        const secondaryAvatar = d.createElement('img');
+        secondaryAvatar.referrerPolicy = 'no-referrer';
+        secondaryAvatar.style.cssText =
+          'width:34px;height:34px;border-radius:9999px;object-fit:cover;border:1px solid rgba(255,255,255,0.25);';
+        const secondaryLabel = d.createElement('span');
+        secondaryFallback.append(secondaryAvatar, secondaryLabel);
+        insetBtn.append(secondaryVideo, secondaryFallback);
+        insetBtn.onclick = () => {
+          if (pipSnapshotRef.current.canSwap) {
+            setSwappedView((v) => !v);
+          }
+        };
+
+        const controls = d.createElement('div');
+        controls.style.cssText =
+          'position:absolute;left:0;right:0;bottom:0;padding:8px 10px;background:linear-gradient(to top,rgba(0,0,0,0.85),transparent);display:flex;align-items:center;justify-content:center;gap:8px;z-index:3;';
+
+        const makeActionBtn = (label: string, bg: string, fg: string, onClick: () => void) => {
+          const b = d.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.style.cssText = `height:32px;padding:0 12px;border-radius:9999px;border:none;font-size:11px;font-weight:700;cursor:pointer;background:${bg};color:${fg};`;
+          b.onclick = onClick;
+          return b;
+        };
+
+        const micBtn = makeActionBtn('Mic On', 'rgba(255,255,255,0.18)', '#ffffff', () => {
+          void toggleMic();
+        });
+        const swapBtn = makeActionBtn('Swap', 'rgba(255,255,255,0.18)', '#ffffff', () => {
+          setSwappedView((v) => !v);
+        });
+        const endBtn = makeActionBtn('End', '#e11d48', '#ffffff', () => {
+          closeFloatingPip();
+          onEndCall();
+        });
+        controls.append(micBtn, swapBtn, endBtn);
+
+        root.append(primaryVideo, primaryFallback, topBar, insetBtn, controls);
+        d.body.appendChild(root);
+
+        const syncDocPip = () => {
+          const snap = pipSnapshotRef.current;
+          titleEl.textContent = snap.peerName;
+          statusEl.textContent = snap.statusLabel;
+
+          if (snap.primaryStream) {
+            primaryVideo.style.display = 'block';
+            primaryFallback.style.display = 'none';
+            primaryVideo.style.transform =
+              snap.primaryIsLocal && snap.mirrorLocal ? 'scaleX(-1)' : 'none';
+            if (primaryVideo.srcObject !== snap.primaryStream) {
+              primaryVideo.srcObject = snap.primaryStream;
+              void primaryVideo.play().catch(() => {});
+            }
+          } else {
+            primaryVideo.style.display = 'none';
+            primaryVideo.srcObject = null;
+            primaryFallback.style.display = 'flex';
+            primaryAvatar.src = snap.primaryIsLocal ? snap.myPhoto : snap.peerPhoto;
+            primaryFallbackName.textContent = snap.primaryIsLocal ? 'You' : snap.peerName;
+          }
+
+          if (snap.secondaryStream) {
+            secondaryVideo.style.display = 'block';
+            secondaryFallback.style.display = 'none';
+            secondaryVideo.style.transform =
+              snap.secondaryIsLocal && snap.mirrorLocal ? 'scaleX(-1)' : 'none';
+            if (secondaryVideo.srcObject !== snap.secondaryStream) {
+              secondaryVideo.srcObject = snap.secondaryStream;
+              void secondaryVideo.play().catch(() => {});
+            }
+          } else {
+            secondaryVideo.style.display = 'none';
+            secondaryVideo.srcObject = null;
+            secondaryFallback.style.display = 'flex';
+            secondaryAvatar.src = snap.secondaryIsLocal ? snap.myPhoto : snap.peerPhoto;
+            secondaryLabel.textContent = snap.secondaryIsLocal ? 'You' : snap.peerName;
+          }
+
+          micBtn.textContent = snap.micOn ? 'Mute' : 'Unmute';
+          micBtn.style.background = snap.micOn ? 'rgba(255,255,255,0.18)' : '#e11d48';
+          swapBtn.style.display = snap.canSwap ? 'inline-flex' : 'none';
+          swapBtn.style.alignItems = 'center';
+        };
+
+        pipSyncRef.current = syncDocPip;
+        syncDocPip();
+
+        const cleanup = () => {
+          pipWin.removeEventListener('pagehide', onHide);
+          primaryVideo.srcObject = null;
+          secondaryVideo.srcObject = null;
+          if (!pipWin.closed) {
+            pipWin.close();
+          }
+        };
+        const onHide = () => {
+          pipCleanupRef.current = null;
+          pipSyncRef.current = null;
+          primaryVideo.srcObject = null;
+          secondaryVideo.srcObject = null;
+          setPipWindowOpen(false);
+        };
+        pipWin.addEventListener('pagehide', onHide);
+        pipCleanupRef.current = cleanup;
+        setPipWindowOpen(true);
+        return;
+      } catch {
+        // Fallback to composited dual-video PiP below
+      }
+    }
+
+    // Fallback: Canvas-composited dual-video <video>.requestPictureInPicture()
+    if (!document.pictureInPictureEnabled) {
+      setNotice('Floating PiP outside browser is unsupported on this device.');
+      return;
+    }
+
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 540;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const vPrimary = document.createElement('video');
+      vPrimary.muted = true;
+      vPrimary.autoplay = true;
+      vPrimary.playsInline = true;
+
+      const vSecondary = document.createElement('video');
+      vSecondary.muted = true;
+      vSecondary.autoplay = true;
+      vSecondary.playsInline = true;
+
+      const hostVideo = document.createElement('video');
+      hostVideo.muted = true;
+      hostVideo.autoplay = true;
+      hostVideo.playsInline = true;
+      hostVideo.className = 'sr-only w-px h-px opacity-0 pointer-events-none fixed bottom-0 right-0';
+      document.body.appendChild(hostVideo);
+
+      const drawCover = (
+        vid: HTMLVideoElement,
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        mirror: boolean
+      ) => {
+        const vw = vid.videoWidth;
+        const vh = vid.videoHeight;
+        if (!vw || !vh) return false;
+        const scale = Math.max(w / vw, h / vh);
+        const dw = vw * scale;
+        const dh = vh * scale;
+        const dx = x + (w - dw) / 2;
+        const dy = y + (h - dh) / 2;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+        if (mirror) {
+          ctx.translate(x + w, y);
+          ctx.scale(-1, 1);
+          ctx.drawImage(vid, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        } else {
+          ctx.drawImage(vid, dx, dy, dw, dh);
+        }
+        ctx.restore();
+        return true;
+      };
+
+      const renderFrame = () => {
+        const snap = pipSnapshotRef.current;
+        if (vPrimary.srcObject !== snap.primaryStream) {
+          vPrimary.srcObject = snap.primaryStream;
+          if (snap.primaryStream) void vPrimary.play().catch(() => {});
+        }
+        if (vSecondary.srcObject !== snap.secondaryStream) {
+          vSecondary.srcObject = snap.secondaryStream;
+          if (snap.secondaryStream) void vSecondary.play().catch(() => {});
+        }
+
+        ctx.fillStyle = '#0B0D14';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const drewPrimary =
+          snap.primaryStream &&
+          drawCover(
+            vPrimary,
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+            snap.primaryIsLocal && snap.mirrorLocal
+          );
+        if (!drewPrimary) {
+          ctx.fillStyle = '#151826';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 26px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(
+            snap.primaryIsLocal ? 'You' : snap.peerName,
+            canvas.width / 2,
+            canvas.height / 2
+          );
+        }
+
+        const ix = canvas.width - 172;
+        const iy = canvas.height - 230;
+        const iw = 152;
+        const ih = 204;
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(ix, iy, iw, ih, 18);
+        ctx.clip();
+        ctx.fillStyle = '#181B29';
+        ctx.fillRect(ix, iy, iw, ih);
+        const drewSecondary =
+          snap.secondaryStream &&
+          drawCover(vSecondary, ix, iy, iw, ih, snap.secondaryIsLocal && snap.mirrorLocal);
+        if (!drewSecondary) {
+          ctx.fillStyle = '#e4e4e7';
+          ctx.font = '600 18px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(snap.secondaryIsLocal ? 'You' : snap.peerName, ix + iw / 2, iy + ih / 2 + 6);
+        }
+        ctx.restore();
+        ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.roundRect(ix, iy, iw, ih, 18);
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(0,0,0,0.55)';
+        ctx.fillRect(0, 0, canvas.width, 54);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(snap.peerName, 18, 34);
+        ctx.fillStyle = '#6ee7b7';
+        ctx.textAlign = 'right';
+        ctx.fillText(snap.statusLabel, canvas.width - 18, 34);
+      };
+
+      renderFrame();
+      // Interval instead of requestAnimationFrame so frames keep rendering while minimized
+      const timer = setInterval(renderFrame, 42);
+      const outStream = canvas.captureStream(24);
+      hostVideo.srcObject = outStream;
+      await hostVideo.play();
+      await hostVideo.requestPictureInPicture();
+
+      const cleanup = () => {
+        clearInterval(timer);
+        hostVideo.removeEventListener('leavepictureinpicture', onLeave);
+        vPrimary.srcObject = null;
+        vSecondary.srcObject = null;
+        hostVideo.srcObject = null;
+        outStream.getTracks().forEach((t) => t.stop());
+        if (document.pictureInPictureElement === hostVideo) {
+          void document.exitPictureInPicture().catch(() => {});
+        }
+        hostVideo.remove();
+      };
+      const onLeave = () => {
+        pipCleanupRef.current = null;
+        pipSyncRef.current = null;
+        clearInterval(timer);
+        vPrimary.srcObject = null;
+        vSecondary.srcObject = null;
+        hostVideo.srcObject = null;
+        outStream.getTracks().forEach((t) => t.stop());
+        hostVideo.remove();
+        setPipWindowOpen(false);
+      };
+      hostVideo.addEventListener('leavepictureinpicture', onLeave);
+      pipSyncRef.current = renderFrame;
+      pipCleanupRef.current = cleanup;
+      setPipWindowOpen(true);
+    } catch {
+      setNotice('Tap again to pop out floating Picture-in-Picture video.');
+    }
+  };
+
+  useEffect(() => {
+    pipSyncRef.current?.();
+  }, [
+    miniPrimaryStream,
+    miniPrimaryIsLocal,
+    miniSecondaryStream,
+    miniSecondaryIsLocal,
+    facingMode,
+    swappedView,
+    micOn,
+    statusLabel,
+    canSwapMiniViews,
+  ]);
+
+  useEffect(() => {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      typeof navigator.mediaSession.setActionHandler !== 'function'
+    ) {
+      return;
+    }
+    const canAutoPip =
+      callState.status === 'active' &&
+      (callState.mode === 'video' || Boolean(showRemoteVideo || showLocalVideo || activeScreenStream));
+    try {
+      (
+        navigator.mediaSession as MediaSession & {
+          setActionHandler: (action: string, handler: (() => void) | null) => void;
+        }
+      ).setActionHandler(
+        'enterpictureinpicture',
+        canAutoPip ? () => void openFloatingPip() : null
+      );
+    } catch {
+      // Browser doesn't support enterpictureinpicture action
+    }
+    return () => {
+      try {
+        (
+          navigator.mediaSession as MediaSession & {
+            setActionHandler: (action: string, handler: (() => void) | null) => void;
+          }
+        ).setActionHandler('enterpictureinpicture', null);
+      } catch {
+        // ignore
+      }
+    };
+  }, [callState.status, callState.mode, showRemoteVideo, showLocalVideo, Boolean(activeScreenStream)]);
+
+  useEffect(() => {
+    return () => {
+      closeFloatingPip();
+    };
+  }, [callState.callId]);
 
   const callNotificationBar =
     minimized && callBarHost
@@ -1510,6 +2086,22 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                   >
                     {micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
                   </button>
+                  {callState.status === 'active' &&
+                    (callState.mode === 'video' || showRemoteVideo || showLocalVideo || activeScreenStream) && (
+                      <button
+                        type="button"
+                        onClick={() => void openFloatingPip()}
+                        aria-label={pipWindowOpen ? 'Close floating PiP window' : 'Pop out floating dual-video window'}
+                        title="Floating movable Picture-in-Picture"
+                        className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
+                          pipWindowOpen
+                            ? 'bg-emerald-400 text-zinc-950'
+                            : 'bg-white/15 hover:bg-white/25 text-white'
+                        }`}
+                      >
+                        <PictureInPicture2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={expandCall}
@@ -1535,9 +2127,6 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           callBarHost
         )
       : null;
-
-  const activeScreenStream = remoteScreenStream || localScreenStream;
-  const isShowingLocalScreen = !remoteScreenStream && Boolean(localScreenStream);
 
   // Determine main stage & floating PiP streams (WhatsApp/Instagram style)
   const mainIsLocalDuringRing = isOutgoingRinging && showLocalVideo;
@@ -1585,7 +2174,15 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
       {minimized && hasMiniVideo && (
         <div
-          onClick={expandCall}
+          ref={floatingCardRef}
+          onPointerDown={handleMiniPointerDown}
+          onPointerMove={handleMiniPointerMove}
+          onPointerUp={handleMiniPointerEnd}
+          onPointerCancel={handleMiniPointerEnd}
+          onClick={() => {
+            if (suppressMiniTapRef.current) return;
+            expandCall();
+          }}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
@@ -1594,19 +2191,132 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
               expandCall();
             }
           }}
-          aria-label="Expand minimized video call"
-          className="fixed bottom-20 right-3 lg:bottom-5 lg:right-5 z-40 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#13151C] border border-emerald-400/45 shadow-2xl cursor-pointer group"
+          aria-label="Draggable dual video call window. Drag to move or tap to expand."
+          style={
+            floatingPos
+              ? { left: `${floatingPos.x}px`, top: `${floatingPos.y}px` }
+              : undefined
+          }
+          className={`fixed z-40 w-36 sm:w-44 aspect-[3/4] rounded-2xl overflow-hidden bg-[#13151C] border border-emerald-400/50 shadow-2xl select-none touch-none ${
+            floatingPos ? '' : 'bottom-20 right-3 lg:bottom-5 lg:right-5'
+          } ${isDraggingMini ? 'cursor-grabbing scale-[1.03] ring-2 ring-emerald-400/70' : 'cursor-grab'} transition-transform`}
         >
-          <CallVideoEl
-            stream={miniStream}
-            muted
-            className={`w-full h-full object-cover ${miniMirror ? '-scale-x-100' : ''}`}
-          />
-          <div className="absolute inset-x-0 bottom-0 p-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center justify-between gap-1">
-            <span className="text-[10px] font-semibold text-white truncate">
+          {/* Main Video / Fallback */}
+          {miniPrimaryStream ? (
+            <CallVideoEl
+              stream={miniPrimaryStream}
+              muted
+              className={`w-full h-full object-cover ${
+                miniPrimaryIsLocal ? localMirrorClass : ''
+              }`}
+            />
+          ) : (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-b from-[#1A1D2B] to-[#0E1018] p-2">
+              <img
+                src={miniPrimaryIsLocal ? currentUser.photoUrl : callState.peer.photoUrl}
+                alt={miniPrimaryIsLocal ? 'You' : callState.peer.displayName}
+                referrerPolicy="no-referrer"
+                className="w-12 h-12 rounded-full object-cover ring-2 ring-white/25"
+              />
+              <span className="text-[10px] font-semibold text-zinc-200 truncate max-w-full">
+                {miniPrimaryIsLocal ? 'You' : callState.peer.displayName}
+              </span>
+            </div>
+          )}
+
+          {/* Top Drag Indicator + Pop-out PiP Button */}
+          <div className="absolute inset-x-0 top-0 p-1.5 bg-gradient-to-b from-black/75 via-black/30 to-transparent flex items-center justify-between gap-1 pointer-events-none">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/55 border border-white/15 text-[9px] font-semibold text-zinc-200">
+              <Move className="w-2.5 h-2.5 text-emerald-300" />
+              <span className="font-mono-tabular">{statusLabel}</span>
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void openFloatingPip();
+              }}
+              aria-label={pipWindowOpen ? 'Close floating PiP window' : 'Pop out floating PiP window'}
+              title="Pop out movable floating video window (stays visible when app is minimized)"
+              className={`pointer-events-auto w-6 h-6 rounded-full flex items-center justify-center border cursor-pointer ${
+                pipWindowOpen
+                  ? 'bg-emerald-500 border-emerald-300 text-zinc-950'
+                  : 'bg-black/65 hover:bg-black/85 border-white/20 text-white'
+              }`}
+            >
+              <PictureInPicture2 className="w-3 h-3" />
+            </button>
+          </div>
+
+          {/* Second Person Live Corner Feed */}
+          <div className="absolute right-1.5 bottom-8 w-12 sm:w-14 aspect-[3/4] rounded-xl overflow-hidden bg-[#191C28] border border-white/40 shadow-xl">
+            {miniSecondaryStream ? (
+              <CallVideoEl
+                stream={miniSecondaryStream}
+                muted
+                className={`w-full h-full object-cover ${
+                  miniSecondaryIsLocal ? localMirrorClass : ''
+                }`}
+              />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center bg-[#181B28]">
+                <img
+                  src={miniSecondaryIsLocal ? currentUser.photoUrl : callState.peer.photoUrl}
+                  alt={miniSecondaryIsLocal ? 'You' : callState.peer.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-7 h-7 rounded-full object-cover ring-1 ring-white/25"
+                />
+              </div>
+            )}
+            {canSwapMiniViews && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSwappedView((v) => !v);
+                }}
+                aria-label="Swap primary and corner video"
+                title="Swap videos"
+                className="absolute inset-0 bg-transparent hover:bg-black/30 flex items-end justify-end p-0.5 cursor-pointer"
+              >
+                <span className="w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center">
+                  <ArrowLeftRight className="w-2.5 h-2.5" />
+                </span>
+              </button>
+            )}
+          </div>
+
+          {/* Bottom Bar: Name + Quick Mute + Expand */}
+          <div className="absolute inset-x-0 bottom-0 px-1.5 py-1 bg-gradient-to-t from-black/85 via-black/55 to-transparent flex items-center justify-between gap-1">
+            <span className="text-[10px] font-semibold text-white truncate min-w-0">
               {callState.peer.displayName}
             </span>
-            <Maximize2 className="w-3 h-3 text-emerald-300 shrink-0" />
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void toggleMic();
+                }}
+                aria-label={micOn ? 'Mute mic' : 'Unmute mic'}
+                className={`w-5 h-5 rounded-full flex items-center justify-center cursor-pointer ${
+                  micOn ? 'bg-white/20 text-white' : 'bg-rose-600 text-white'
+                }`}
+              >
+                {micOn ? <Mic className="w-2.5 h-2.5" /> : <MicOff className="w-2.5 h-2.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  expandCall();
+                }}
+                aria-label="Expand call"
+                className="w-5 h-5 rounded-full bg-emerald-500/90 text-zinc-950 flex items-center justify-center cursor-pointer"
+              >
+                <Maximize2 className="w-2.5 h-2.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1896,6 +2606,22 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
+                  {callState.status === 'active' &&
+                    (callState.mode === 'video' || showRemoteVideo || showLocalVideo || activeScreenStream) && (
+                      <button
+                        type="button"
+                        onClick={() => void openFloatingPip()}
+                        aria-label={pipWindowOpen ? 'Close floating PiP window' : 'Pop out floating dual-video window'}
+                        title="Floating movable Picture-in-Picture (works when app is minimized)"
+                        className={`w-8 h-8 rounded-full backdrop-blur-md border text-xs font-semibold flex items-center justify-center cursor-pointer ${
+                          pipWindowOpen
+                            ? 'bg-emerald-500 border-emerald-300 text-zinc-950'
+                            : 'bg-black/45 hover:bg-black/65 border-white/15 text-white'
+                        }`}
+                      >
+                        <PictureInPicture2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={() => setChatOpen((v) => !v)}
@@ -1917,7 +2643,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                   <button
                     type="button"
                     onClick={minimizeCall}
-                    aria-label="Minimize call to notification bar"
+                    aria-label="Minimize call to floating dual-video window"
                     className="w-8 h-8 sm:w-auto sm:px-2.5 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md border border-white/15 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
                   >
                     <Minimize2 className="w-3.5 h-3.5" />
