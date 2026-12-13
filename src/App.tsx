@@ -46,9 +46,12 @@ import {
   OperationType,
 } from './lib/firebase';
 import {
+  cancelAppExit,
   consumeProgrammaticBack,
   ensureAppBackTrap,
+  exitAppHistory,
   initAppBackGuard,
+  isExitingApp,
   pushOverlayHistory,
 } from './lib/callHistory';
 import {
@@ -100,6 +103,8 @@ function MainApp() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [banDoc, setBanDoc] = useState<ModerationBanDoc | null>(null);
+  const [exitPromptOpen, setExitPromptOpen] = useState(false);
+  const [appExited, setAppExited] = useState(false);
 
   const [firestoreProfiles, setFirestoreProfiles] = useState<PublicProfile[]>([]);
   const [extraPeerProfiles, setExtraPeerProfiles] = useState<Record<string, PublicProfile>>({});
@@ -617,6 +622,7 @@ function MainApp() {
     matchBanner,
     activeTab,
     selectedConversationId,
+    exitPromptOpen,
   });
   backStateRef.current = {
     directCall,
@@ -633,6 +639,7 @@ function MainApp() {
     matchBanner,
     activeTab,
     selectedConversationId,
+    exitPromptOpen,
   };
 
   // App-wide back-gesture guard: keeps users inside the app on browser Back / edge swipe
@@ -641,6 +648,7 @@ function MainApp() {
     let lastHandledAt = 0;
 
     const refreshTrapOnGesture = () => {
+      if (isExitingApp()) return;
       ensureAppBackTrap();
     };
 
@@ -651,13 +659,19 @@ function MainApp() {
       }
       lastHandledAt = now;
 
+      if (isExitingApp()) {
+        return;
+      }
+
       if (consumeProgrammaticBack()) {
         ensureAppBackTrap();
         return;
       }
 
       const st = backStateRef.current;
-      if (st.directCall && !st.callMinimized) {
+      if (st.exitPromptOpen) {
+        setExitPromptOpen(false);
+      } else if (st.directCall && !st.callMinimized) {
         setCallMinimized(true);
       } else if (st.activeRoom && !st.liveMinimized) {
         setLiveMinimized(true);
@@ -681,6 +695,8 @@ function MainApp() {
         setSelectedConversationId(null);
       } else if (st.activeTab !== 'swipe') {
         setActiveTab('swipe');
+      } else {
+        setExitPromptOpen(true);
       }
 
       ensureAppBackTrap(true);
@@ -1740,6 +1756,77 @@ function MainApp() {
     });
   };
 
+  const exitConfirmModal = exitPromptOpen ? (
+    <div
+      className="fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={() => setExitPromptOpen(false)}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="exit-app-dialog-title"
+        onClick={(e) => e.stopPropagation()}
+        className="max-w-xs w-full bg-[#13151C] border border-white/10 rounded-3xl p-6 text-center space-y-5 shadow-2xl"
+      >
+        <div className="space-y-1.5">
+          <h3 id="exit-app-dialog-title" className="font-display text-xl font-bold text-white">
+            Exit Knect?
+          </h3>
+          <p className="text-sm text-zinc-400">
+            Are you sure you want to leave the application?
+          </p>
+        </div>
+        <div className="flex gap-3">
+          <button
+            type="button"
+            onClick={() => setExitPromptOpen(false)}
+            className="flex-1 min-h-[44px] rounded-full bg-[#1D202A] hover:bg-[#272B38] text-zinc-100 font-semibold text-sm cursor-pointer"
+          >
+            No
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setExitPromptOpen(false);
+              exitAppHistory(() => setAppExited(true));
+            }}
+            className="flex-1 min-h-[44px] rounded-full bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm cursor-pointer"
+          >
+            Yes
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  if (appExited) {
+    return (
+      <div className="min-h-screen bg-[#0B0C10] text-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-sm w-full bg-[#13151C] border border-white/10 rounded-3xl p-7 text-center space-y-5 shadow-2xl">
+          <div className="space-y-2">
+            <span className="font-display text-2xl font-extrabold italic text-white block">
+              knect
+            </span>
+            <h1 className="font-display text-xl font-bold text-white">You left the app</h1>
+            <p className="text-sm text-zinc-400">
+              You can close this tab or press Back once more to finish exiting.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setAppExited(false);
+              cancelAppExit();
+            }}
+            className="w-full min-h-[44px] rounded-full bg-white text-zinc-950 font-semibold text-sm hover:bg-zinc-200 cursor-pointer"
+          >
+            Continue Using Knect
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#0B0C10] text-zinc-200 flex items-center justify-center">
@@ -1749,20 +1836,24 @@ function MainApp() {
           </span>
           <span className="text-xs text-zinc-400">Connecting...</span>
         </div>
+        {exitConfirmModal}
       </div>
     );
   }
 
   if (!firebaseUser || needsOnboarding || !profile) {
     return (
-      <AuthGate
-        firebaseUser={firebaseUser}
-        needsOnboarding={needsOnboarding}
-        onProfileCreated={(created) => {
-          setProfile(created);
-          setNeedsOnboarding(false);
-        }}
-      />
+      <>
+        <AuthGate
+          firebaseUser={firebaseUser}
+          needsOnboarding={needsOnboarding}
+          onProfileCreated={(created) => {
+            setProfile(created);
+            setNeedsOnboarding(false);
+          }}
+        />
+        {exitConfirmModal}
+      </>
     );
   }
 
@@ -2462,6 +2553,7 @@ function MainApp() {
       )}
 
       <OfflineIndicator />
+      {exitConfirmModal}
     </div>
   );
 }

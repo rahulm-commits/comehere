@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUp,
@@ -638,6 +638,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [stickerSheetMsg, setStickerSheetMsg] = useState<MessageRecord | null>(null);
 
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const loadedConvoIdRef = useRef<string | null>(null);
+  const initialScrollConvoIdRef = useRef<string | null>(null);
+  const prevVisibleCountRef = useRef<number>(0);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const initialPinUntilRef = useRef<number>(0);
   const textInputRef = useRef<HTMLInputElement | null>(null);
   const seenStickerSoundIdsRef = useRef<Set<string>>(new Set());
   const stickerSoundHydratedConvoRef = useRef<string | null>(null);
@@ -731,14 +736,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   useEffect(() => {
+    loadedConvoIdRef.current = null;
+    initialScrollConvoIdRef.current = null;
+    prevVisibleCountRef.current = 0;
+    prevLastMsgIdRef.current = null;
+    initialPinUntilRef.current = 0;
+    setMessages([]);
+
     if (!selectedConvo) {
-      setMessages([]);
       return;
     }
 
-    const msgPath = `conversations/${selectedConvo.id}/messages`;
+    const activeConvoId = selectedConvo.id;
+    const msgPath = `conversations/${activeConvoId}/messages`;
     const q = query(
-      collection(db, 'conversations', selectedConvo.id, 'messages'),
+      collection(db, 'conversations', activeConvoId, 'messages'),
       where('participants', 'array-contains', currentUser.uid)
     );
 
@@ -755,13 +767,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             const bSec = (b.createdAt as { seconds?: number } | null)?.seconds ?? Number.MAX_SAFE_INTEGER;
             return aSec - bSec;
           });
+        loadedConvoIdRef.current = activeConvoId;
         setMessages(list);
-        setTimeout(() => {
-          const el = messagesScrollRef.current;
-          if (el) {
-            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-          }
-        }, 60);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, msgPath)
     );
@@ -1084,6 +1091,40 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
     return true;
   });
+
+  useLayoutEffect(() => {
+    if (!selectedConvo?.id || loadedConvoIdRef.current !== selectedConvo.id) return;
+    const el = messagesScrollRef.current;
+    if (!el) return;
+
+    const lastMsg =
+      visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null;
+    const lastId = lastMsg?.id ?? null;
+
+    if (initialScrollConvoIdRef.current !== selectedConvo.id) {
+      initialScrollConvoIdRef.current = selectedConvo.id;
+      prevVisibleCountRef.current = visibleMessages.length;
+      prevLastMsgIdRef.current = lastId;
+      initialPinUntilRef.current = Date.now() + 450;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+
+    const appended =
+      visibleMessages.length > prevVisibleCountRef.current ||
+      (lastId !== null && lastId !== prevLastMsgIdRef.current);
+
+    prevVisibleCountRef.current = visibleMessages.length;
+    prevLastMsgIdRef.current = lastId;
+
+    if (appended) {
+      const isMine = lastMsg?.senderId === currentUser.uid;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (isMine || distanceFromBottom < 180) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
+    }
+  }, [selectedConvo?.id, visibleMessages, currentUser.uid]);
 
   const sendMessage = async (payloadText: string, mediaUrl = '', customLastMessage?: string) => {
     if (!selectedConvo) return;
@@ -2699,6 +2740,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                           src={msg.mediaUrl}
                                           alt="Shared media"
                                           referrerPolicy="no-referrer"
+                                          onLoad={() => {
+                                            const el = messagesScrollRef.current;
+                                            if (!el) return;
+                                            const nearBottom =
+                                              el.scrollHeight - el.scrollTop - el.clientHeight < 180;
+                                            if (
+                                              Date.now() < initialPinUntilRef.current ||
+                                              nearBottom
+                                            ) {
+                                              el.scrollTop = el.scrollHeight;
+                                            }
+                                          }}
                                           className="rounded-xl max-h-64 object-cover"
                                         />
                                         {isImageOnly && (
