@@ -3047,6 +3047,13 @@ async function startServer() {
             mode: call.mode,
           });
         }
+        if (call.chat.length > 0) {
+          sendJson(ws, {
+            type: 'call:chat-sync',
+            callId: call.callId,
+            messages: call.chat,
+          });
+        }
         return;
       }
 

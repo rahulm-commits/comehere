@@ -401,6 +401,22 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
               return { callId: cid, messages: [...base.slice(-119), msg] };
             });
           }
+        } else if (type === 'call:chat-sync') {
+          const cid = String(data.callId || '');
+          const list = Array.isArray(data.messages) ? (data.messages as RoomChatMessage[]) : [];
+          if (cid) {
+            setCallChatState((prev) => {
+              const base = prev.callId === cid ? prev.messages : [];
+              const merged = [...base];
+              for (const m of list) {
+                if (m && m.id && !merged.some((x) => x.id === m.id)) {
+                  merged.push(m);
+                }
+              }
+              merged.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+              return { callId: cid, messages: merged.slice(-120) };
+            });
+          }
         } else if (type === 'call:error') {
           setCallError(String(data.error || 'Could not send call message'));
         } else if (type === 'moderation:banned') {

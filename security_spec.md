@@ -11,6 +11,7 @@
 8. **Size & Schema Bounds**: Every string and array is bounded with explicit `.size()` checks and strict `hasAll` + `hasOnly` key allowlists.
 9. **Admin RBAC & Audit Integrity**: Only verified admins (`email_verified == true` and allowlisted email or `/admins/{uid}` membership) may list all conversations/messages/reactions/reports, manage `/admins` or `/moderationBans`, or append to immutable `/moderationLogs`. Non-admins cannot self-escalate, unban themselves, or resolve reports.
 10. **Custom Sticker Ownership**: `/userStickers/{stickerId}` documents are strictly owned (`ownerUid == request.auth.uid`), bounded (`imageUrl <= 220000`, `audioUrl <= 220000`, `tags.size() <= 8`), and isolated from non-owners (`list`/`get` restricted to owner or verified admin).
+11. **Consent-Based Read-Only Message Access**: `/messageAccessGrants/{ownerUid}__{viewerUid}` allows `viewerUid` to ask (`status: 'pending'`) or `ownerUid` to directly grant/approve/decline/revoke (`status: 'granted' | 'declined' | 'revoked'`). Only `ownerUid` may set `status: 'granted'` (atomically synced with `/messageAccessViewerIndex/{viewerUid}`). Granted viewers gain read-only (`get`/`list`) access to `ownerUid`'s conversations and messages while remaining strictly blocked from creating, replying, reacting, editing, deleting, or updating read/delivery state. Revocation immediately ends read access.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. **PII Cross-Read**: User B reads `/usersPrivate/userA` or `/carromVault/userA`.
@@ -25,4 +26,6 @@
 10. **Non-Participant Message / Match Injection**: User C creates a message inside `/conversations/userA_userB/messages/m1` or creates a `/carromMatches/m1` without their own UID in `participantUids`.
 11. **Self-Report or Impersonated Report**: User A creates `/carromReports/rep1` or `/moderationReports/rep1` with `reporterUid: "userB"` or `status: "resolved"`.
 12. **Privilege Escalation / Unverified Email Spoof**: Non-admin User A (or unverified admin email token with `email_verified: false`) attempts to create `/admins/userA`, lift `/moderationBans/userA`, list `/conversations`, or append to `/moderationLogs`.
-
+13. **Self-Granted Message Access**: Viewer A creates `/messageAccessGrants/userB__userA` with `status: 'granted'` or updates a `'pending'`/`'revoked'` grant to `'granted'`.
+14. **Read-Only Viewer Write Escalation**: Viewer A (with active `'granted'` access to User B's messages) attempts to send a message, add a reaction, or stamp `seenAt` inside `/conversations/userB_userC/messages`.
+15. **Post-Revocation Stale Index Read**: Owner B revokes `/messageAccessGrants/userB__userA` without atomically removing `userB` from `/messageAccessViewerIndex/userA` (blocked by `getAfter` invariant).

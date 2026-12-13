@@ -127,7 +127,8 @@
         "callEvent": { "type": "string", "maxLength": 160 },
         "isSticker": { "type": "boolean" },
         "stickerName": { "type": "string", "maxLength": 60 },
-        "stickerAudioUrl": { "type": "string", "maxLength": 220000 }
+        "stickerAudioUrl": { "type": "string", "maxLength": 220000 },
+        "reactions": { "type": "object", "description": "Map of participant UID to reaction emoji" }
       },
       "required": ["conversationId", "participants", "senderId", "text", "mediaUrl", "createdAt"]
     },
@@ -302,6 +303,33 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "name", "packName", "imageUrl", "audioUrl", "isFavorite", "createdAt", "updatedAt"]
+    },
+    "MessageAccessGrant": {
+      "title": "MessageAccessGrant",
+      "description": "Consent-based read-only permission allowing a trusted partner or close contact to view messages in an owner's account without replying or modifying anything.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["pending", "granted", "declined", "revoked"] },
+        "note": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "viewerUid", "status", "createdAt", "updatedAt"]
+    },
+    "MessageAccessViewerIndex": {
+      "title": "MessageAccessViewerIndex",
+      "description": "Atomically synchronized index of account owners who have currently granted read-only message access to a viewer.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUids": { "type": "array", "description": "Up to 20 owner UIDs currently granting read-only access" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "ownerUids", "updatedAt"]
     }
   },
   "firestore": {
@@ -368,6 +396,14 @@
     "/userStickers/{stickerId}": {
       "schema": { "$ref": "#/entities/UserSticker" },
       "description": "Custom, imported, and favorited user stickers synced across devices."
+    },
+    "/messageAccessGrants/{grantId}": {
+      "schema": { "$ref": "#/entities/MessageAccessGrant" },
+      "description": "Requests, active read-only grants, declines, and revocations for viewing another user's messages."
+    },
+    "/messageAccessViewerIndex/{viewerUid}": {
+      "schema": { "$ref": "#/entities/MessageAccessViewerIndex" },
+      "description": "Atomically maintained index of owners currently granting read-only conversation access to viewerUid."
     }
   }
 }

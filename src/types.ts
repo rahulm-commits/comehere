@@ -104,6 +104,21 @@ export interface MessageRecord {
   isSticker?: boolean;
   stickerName?: string;
   stickerAudioUrl?: string;
+  reactions?: Record<string, string>;
+}
+
+export type MessageAccessStatus = 'pending' | 'granted' | 'declined' | 'revoked';
+
+export interface MessageAccessGrantRecord {
+  id: string;
+  ownerUid: string;
+  viewerUid: string;
+  status: MessageAccessStatus;
+  note?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  grantedAt?: unknown;
+  revokedAt?: unknown;
 }
 
 export interface StickerRecord {

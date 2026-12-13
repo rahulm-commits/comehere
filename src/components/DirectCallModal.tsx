@@ -50,6 +50,7 @@ import {
   StageShareModal,
   StageShareResult,
 } from './StageShareModal';
+import { renderTextWithLinks } from '../lib/linkify';
 
 interface DirectCallModalProps {
   currentUser: PublicProfile;
@@ -2749,7 +2750,12 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                             <span className="font-bold text-violet-200 mr-1.5">
                               {isMine ? 'You' : m.displayName}:
                             </span>
-                            <span className="text-white font-medium break-words">{m.text}</span>
+                            <span className="text-white font-medium break-words">
+                              {renderTextWithLinks(
+                                m.text,
+                                'underline underline-offset-2 text-sky-300 hover:text-sky-100 break-all'
+                              )}
+                            </span>
                           </div>
                         );
                       })}
@@ -2800,7 +2806,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                       <h3 className="text-sm font-bold text-white truncate">In-Call Chat</h3>
                     </div>
                     <p className="text-[11px] text-zinc-200/80 truncate">
-                      Temporary · disappears when call ends
+                      Temporary · shown in Messages until call ends
                     </p>
                   </div>
                   <button
@@ -2852,7 +2858,12 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                                 {m.displayName}
                               </p>
                             )}
-                            <p className="font-medium">{m.text}</p>
+                            <p className="font-medium whitespace-pre-wrap">
+                              {renderTextWithLinks(
+                                m.text,
+                                'underline underline-offset-2 text-sky-300 hover:text-sky-100 break-all'
+                              )}
+                            </p>
                             <p
                               className={`text-[9px] mt-0.5 text-right ${
                                 isMine ? 'text-white/80' : 'text-zinc-200/85'

@@ -22,6 +22,22 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isSimpleUid(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function hasMessageViewGrant(ownerUid) {
+      return isSimpleUid(ownerUid)
+        && exists(/databases/$(database)/documents/messageAccessGrants/$(ownerUid + '__' + request.auth.uid))
+        && get(/databases/$(database)/documents/messageAccessGrants/$(ownerUid + '__' + request.auth.uid)).data.status == 'granted';
+    }
+
+    function canReadConversationByParticipants(parts) {
+      return parts is list && parts.size() == 2 && (
+        hasMessageViewGrant(parts[0]) || hasMessageViewGrant(parts[1])
+      );
+    }
+
     function isAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email == 'rahul.mathumal211@gmail.com'
@@ -285,9 +301,23 @@ service cloud.firestore {
 
       allow get: if isValidId(conversationId)
         && isSignedIn()
-        && (resource == null || request.auth.uid in resource.data.participants || isAdmin());
-      allow list: if isSignedIn()
-        && (request.auth.uid in resource.data.participants || isAdmin());
+        && (
+          resource == null
+          || request.auth.uid in resource.data.participants
+          || isAdmin()
+          || canReadConversationByParticipants(resource.data.participants)
+        );
+      allow list: if isSignedIn() && (
+        request.auth.uid in resource.data.participants
+        || isAdmin()
+        || (
+          exists(/databases/$(database)/documents/messageAccessViewerIndex/$(request.auth.uid))
+          && get(/databases/$(database)/documents/messageAccessViewerIndex/$(request.auth.uid)).data.ownerUids is list
+          && resource.data.participants.hasAny(
+            get(/databases/$(database)/documents/messageAccessViewerIndex/$(request.auth.uid)).data.ownerUids
+          )
+        )
+      );
       allow create: if isValidId(conversationId)
         && isVerifiedUser()
         && isValidConversation(request.resource.data)
@@ -363,7 +393,7 @@ service cloud.firestore {
               'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
               'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl',
               'hiddenForUids', 'replyPreview', 'isForwarded', 'callEvent',
-              'isSticker', 'stickerName', 'stickerAudioUrl'
+              'isSticker', 'stickerName', 'stickerAudioUrl', 'reactions'
             ])
             && data.conversationId == conversationId
             && data.participants is list && data.participants.size() == 2
@@ -394,15 +424,34 @@ service cloud.firestore {
             && (!data.keys().hasAny(['callEvent']) || (data.callEvent is string && data.callEvent.size() <= 160))
             && (!data.keys().hasAny(['isSticker']) || data.isSticker is bool)
             && (!data.keys().hasAny(['stickerName']) || (data.stickerName is string && data.stickerName.size() <= 60))
-            && (!data.keys().hasAny(['stickerAudioUrl']) || (data.stickerAudioUrl is string && data.stickerAudioUrl.size() <= 220000));
+            && (!data.keys().hasAny(['stickerAudioUrl']) || (data.stickerAudioUrl is string && data.stickerAudioUrl.size() <= 220000))
+            && (!data.keys().hasAny(['reactions']) || (
+              data.reactions is map
+              && data.reactions.size() <= 2
+              && data.reactions.keys().hasOnly(data.participants)
+            ));
+        }
+
+        function canViewParentConversation() {
+          return exists(/databases/$(database)/documents/conversations/$(conversationId))
+            && canReadConversationByParticipants(
+              get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants
+            );
         }
 
         allow get: if isValidId(conversationId)
           && isValidId(messageId)
           && isSignedIn()
-          && (request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants || isAdmin());
-        allow list: if isSignedIn()
-          && (request.auth.uid in resource.data.participants || isAdmin());
+          && (
+            request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants
+            || isAdmin()
+            || canViewParentConversation()
+          );
+        allow list: if isSignedIn() && (
+          request.auth.uid in resource.data.participants
+          || isAdmin()
+          || canViewParentConversation()
+        );
         allow create: if isValidId(conversationId)
           && isValidId(messageId)
           && isVerifiedUser()
@@ -411,7 +460,7 @@ service cloud.firestore {
           && request.resource.data.createdAt == request.time
           && !request.resource.data.keys().hasAny([
             'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
-            'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl', 'hiddenForUids'
+            'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl', 'hiddenForUids', 'reactions'
           ])
           && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants;
@@ -464,6 +513,31 @@ service cloud.firestore {
               && request.resource.data.hiddenForUids.size() <= 2
               && request.auth.uid in request.resource.data.hiddenForUids
               && (!resource.data.keys().hasAny(['hiddenForUids']) || resource.data.hiddenForUids.size() == 0 || resource.data.hiddenForUids[0] in request.resource.data.hiddenForUids)
+            ) || (
+              request.auth.uid in resource.data.participants
+              && !isMessageDeleted(resource.data)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions'])
+              && request.resource.data.keys().hasAny(['reactions'])
+              && request.resource.data.reactions is map
+              && request.resource.data.reactions.size() <= 2
+              && request.resource.data.reactions.keys().hasOnly(resource.data.participants)
+              && (
+                (
+                  !resource.data.keys().hasAny(['reactions'])
+                  && request.resource.data.reactions.keys().hasOnly([request.auth.uid])
+                ) || (
+                  resource.data.keys().hasAny(['reactions'])
+                  && request.resource.data.reactions.diff(resource.data.reactions).affectedKeys().hasOnly([request.auth.uid])
+                )
+              )
+              && (
+                !(request.auth.uid in request.resource.data.reactions)
+                || (
+                  request.resource.data.reactions[request.auth.uid] is string
+                  && request.resource.data.reactions[request.auth.uid].size() >= 1
+                  && request.resource.data.reactions[request.auth.uid].size() <= 16
+                )
+              )
             ) || (
               isAdmin()
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -854,6 +928,194 @@ service cloud.firestore {
       allow delete: if isValidId(stickerId)
         && isSignedIn()
         && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 16. Consent-Based Read-Only Message Access Grants
+    match /messageAccessGrants/{grantId} {
+      function isValidMessageAccessGrant(data) {
+        return data.keys().hasAll(['ownerUid', 'viewerUid', 'status', 'createdAt', 'updatedAt'])
+          && data.keys().hasOnly([
+            'ownerUid', 'viewerUid', 'status', 'note',
+            'createdAt', 'updatedAt', 'grantedAt', 'revokedAt'
+          ])
+          && isSimpleUid(data.ownerUid)
+          && isSimpleUid(data.viewerUid)
+          && data.ownerUid != data.viewerUid
+          && grantId == data.ownerUid + '__' + data.viewerUid
+          && data.status is string && data.status in ['pending', 'granted', 'declined', 'revoked']
+          && (!data.keys().hasAny(['note']) || (data.note is string && data.note.size() <= 160))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp
+          && (!data.keys().hasAny(['grantedAt']) || data.grantedAt is timestamp)
+          && (!data.keys().hasAny(['revokedAt']) || data.revokedAt is timestamp);
+      }
+
+      allow get: if isValidId(grantId)
+        && isSignedIn()
+        && (
+          resource == null
+          || request.auth.uid == resource.data.ownerUid
+          || request.auth.uid == resource.data.viewerUid
+          || isAdmin()
+        );
+      allow list: if isSignedIn()
+        && (
+          resource.data.ownerUid == request.auth.uid
+          || resource.data.viewerUid == request.auth.uid
+          || isAdmin()
+        );
+      allow create: if isValidId(grantId)
+        && isVerifiedUser()
+        && isValidMessageAccessGrant(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && !request.resource.data.keys().hasAny(['revokedAt'])
+        && (
+          (
+            request.resource.data.viewerUid == request.auth.uid
+            && request.resource.data.status == 'pending'
+            && !request.resource.data.keys().hasAny(['grantedAt'])
+            && exists(/databases/$(database)/documents/publicProfiles/$(request.resource.data.ownerUid))
+          ) || (
+            request.resource.data.ownerUid == request.auth.uid
+            && request.resource.data.status == 'granted'
+            && request.resource.data.grantedAt == request.time
+            && exists(/databases/$(database)/documents/publicProfiles/$(request.resource.data.viewerUid))
+            && existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(request.resource.data.viewerUid))
+            && request.resource.data.ownerUid in getAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(request.resource.data.viewerUid)).data.ownerUids
+          )
+        );
+      allow update: if isValidId(grantId)
+        && isVerifiedUser()
+        && isValidMessageAccessGrant(request.resource.data)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.viewerUid == resource.data.viewerUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            request.auth.uid == resource.data.viewerUid
+            && resource.data.status in ['declined', 'revoked']
+            && request.resource.data.status == 'pending'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'note', 'updatedAt'])
+          ) || (
+            request.auth.uid == resource.data.viewerUid
+            && resource.data.status in ['pending', 'granted']
+            && request.resource.data.status == 'revoked'
+            && request.resource.data.revokedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt'])
+            && (
+              resource.data.status != 'granted'
+              || !existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid))
+              || !(resource.data.ownerUid in getAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid)).data.ownerUids)
+            )
+          ) || (
+            request.auth.uid == resource.data.ownerUid
+            && resource.data.status in ['pending', 'declined', 'revoked']
+            && request.resource.data.status == 'granted'
+            && request.resource.data.grantedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'grantedAt', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid))
+            && resource.data.ownerUid in getAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid)).data.ownerUids
+          ) || (
+            request.auth.uid == resource.data.ownerUid
+            && resource.data.status == 'pending'
+            && request.resource.data.status == 'declined'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) || (
+            request.auth.uid == resource.data.ownerUid
+            && resource.data.status == 'granted'
+            && request.resource.data.status == 'revoked'
+            && request.resource.data.revokedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt'])
+            && (
+              !existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid))
+              || !(resource.data.ownerUid in getAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid)).data.ownerUids)
+            )
+          )
+        );
+      allow delete: if isValidId(grantId) && isAdmin();
+    }
+
+    // 17. Read-Only Message Access Viewer Index (Atomically synced with messageAccessGrants)
+    match /messageAccessViewerIndex/{viewerUid} {
+      function isValidViewerIndex(data) {
+        return data.keys().hasAll(['uid', 'ownerUids', 'updatedAt'])
+          && data.keys().hasOnly(['uid', 'ownerUids', 'updatedAt'])
+          && data.uid == viewerUid
+          && isSimpleUid(viewerUid)
+          && data.ownerUids is list
+          && data.ownerUids.size() <= 20
+          && (data.ownerUids.size() == 0 || isSimpleUid(data.ownerUids[0]))
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(viewerUid) && (isOwner(viewerUid) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(viewerUid)
+        && isVerifiedUser()
+        && isValidViewerIndex(request.resource.data)
+        && request.resource.data.updatedAt == request.time
+        && request.auth.uid != viewerUid
+        && existsAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid))
+        && (
+          (
+            request.resource.data.ownerUids.size() == 1
+            && request.resource.data.ownerUids[0] == request.auth.uid
+            && getAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid)).data.status == 'granted'
+          ) || (
+            request.resource.data.ownerUids.size() == 0
+            && getAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid)).data.status == 'revoked'
+          )
+        );
+      allow update: if isValidId(viewerUid)
+        && isVerifiedUser()
+        && isValidViewerIndex(request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUids', 'updatedAt'])
+        && (
+          isAdmin()
+          || (
+            request.auth.uid != viewerUid
+            && request.auth.uid in request.resource.data.ownerUids
+            && (
+              (
+                !(request.auth.uid in resource.data.ownerUids)
+                && request.resource.data.ownerUids.size() == resource.data.ownerUids.size() + 1
+                && request.resource.data.ownerUids.hasAll(resource.data.ownerUids)
+              ) || (
+                request.auth.uid in resource.data.ownerUids
+                && request.resource.data.ownerUids == resource.data.ownerUids
+              )
+            )
+            && existsAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid))
+            && getAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid)).data.status == 'granted'
+          ) || (
+            request.auth.uid != viewerUid
+            && !(request.auth.uid in request.resource.data.ownerUids)
+            && (
+              (
+                request.auth.uid in resource.data.ownerUids
+                && resource.data.ownerUids.size() == request.resource.data.ownerUids.size() + 1
+                && resource.data.ownerUids.hasAll(request.resource.data.ownerUids)
+              ) || (
+                !(request.auth.uid in resource.data.ownerUids)
+                && request.resource.data.ownerUids == resource.data.ownerUids
+              )
+            )
+            && existsAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid))
+            && getAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid)).data.status == 'revoked'
+          ) || (
+            request.auth.uid == viewerUid
+            && resource.data.ownerUids.size() == request.resource.data.ownerUids.size() + 1
+            && resource.data.ownerUids.hasAll(request.resource.data.ownerUids)
+            && resource.data.ownerUids.removeAll(request.resource.data.ownerUids).size() == 1
+            && existsAfter(/databases/$(database)/documents/messageAccessGrants/$(resource.data.ownerUids.removeAll(request.resource.data.ownerUids)[0] + '__' + viewerUid))
+            && getAfter(/databases/$(database)/documents/messageAccessGrants/$(resource.data.ownerUids.removeAll(request.resource.data.ownerUids)[0] + '__' + viewerUid)).data.status == 'revoked'
+          )
+        );
+      allow delete: if false;
     }
   }
 }

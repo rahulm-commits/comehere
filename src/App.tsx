@@ -2194,6 +2194,24 @@ function MainApp() {
             onStartDirectCall={handleStartDirectCall}
             onOpenConversationWith={handleOpenChatWithFriend}
             onEnsureConversation={ensureConversation}
+            activeCall={
+              directCall
+                ? {
+                    callId: directCall.callId,
+                    peerUid: directCall.peer.uid,
+                    mode: directCall.mode,
+                    status: directCall.status,
+                    messages:
+                      socket.callChatCallId === directCall.callId ? socket.callChat : [],
+                    error: socket.callError,
+                  }
+                : null
+            }
+            onSendActiveCallChat={(msgText) => {
+              if (directCall) {
+                socket.sendCallChat(directCall.callId, msgText);
+              }
+            }}
             onReportConversation={async (targetUid, conversationId, summary, reason) => {
               await submitModerationReport({
                 reporterUid: profile.uid,

@@ -6,6 +6,7 @@ import {
   CheckCheck,
   ChevronLeft,
   ChevronUp,
+  Clock,
   Copy,
   Flag,
   Forward,
@@ -22,8 +23,10 @@ import {
   PhoneMissed,
   PhoneOutgoing,
   Play,
+  Plus,
   Reply,
   Send,
+  SmilePlus,
   Sparkles,
   Star,
   Sticker,
@@ -61,6 +64,7 @@ import {
   MessageRecord,
   PublicProfile,
   ReactionRecord,
+  RoomChatMessage,
   StickerRecord,
 } from '../types';
 import { formatCompactLastSeen, getTimestampMs, resolveLastSeenMs } from '../lib/presence';
@@ -82,6 +86,7 @@ import {
 } from './stickers/StickerDrawer';
 import { StickerSavePayload, StickerStudioModal } from './stickers/StickerStudioModal';
 import { StickerImportModal } from './stickers/StickerImportModal';
+import { renderTextWithLinks } from '../lib/linkify';
 
 const MAX_VOICE_SECONDS = 42;
 const MAX_MEDIA_DATAURL_CHARS = 340000;
@@ -90,6 +95,27 @@ const CANCEL_DRAG_THRESHOLD_PX = -72;
 const LOCK_DRAG_THRESHOLD_PX = -48;
 const MESSAGE_ACTION_WINDOW_MS = 60 * 60 * 1000;
 const SWIPE_REPLY_THRESHOLD_PX = 48;
+const QUICK_MESSAGE_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+const MORE_MESSAGE_REACTIONS = [
+  '🔥',
+  '🎉',
+  '👏',
+  '😍',
+  '🥳',
+  '💯',
+  '🤩',
+  '😭',
+  '🤯',
+  '🤝',
+  '👀',
+  '💀',
+  '🫶',
+  '🙌',
+  '🤗',
+  '✨',
+  '😈',
+  '🫡',
+];
 
 function formatClock(totalSeconds: number): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '0:00';
@@ -430,6 +456,15 @@ interface ChatViewProps {
   onStartDirectCall: (peer: PublicProfile, mode: 'video' | 'audio') => void;
   onOpenConversationWith: (peer: PublicProfile) => Promise<void>;
   onEnsureConversation?: (otherUid: string, initialMsg?: string) => Promise<string | null>;
+  activeCall?: {
+    callId: string;
+    peerUid: string;
+    mode: 'video' | 'audio';
+    status: 'ringing' | 'active';
+    messages: RoomChatMessage[];
+    error?: string | null;
+  } | null;
+  onSendActiveCallChat?: (text: string) => void;
   onReportConversation?: (
     targetUid: string,
     conversationId: string,
@@ -574,10 +609,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onStartDirectCall,
   onOpenConversationWith,
   onEnsureConversation,
+  activeCall,
+  onSendActiveCallChat,
   onReportConversation,
 }) => {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [text, setText] = useState('');
+  const [tempCallSendMode, setTempCallSendMode] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -615,8 +653,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return () => clearInterval(timer);
   }, []);
 
-  // Message Long-press, Edit, Delete, Reply & Forward state
+  // Message Long-press, Edit, Delete, Reply, Reactions & Forward state
   const [actionMessage, setActionMessage] = useState<MessageRecord | null>(null);
+  const [showMoreActionEmojis, setShowMoreActionEmojis] = useState(false);
+  const [reactionInspectorMsg, setReactionInspectorMsg] = useState<MessageRecord | null>(null);
   const [confirmDeleteMessage, setConfirmDeleteMessage] = useState<{
     msg: MessageRecord;
     mode: 'me' | 'everyone';
@@ -627,6 +667,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [forwardingMessage, setForwardingMessage] = useState<MessageRecord | null>(null);
   const [forwardingToUid, setForwardingToUid] = useState<string | null>(null);
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    setShowMoreActionEmojis(false);
+  }, [actionMessage?.id]);
   const [pendingPhoto, setPendingPhoto] = useState<{
     previewUrl: string;
     dataUrl: string | null;
@@ -655,6 +699,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const initialScrollConvoIdRef = useRef<string | null>(null);
   const prevVisibleCountRef = useRef<number>(0);
   const prevLastMsgIdRef = useRef<string | null>(null);
+  const prevTempCallCountRef = useRef<number>(0);
   const initialPinUntilRef = useRef<number>(0);
   const forceScrollBottomUntilRef = useRef<number>(0);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -730,6 +775,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const isPeerInChat = Boolean(
     selectedConvo && peerUid && inChatByConvo?.[selectedConvo.id] === peerUid
   );
+  const isOnCallWithPeer = Boolean(activeCall && peerUid && activeCall.peerUid === peerUid);
+  const activeCallMessages = isOnCallWithPeer && activeCall ? activeCall.messages : [];
+
+  useEffect(() => {
+    if (!isOnCallWithPeer) {
+      setTempCallSendMode(false);
+      prevTempCallCountRef.current = 0;
+    }
+  }, [isOnCallWithPeer, activeCall?.callId]);
 
   const markingReceiptsRef = useRef<Set<string>>(new Set());
   const lastTypingSentAtRef = useRef<number>(0);
@@ -1024,6 +1078,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setThreadMenuOpen(false);
     setReportMenuOpen(false);
     setActionMessage(null);
+    setShowMoreActionEmojis(false);
+    setReactionInspectorMsg(null);
     setEditingMessage(null);
     setReplyingTo(null);
     setForwardingMessage(null);
@@ -1142,6 +1198,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       initialScrollConvoIdRef.current = selectedConvo.id;
       prevVisibleCountRef.current = visibleMessages.length;
       prevLastMsgIdRef.current = lastId;
+      prevTempCallCountRef.current = activeCallMessages.length;
       initialPinUntilRef.current = Date.now() + 450;
       el.scrollTop = el.scrollHeight;
       return;
@@ -1150,12 +1207,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const appended =
       visibleMessages.length > prevVisibleCountRef.current ||
       (lastId !== null && lastId !== prevLastMsgIdRef.current);
+    const tempAppended = activeCallMessages.length > prevTempCallCountRef.current;
 
     prevVisibleCountRef.current = visibleMessages.length;
     prevLastMsgIdRef.current = lastId;
+    prevTempCallCountRef.current = activeCallMessages.length;
 
-    if (appended) {
-      const isMine = lastMsg?.senderId === currentUser.uid;
+    if (appended || tempAppended) {
+      const lastTempMsg =
+        activeCallMessages.length > 0 ? activeCallMessages[activeCallMessages.length - 1] : null;
+      const isMine = tempAppended
+        ? lastTempMsg?.uid === currentUser.uid
+        : lastMsg?.senderId === currentUser.uid;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const forceScroll = Date.now() < forceScrollBottomUntilRef.current;
       if (isMine || forceScroll) {
@@ -1164,7 +1227,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
       }
     }
-  }, [selectedConvo?.id, visibleMessages, currentUser.uid]);
+  }, [selectedConvo?.id, visibleMessages, currentUser.uid, activeCallMessages.length]);
 
   const sendMessage = async (payloadText: string, mediaUrl = '', customLastMessage?: string) => {
     if (!selectedConvo) return;
@@ -1492,6 +1555,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const toggleMessageReaction = async (msg: MessageRecord, emoji: string) => {
+    if (!selectedConvo || msg.deletedForEveryone) return;
+    const cleanEmoji = emoji.trim().slice(0, 16);
+    if (!cleanEmoji) return;
+    const existing = msg.reactions?.[currentUser.uid];
+    const nextValue = existing === cleanEmoji ? deleteField() : cleanEmoji;
+    try {
+      await updateDoc(doc(db, 'conversations', selectedConvo.id, 'messages', msg.id), {
+        [`reactions.${currentUser.uid}`]: nextValue,
+      });
+    } catch (err) {
+      setSendError('Could not update message reaction.');
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `conversations/${selectedConvo.id}/messages/${msg.id}`
+      );
+    }
+  };
+
   const handleDeleteForEveryone = async (msg: MessageRecord) => {
     if (!selectedConvo) return;
     if (msg.senderId !== currentUser.uid || !isWithinOneHourWindow(msg)) {
@@ -1642,7 +1725,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     e: React.PointerEvent<HTMLDivElement>,
     msg: MessageRecord
   ) => {
-    if ((e.target as HTMLElement | null)?.closest('button, audio')) return;
+    if ((e.target as HTMLElement | null)?.closest('a, button, audio')) return;
     clearLongPressTimer();
     swipeGestureRef.current = {
       msg,
@@ -2257,6 +2340,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 const isUnread = Boolean(unreadConversationIds?.has(convo.id));
                 const convoTyping = Boolean(otherUid && typingByConvo?.[convo.id] === otherUid);
                 const convoInChat = Boolean(otherUid && inChatByConvo?.[convo.id] === otherUid);
+                const isOnCallWithThisUser = Boolean(
+                  activeCall && otherUid && activeCall.peerUid === otherUid
+                );
+                const lastTempCallMsg =
+                  isOnCallWithThisUser && activeCall && activeCall.messages.length > 0
+                    ? activeCall.messages[activeCall.messages.length - 1]
+                    : null;
                 const isLastMine = convo.lastSenderId === currentUser.uid;
                 const myConvoClearedMs = convo.clearedAtByUid?.[currentUser.uid]
                   ? getTimestampMs(convo.clearedAtByUid[currentUser.uid])
@@ -2307,6 +2397,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           <span className="text-sm font-bold text-white truncate">
                             {other?.displayName || 'Friend'}
                           </span>
+                          {isOnCallWithThisUser && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-emerald-300 text-[10px] font-bold shrink-0">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                              <span>On call</span>
+                            </span>
+                          )}
                           {convo.lastMessage === 'Connected on Knect' && (
                             <span className="px-2 py-0.5 rounded-full bg-[#F4CE59] text-zinc-950 text-[10px] font-extrabold tracking-wide shrink-0">
                               ADDED YOU
@@ -2318,6 +2414,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       {convoTyping ? (
                         <p className="text-xs text-emerald-400 font-semibold truncate mt-0.5">
                           typing...
+                        </p>
+                      ) : lastTempCallMsg ? (
+                        <p className="text-xs text-violet-300 font-medium truncate mt-0.5 flex items-center gap-1">
+                          <Clock className="w-3 h-3 shrink-0" />
+                          <span className="truncate">
+                            Temp: {lastTempCallMsg.text}
+                          </span>
                         </p>
                       ) : convoInChat ? (
                         <p className="text-xs text-[#25D366] font-semibold truncate mt-0.5">
@@ -2584,6 +2687,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   : isMine;
                 const alignRight = parsedCall ? iWasCaller : isMine;
                 const swipeProgress = Math.min(1, dragX / SWIPE_REPLY_THRESHOLD_PX);
+                const reactionEntries =
+                  !isDeleted && !parsedCall && msg.reactions
+                    ? (Object.entries(msg.reactions) as Array<[string, string]>).filter(
+                        ([uid, emo]) =>
+                          Boolean(uid) && typeof emo === 'string' && emo.trim().length > 0
+                      )
+                    : [];
+                const groupedReactions: Array<{
+                  emoji: string;
+                  count: number;
+                  hasMine: boolean;
+                }> = [];
+                if (reactionEntries.length > 0) {
+                  const byEmoji = new Map<string, { count: number; hasMine: boolean }>();
+                  for (const [uid, emo] of reactionEntries) {
+                    const cur = byEmoji.get(emo) || { count: 0, hasMine: false };
+                    cur.count += 1;
+                    if (uid === currentUser.uid) cur.hasMine = true;
+                    byEmoji.set(emo, cur);
+                  }
+                  for (const [emoji, info] of byEmoji.entries()) {
+                    groupedReactions.push({ emoji, count: info.count, hasMine: info.hasMine });
+                  }
+                }
 
                 return (
                   <div
@@ -2599,7 +2726,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     }}
                     className={`relative flex items-center group touch-pan-y ${
                       alignRight ? 'justify-end' : 'justify-start'
-                    }`}
+                    } ${groupedReactions.length > 0 ? 'mb-2' : ''}`}
                   >
                     {dragX > 4 && (
                       <div
@@ -2619,10 +2746,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           ? { transform: `translateX(${dragX}px)` }
                           : undefined
                       }
-                      className={`flex items-end gap-1.5 max-w-[82%] transition-transform ${
+                      className={`flex items-center gap-1.5 max-w-[82%] transition-transform ${
                         dragX > 0 ? 'duration-0' : 'duration-150'
                       } ${alignRight ? 'flex-row-reverse' : 'flex-row'}`}
                     >
+                      <div className="relative flex flex-col min-w-0">
                       {parsedCall ? (
                         (() => {
                           const isCompleted = parsedCall.outcome === 'completed';
@@ -2924,7 +3052,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
                                   {hasText && (
                                     <div className="text-[13.5px] leading-[1.35] break-words after:content-[''] after:block after:clear-both">
-                                      <span className="whitespace-pre-wrap">{msg.text}</span>
+                                      <span className="whitespace-pre-wrap">
+                                        {renderTextWithLinks(
+                                          msg.text,
+                                          isMine
+                                            ? 'underline underline-offset-2 text-sky-200 hover:text-white break-all'
+                                            : 'underline underline-offset-2 text-sky-400 hover:text-sky-300 break-all'
+                                        )}
+                                      </span>
                                       <span
                                         className={`float-right ml-2.5 mt-[3px] inline-flex items-center gap-1 text-[10px] leading-none whitespace-nowrap select-none ${
                                           isMine ? 'text-white/75' : 'text-zinc-400'
@@ -2951,17 +3086,62 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         })()
                       )}
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setActionMessage(msg);
-                        }}
-                        aria-label="Message options"
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 w-7 h-7 rounded-full bg-[#1C1F2B] text-zinc-300 hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition-opacity"
-                      >
-                        <MoreHorizontal className="w-4 h-4" />
-                      </button>
+                        {groupedReactions.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setReactionInspectorMsg(msg);
+                            }}
+                            aria-label="View message reactions"
+                            className={`-mt-2.5 z-[2] ${
+                              alignRight ? 'self-end mr-2' : 'self-start ml-2'
+                            } inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1C2130] border shadow-md text-[12px] leading-none cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
+                              groupedReactions.some((g) => g.hasMine)
+                                ? 'border-violet-400/60 ring-1 ring-violet-500/25'
+                                : 'border-white/15'
+                            }`}
+                          >
+                            {groupedReactions.map((g) => (
+                              <span key={g.emoji} className="inline-flex items-center gap-0.5">
+                                <span>{g.emoji}</span>
+                                {g.count > 1 && (
+                                  <span className="text-[10px] font-bold text-zinc-200">
+                                    {g.count}
+                                  </span>
+                                )}
+                              </span>
+                            ))}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-1 shrink-0 transition-opacity">
+                        {!isDeleted && !parsedCall && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActionMessage(msg);
+                            }}
+                            aria-label="React to message"
+                            className="w-7 h-7 rounded-full bg-[#1C1F2B] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer"
+                          >
+                            <SmilePlus className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActionMessage(msg);
+                          }}
+                          aria-label="Message options"
+                          className="w-7 h-7 rounded-full bg-[#1C1F2B] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer"
+                        >
+                          <MoreHorizontal className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -2985,6 +3165,103 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       />
                     </span>
                     <span className="text-[11px] font-medium text-emerald-300">typing...</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Live In-Call Temporary Messages (Synced with Call Screen, Auto-Deleted When Call Cuts) */}
+              {isOnCallWithPeer && activeCallMessages.length > 0 && (
+                <div className="pt-3 pb-1 space-y-2">
+                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-violet-500/10 border border-dashed border-violet-400/35">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Clock className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                      <span className="text-[11px] font-semibold text-violet-200 truncate">
+                        In-call temporary messages · Auto-deletes when call ends
+                      </span>
+                    </div>
+                    {onSendActiveCallChat && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTempCallSendMode(true);
+                          setTimeout(() => textInputRef.current?.focus(), 20);
+                        }}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 cursor-pointer transition-colors ${
+                          tempCallSendMode
+                            ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                            : 'bg-violet-600 hover:bg-violet-500 text-white'
+                        }`}
+                      >
+                        {tempCallSendMode ? 'Temp mode ON' : 'Reply temp'}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {activeCallMessages.map((tm) => {
+                      const isMineTemp = tm.uid === currentUser.uid;
+                      const isModTemp = tm.uid === 'moderator';
+                      return (
+                        <div
+                          key={`call_temp_${tm.id}`}
+                          className={`flex ${
+                            isModTemp
+                              ? 'justify-center'
+                              : isMineTemp
+                                ? 'justify-end'
+                                : 'justify-start'
+                          }`}
+                        >
+                          <div
+                            onClick={() => {
+                              if (!isModTemp && onSendActiveCallChat) {
+                                setTempCallSendMode(true);
+                                setTimeout(() => textInputRef.current?.focus(), 20);
+                              }
+                            }}
+                            title="Temporary call message — disappears automatically when call ends"
+                            className={`max-w-[82%] rounded-[18px] px-3 py-1.5 border border-dashed select-text ${
+                              isModTemp
+                                ? 'bg-amber-500/15 border-amber-400/40 text-amber-100 text-center'
+                                : isMineTemp
+                                  ? 'bg-violet-600/25 border-violet-400/50 text-white rounded-br-[5px]'
+                                  : 'bg-[#171C28]/90 border-emerald-400/35 text-zinc-100 rounded-bl-[5px] cursor-pointer hover:border-emerald-300/60'
+                            }`}
+                          >
+                            {!isMineTemp && !isModTemp && (
+                              <p className="text-[10px] font-bold text-emerald-300 mb-0.5">
+                                {tm.displayName}
+                              </p>
+                            )}
+                            <div className="text-[13.5px] leading-[1.35] break-words after:content-[''] after:block after:clear-both">
+                              <span className="whitespace-pre-wrap">
+                                {renderTextWithLinks(
+                                  tm.text,
+                                  isMineTemp
+                                    ? 'underline underline-offset-2 text-sky-200 hover:text-white break-all'
+                                    : 'underline underline-offset-2 text-sky-400 hover:text-sky-300 break-all'
+                                )}
+                              </span>
+                              <span
+                                className={`float-right ml-2.5 mt-[3px] inline-flex items-center gap-1 text-[10px] leading-none whitespace-nowrap select-none ${
+                                  isMineTemp ? 'text-violet-200/85' : 'text-zinc-400'
+                                }`}
+                              >
+                                <Clock className="w-2.5 h-2.5 shrink-0" />
+                                <span>Temp</span>
+                                <span>·</span>
+                                <span className="font-mono-tabular">
+                                  {new Date(tm.createdAt).toLocaleTimeString([], {
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -3124,6 +3401,56 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             {/* Composer */}
             <div className="relative border-t border-white/[0.06] bg-[#12141C] shrink-0">
+              {/* Active Call Temporary Chat Mode Switcher */}
+              {isOnCallWithPeer &&
+                onSendActiveCallChat &&
+                !editingMessage &&
+                !pendingPhoto &&
+                voiceState === 'idle' && (
+                  <div className="px-3 py-1.5 border-b border-white/[0.06] bg-[#151824] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                      <span className="text-[11px] text-zinc-300 truncate">
+                        {tempCallSendMode
+                          ? 'Temp mode · syncs to call screen & clears on hangup'
+                          : 'On call · switch to Temp to reply in call chat'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 p-0.5 rounded-full bg-[#0E1017] border border-white/10 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setTempCallSendMode(false)}
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
+                          !tempCallSendMode
+                            ? 'bg-[#25293A] text-white'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        Saved
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTempCallSendMode(true);
+                          setTimeout(() => textInputRef.current?.focus(), 20);
+                        }}
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          tempCallSendMode
+                            ? 'bg-violet-600 text-white'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        <Clock className="w-3 h-3" />
+                        <span>Temp</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              {isOnCallWithPeer && activeCall?.error && (
+                <p className="px-3.5 py-1 text-[11px] text-rose-300 bg-rose-500/10 border-b border-rose-500/20">
+                  {activeCall.error}
+                </p>
+              )}
               {/* Slide-up Lock pill shown while holding Mic */}
               {voiceState === 'holding' && (
                 <div
@@ -3300,6 +3627,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     e.preventDefault();
                     if (pendingPhoto) {
                       void handleSendPendingPhoto();
+                    } else if (
+                      !editingMessage &&
+                      isOnCallWithPeer &&
+                      tempCallSendMode &&
+                      onSendActiveCallChat
+                    ) {
+                      const clean = text.trim().slice(0, 400);
+                      if (!clean) return;
+                      stopTypingSignal();
+                      forceScrollBottomUntilRef.current = Date.now() + 2000;
+                      onSendActiveCallChat(clean);
+                      setText('');
+                      scrollMessagesToBottom(false);
                     } else {
                       void sendMessage(text);
                     }
@@ -3359,7 +3699,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
                   ) : (
                     <>
-                      {!editingMessage && (
+                      {!editingMessage && !(isOnCallWithPeer && tempCallSendMode) && (
                         <>
                           <button
                             type="button"
@@ -3393,12 +3733,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <input
                         ref={textInputRef}
                         type="text"
-                        maxLength={1000}
+                        maxLength={!editingMessage && isOnCallWithPeer && tempCallSendMode ? 400 : 1000}
                         value={text}
                         onChange={(e) => {
                           const nextVal = e.target.value;
                           setText(nextVal);
-                          if (!selectedConvo || !peerUid || editingMessage) return;
+                          if (
+                            !selectedConvo ||
+                            !peerUid ||
+                            editingMessage ||
+                            (isOnCallWithPeer && tempCallSendMode)
+                          ) {
+                            return;
+                          }
                           if (nextVal.trim().length > 0) {
                             const now = Date.now();
                             if (
@@ -3428,14 +3775,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             ? 'Add a caption (optional)...'
                             : editingMessage
                               ? 'Edit message...'
-                              : 'Message...'
+                              : isOnCallWithPeer && tempCallSendMode
+                                ? 'Temp message (clears when call ends)...'
+                                : 'Message...'
                         }
-                        className="flex-1 min-w-0 min-h-[44px] px-4 rounded-full bg-[#1A1D26] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
+                        className={`flex-1 min-w-0 min-h-[44px] px-4 rounded-full border text-sm text-white placeholder:text-zinc-400 focus:outline-none ${
+                          !pendingPhoto && !editingMessage && isOnCallWithPeer && tempCallSendMode
+                            ? 'bg-violet-950/25 border-violet-400/55 focus:border-violet-400'
+                            : 'bg-[#1A1D26] border-white/10 focus:border-violet-500'
+                        }`}
                       />
                     </>
                   )}
 
-                  {pendingPhoto || editingMessage || (text.trim().length > 0 && voiceState === 'idle') ? (
+                  {pendingPhoto ||
+                  editingMessage ||
+                  (isOnCallWithPeer && tempCallSendMode) ||
+                  (text.trim().length > 0 && voiceState === 'idle') ? (
                     <button
                       type="submit"
                       disabled={
@@ -3451,14 +3807,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           ? 'Send picture'
                           : editingMessage
                             ? 'Save edited message'
-                            : 'Send message'
+                            : isOnCallWithPeer && tempCallSendMode
+                              ? 'Send temporary call message'
+                              : 'Send message'
                       }
-                      className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
+                      className={`min-w-[44px] min-h-[44px] rounded-full text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 transition-colors ${
+                        !pendingPhoto && !editingMessage && isOnCallWithPeer && tempCallSendMode
+                          ? 'bg-emerald-600 hover:bg-emerald-500'
+                          : 'bg-violet-600 hover:bg-violet-500'
+                      }`}
                     >
                       {pendingPhoto?.sending || pendingPhoto?.compressing ? (
                         <Loader2 className="w-5 h-5 animate-spin" />
                       ) : editingMessage ? (
                         <Check className="w-5 h-5" />
+                      ) : !pendingPhoto && isOnCallWithPeer && tempCallSendMode ? (
+                        <Send className="w-4 h-4" />
                       ) : (
                         <ArrowUp className="w-5 h-5" />
                       )}
@@ -3502,6 +3866,74 @@ export const ChatView: React.FC<ChatViewProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-4 space-y-3 shadow-2xl"
           >
+            {!actionMessage.deletedForEveryone && !parseCallEvent(actionMessage.callEvent) && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-full bg-[#1B1F2C] border border-white/10">
+                  {QUICK_MESSAGE_REACTIONS.map((emoji) => {
+                    const isSelected = actionMessage.reactions?.[currentUser.uid] === emoji;
+                    return (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => {
+                          const target = actionMessage;
+                          setActionMessage(null);
+                          void toggleMessageReaction(target, emoji);
+                        }}
+                        aria-label={`React with ${emoji}`}
+                        className={`w-9 h-9 rounded-full text-xl flex items-center justify-center cursor-pointer transition-transform hover:scale-115 active:scale-95 ${
+                          isSelected
+                            ? 'bg-violet-500/30 ring-1 ring-violet-400 scale-105'
+                            : 'hover:bg-white/10'
+                        }`}
+                      >
+                        {emoji}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setShowMoreActionEmojis((prev) => !prev)}
+                    aria-label="More reaction emojis"
+                    className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                      showMoreActionEmojis
+                        ? 'bg-violet-600 text-white'
+                        : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+                    }`}
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {showMoreActionEmojis && (
+                  <div className="grid grid-cols-6 gap-1.5 p-2 rounded-2xl bg-[#1A1E2A] border border-white/[0.08]">
+                    {MORE_MESSAGE_REACTIONS.map((emoji) => {
+                      const isSelected = actionMessage.reactions?.[currentUser.uid] === emoji;
+                      return (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => {
+                            const target = actionMessage;
+                            setActionMessage(null);
+                            void toggleMessageReaction(target, emoji);
+                          }}
+                          aria-label={`React with ${emoji}`}
+                          className={`h-9 rounded-xl text-xl flex items-center justify-center cursor-pointer transition-transform hover:scale-110 active:scale-95 ${
+                            isSelected
+                              ? 'bg-violet-500/30 ring-1 ring-violet-400'
+                              : 'hover:bg-white/10'
+                          }`}
+                        >
+                          {emoji}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="px-3 py-2.5 rounded-2xl bg-[#1B1F2C] border border-white/[0.06]">
               <p className="text-[11px] font-semibold text-zinc-400">
                 {actionMessage.senderId === currentUser.uid
@@ -3624,6 +4056,126 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Reaction Inspector Sheet */}
+      {reactionInspectorMsg &&
+        (() => {
+          const liveMsg =
+            messages.find((m) => m.id === reactionInspectorMsg.id) || reactionInspectorMsg;
+          const entries = (Object.entries(liveMsg.reactions || {}) as Array<[string, string]>).filter(
+            ([uid, emo]) => Boolean(uid) && typeof emo === 'string' && emo.trim().length > 0
+          );
+          return (
+            <div
+              onClick={() => setReactionInspectorMsg(null)}
+              className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-4 space-y-3 shadow-2xl"
+              >
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-white">
+                      Reactions ({entries.length})
+                    </h3>
+                    <p className="text-xs text-zinc-400 truncate max-w-[240px]">
+                      {summarizeMessage(liveMsg)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReactionInspectorMsg(null)}
+                    aria-label="Close reactions"
+                    className="w-8 h-8 rounded-full bg-[#1F2331] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                  {entries.length === 0 ? (
+                    <p className="text-xs text-zinc-400 text-center py-4">
+                      No reactions yet. Pick one below!
+                    </p>
+                  ) : (
+                    entries.map(([uid, emo]) => {
+                      const isMe = uid === currentUser.uid;
+                      const profile = isMe
+                        ? currentUser
+                        : peerProfile || allKnownProfiles.get(uid) || null;
+                      const name = isMe ? 'You' : profile?.displayName || 'Friend';
+                      return (
+                        <button
+                          key={uid}
+                          type="button"
+                          disabled={!isMe}
+                          onClick={() => {
+                            if (!isMe) return;
+                            void toggleMessageReaction(liveMsg, emo);
+                            setReactionInspectorMsg(null);
+                          }}
+                          className={`w-full px-3 py-2 rounded-2xl bg-[#1A1E2A] flex items-center justify-between gap-3 text-left ${
+                            isMe
+                              ? 'hover:bg-[#232838] cursor-pointer'
+                              : 'cursor-default opacity-90'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {profile?.photoUrl ? (
+                              <img
+                                src={profile.photoUrl}
+                                alt={name}
+                                className="w-8 h-8 rounded-full object-cover shrink-0"
+                              />
+                            ) : (
+                              <div className="w-8 h-8 rounded-full bg-violet-600/30 text-violet-200 text-xs font-bold flex items-center justify-center shrink-0">
+                                {name.slice(0, 1).toUpperCase()}
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-white truncate">{name}</p>
+                              {isMe && (
+                                <p className="text-[11px] text-zinc-400">Tap to remove</p>
+                              )}
+                            </div>
+                          </div>
+                          <span className="text-xl leading-none shrink-0">{emo}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {!liveMsg.deletedForEveryone && !parseCallEvent(liveMsg.callEvent) && (
+                  <div className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-full bg-[#1B1F2C] border border-white/10">
+                    {QUICK_MESSAGE_REACTIONS.map((emoji) => {
+                      const isSelected = liveMsg.reactions?.[currentUser.uid] === emoji;
+                      return (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => {
+                            void toggleMessageReaction(liveMsg, emoji);
+                            setReactionInspectorMsg(null);
+                          }}
+                          aria-label={`React with ${emoji}`}
+                          className={`w-9 h-9 rounded-full text-xl flex items-center justify-center cursor-pointer transition-transform hover:scale-115 active:scale-95 ${
+                            isSelected
+                              ? 'bg-violet-500/30 ring-1 ring-violet-400 scale-105'
+                              : 'hover:bg-white/10'
+                          }`}
+                        >
+                          {emoji}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
       {/* Forward Message Picker Modal */}
       {forwardingMessage && (
