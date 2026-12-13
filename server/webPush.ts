@@ -31,6 +31,8 @@ export interface WebPushPayload {
   callerUid?: string;
   mode?: 'video' | 'audio';
   conversationId?: string;
+  toUid?: string;
+  deliveryToken?: string;
   actions?: Array<{ action: string; title: string }>;
 }
 
@@ -103,6 +105,59 @@ function scheduleSave() {
 
 export function getVapidPublicKey(): string {
   return store.vapidPublicKey;
+}
+
+export function signDeliveryToken(
+  senderUid: string,
+  toUid: string,
+  conversationId: string
+): string {
+  const issuedAt = Date.now();
+  const payload = Buffer.from(
+    JSON.stringify({ s: senderUid, r: toUid, c: conversationId, t: issuedAt })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', store.vapidPrivatePem)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyDeliveryToken(
+  token: string
+): { senderUid: string; toUid: string; conversationId: string; issuedAt: number } | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return null;
+  const expected = crypto
+    .createHmac('sha256', store.vapidPrivatePem)
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      s?: string;
+      r?: string;
+      c?: string;
+      t?: number;
+    };
+    if (!decoded.s || !decoded.r || !decoded.c || typeof decoded.t !== 'number') return null;
+    if (Date.now() - decoded.t > 24 * 60 * 60 * 1000) return null;
+    return {
+      senderUid: decoded.s,
+      toUid: decoded.r,
+      conversationId: decoded.c,
+      issuedAt: decoded.t,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function isValidHttpsEndpoint(endpoint: string): boolean {

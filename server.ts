@@ -41,6 +41,8 @@ import {
   removePushSubscription,
   savePushSubscription,
   sendWebPushToUser,
+  signDeliveryToken,
+  verifyDeliveryToken,
 } from './server/webPush.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -153,7 +155,61 @@ interface ActiveDirectCall {
 const clients = new Map<WebSocket, ConnectedClient>();
 const userSockets = new Map<string, Set<WebSocket>>();
 const lastSeenByUid = new Map<string, number>();
+const deliveredWatermarks = new Map<
+  string,
+  { senderUid: string; toUid: string; conversationId: string; deliveredAtMs: number }
+>();
 let lastSeenSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function sanitizeNotificationPreview(raw: string): string {
+  const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Sent a message';
+  const shortened = cleaned
+    .replace(/https?:\/\/[^\s]+/gi, (match) => {
+      try {
+        const parsed = new URL(match);
+        if (parsed.searchParams.has('live')) return 'Live room invite';
+        if (parsed.searchParams.has('game')) return 'Game invite';
+        if (parsed.searchParams.has('call')) return 'Call invite';
+        if (parsed.searchParams.has('chat')) return 'Chat link';
+        const host = parsed.hostname.replace(/^www\./i, '');
+        return host ? `Link (${host})` : 'Shared link';
+      } catch {
+        return 'Shared link';
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (shortened || 'Sent a message').slice(0, 180);
+}
+
+function recordDeliveredWatermark(
+  senderUid: string,
+  toUid: string,
+  conversationId: string,
+  deliveredAtMs = Date.now()
+) {
+  if (!senderUid || !toUid || !conversationId) return;
+  const key = `${conversationId}:${toUid}`;
+  const prev = deliveredWatermarks.get(key);
+  const nextMs = prev ? Math.max(prev.deliveredAtMs, deliveredAtMs) : deliveredAtMs;
+  deliveredWatermarks.set(key, {
+    senderUid,
+    toUid,
+    conversationId,
+    deliveredAtMs: nextMs,
+  });
+  if (deliveredWatermarks.size > 4000) {
+    const firstKey = deliveredWatermarks.keys().next().value;
+    if (firstKey) deliveredWatermarks.delete(firstKey);
+  }
+  sendToUser(senderUid, {
+    type: 'chat:delivered',
+    conversationId,
+    fromUid: toUid,
+    deliveredAtMs: nextMs,
+  });
+}
 
 try {
   if (fs.existsSync(LAST_SEEN_STORE_PATH)) {
@@ -894,10 +950,7 @@ async function startServer() {
     }
     const toUid = String(req.body?.toUid || '').trim();
     const conversationId = String(req.body?.conversationId || '').trim();
-    const previewText = String(req.body?.previewText || 'New message')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 180);
+    const previewText = sanitizeNotificationPreview(String(req.body?.previewText || 'New message'));
     const senderName = String(req.body?.senderName || 'New message')
       .replace(/\s+/g, ' ')
       .trim()
@@ -909,12 +962,18 @@ async function startServer() {
       return;
     }
 
+    const recipientOnline = hasOnlineSocket(toUid);
+    if (recipientOnline) {
+      recordDeliveredWatermark(decoded.uid, toUid, conversationId, Date.now());
+    }
+
     // Only skip push if recipient currently has this exact chat thread visible & focused
-    if (hasOnlineSocket(toUid) && isUserFocusingChat(toUid, conversationId)) {
+    if (recipientOnline && isUserFocusingChat(toUid, conversationId)) {
       res.json({ ok: true, skipped: 'in-chat' });
       return;
     }
 
+    const deliveryToken = signDeliveryToken(decoded.uid, toUid, conversationId);
     void sendWebPushToUser(toUid, {
       kind: 'message',
       title: senderName || 'New message',
@@ -924,10 +983,67 @@ async function startServer() {
       renotify: true,
       requireInteraction: false,
       conversationId,
+      toUid,
+      deliveryToken,
       url: `/?chat=${encodeURIComponent(conversationId)}`,
     });
 
     res.json({ ok: true });
+  });
+
+  app.post('/api/notify/message-delivered', (req, res) => {
+    const deliveryToken = String(req.body?.deliveryToken || '').trim();
+    const verified = verifyDeliveryToken(deliveryToken);
+    if (!verified) {
+      res.status(400).json({ ok: false });
+      return;
+    }
+    const bodyConvoId = String(req.body?.conversationId || '').trim();
+    const bodyToUid = String(req.body?.toUid || '').trim();
+    if (bodyConvoId && bodyConvoId !== verified.conversationId) {
+      res.status(400).json({ ok: false });
+      return;
+    }
+    if (bodyToUid && bodyToUid !== verified.toUid) {
+      res.status(400).json({ ok: false });
+      return;
+    }
+    recordDeliveredWatermark(
+      verified.senderUid,
+      verified.toUid,
+      verified.conversationId,
+      Date.now()
+    );
+    res.json({ ok: true });
+  });
+
+  app.get('/api/calls/:callId', async (req, res) => {
+    const rawAuth = String(req.headers.authorization || '');
+    const token = rawAuth.replace(/^Bearer\s+/i, '').trim();
+    const decoded = await verifyFirebaseUserToken(token);
+    if (!decoded?.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const callId = String(req.params.callId || '').trim();
+    const call = activeCalls.get(callId);
+    if (!call || (call.calleeUid !== decoded.uid && call.callerUid !== decoded.uid)) {
+      res.status(404).json({ error: 'Call not found or already ended.' });
+      return;
+    }
+    res.json({
+      call: {
+        callId: call.callId,
+        callerUid: call.callerUid,
+        callerName: call.callerName,
+        callerPhoto: call.callerPhoto,
+        calleeUid: call.calleeUid,
+        calleeName: call.calleeName,
+        calleePhoto: call.calleePhoto,
+        mode: call.mode,
+        status: call.status,
+      },
+    });
   });
 
   app.post('/api/calls/:callId/decline', (req, res) => {
@@ -1755,6 +1871,16 @@ async function startServer() {
                 mode: call.mode,
               });
             }
+          }
+        }
+        for (const wm of deliveredWatermarks.values()) {
+          if (wm.senderUid === uid) {
+            sendJson(ws, {
+              type: 'chat:delivered',
+              conversationId: wm.conversationId,
+              fromUid: wm.toUid,
+              deliveredAtMs: wm.deliveredAtMs,
+            });
           }
         }
         broadcastAdminOverview();

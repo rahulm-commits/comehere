@@ -1617,7 +1617,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           className={
             minimized
               ? 'hidden'
-              : 'fixed inset-0 z-50 bg-[#08090E] flex flex-col justify-between overflow-hidden'
+              : 'fixed inset-0 z-[90] bg-[#08090E] flex flex-col justify-between overflow-hidden'
           }
         >
           {callState.mode === 'video' && showLocalVideo ? (
@@ -1762,7 +1762,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           className={
             minimized
               ? 'hidden'
-              : 'fixed inset-0 z-50 h-[100dvh] w-screen bg-[#07080D] flex flex-col overflow-hidden'
+              : 'fixed inset-0 z-[90] h-[100dvh] w-screen bg-[#07080D] flex flex-col overflow-hidden'
           }
         >
           <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden relative">

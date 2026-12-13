@@ -7,6 +7,9 @@ let ringKindActive: 'incoming' | 'outgoing' | null = null;
 const activeNodes = new Set<{ stop: () => void; disconnect: () => void }>();
 let unlockListenerAttached = false;
 
+let globalAudioUnlockAttached = false;
+let chimeAudioUri: string | null = null;
+
 function isNotificationSupported(): boolean {
   return typeof window !== 'undefined' && 'Notification' in window;
 }
@@ -27,12 +30,117 @@ function getRingAudioContext(): AudioContext | null {
   return ringCtx;
 }
 
+function getChimeWavDataUri(): string | null {
+  if (chimeAudioUri) return chimeAudioUri;
+  if (typeof window === 'undefined' || typeof btoa === 'undefined') return null;
+  try {
+    const sampleRate = 22050;
+    const durationSec = 0.28;
+    const totalSamples = Math.floor(sampleRate * durationSec);
+    const buffer = new ArrayBuffer(44 + totalSamples * 2);
+    const view = new DataView(buffer);
+    const writeStr = (offset: number, s: string) => {
+      for (let i = 0; i < s.length; i += 1) {
+        view.setUint8(offset + i, s.charCodeAt(i));
+      }
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + totalSamples * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, totalSamples * 2, true);
+
+    for (let i = 0; i < totalSamples; i += 1) {
+      const t = i / sampleRate;
+      let sample = 0;
+      if (t < 0.11) {
+        const env = Math.min(1, t / 0.015) * Math.exp(-16 * t);
+        sample = Math.sin(2 * Math.PI * 880 * t) * env * 0.45;
+      } else {
+        const dt = t - 0.1;
+        const env = Math.min(1, dt / 0.015) * Math.exp(-14 * dt);
+        sample = Math.sin(2 * Math.PI * 1174.66 * dt) * env * 0.5;
+      }
+      const pcm = Math.max(-1, Math.min(1, sample));
+      view.setInt16(44 + i * 2, Math.round(pcm * 32767), true);
+    }
+
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    chimeAudioUri = `data:audio/wav;base64,${btoa(binary)}`;
+    return chimeAudioUri;
+  } catch {
+    return null;
+  }
+}
+
+function playChimeAudioElementFallback(): void {
+  try {
+    const uri = getChimeWavDataUri();
+    if (!uri) return;
+    const audio = new Audio(uri);
+    audio.volume = 0.7;
+    void audio.play().catch(() => {});
+  } catch {
+    // ignore autoplay restriction
+  }
+}
+
 export function unlockCallRingAudio(): void {
   const ctx = getRingAudioContext();
   if (!ctx) return;
   if (ctx.state === 'suspended') {
     void ctx.resume().catch(() => {});
   }
+}
+
+export function ensureNotificationAudioUnlocked(): void {
+  if (typeof window === 'undefined' || globalAudioUnlockAttached) return;
+  globalAudioUnlockAttached = true;
+  const unlock = () => {
+    unlockCallRingAudio();
+    if (ringCtx?.state === 'running') {
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('touchstart', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
+    }
+  };
+  window.addEventListener('pointerdown', unlock, true);
+  window.addEventListener('touchstart', unlock, true);
+  window.addEventListener('keydown', unlock, true);
+}
+
+export function sanitizeNotificationPreview(raw: string): string {
+  const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Sent a message';
+  const shortened = cleaned
+    .replace(/https?:\/\/[^\s]+/gi, (match) => {
+      try {
+        const parsed = new URL(match);
+        if (parsed.searchParams.has('live')) return 'Live room invite';
+        if (parsed.searchParams.has('game')) return 'Game invite';
+        if (parsed.searchParams.has('call')) return 'Call invite';
+        if (parsed.searchParams.has('chat')) return 'Chat link';
+        const host = parsed.hostname.replace(/^www\./i, '');
+        return host ? `Link (${host})` : 'Shared link';
+      } catch {
+        return 'Shared link';
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (shortened || 'Sent a message').slice(0, 180);
 }
 
 function scheduleTone(
@@ -236,14 +344,25 @@ export function syncCallMediaSession(opts: {
 
 export function playMessageNotificationChime(): void {
   const ctx = getRingAudioContext();
-  if (!ctx) return;
+  if (!ctx) {
+    playChimeAudioElementFallback();
+    return;
+  }
   const playNotes = () => {
-    if (ctx.state !== 'running') return;
-    scheduleTone(ctx, 880, 0, 0.09, 0.055, 'sine');
-    scheduleTone(ctx, 1174.66, 0.08, 0.16, 0.06, 'sine');
+    if (ctx.state !== 'running') {
+      playChimeAudioElementFallback();
+      return;
+    }
+    scheduleTone(ctx, 880, 0, 0.1, 0.13, 'sine');
+    scheduleTone(ctx, 1174.66, 0.085, 0.18, 0.14, 'sine');
   };
   if (ctx.state === 'suspended') {
-    void ctx.resume().then(playNotes).catch(() => {});
+    void ctx
+      .resume()
+      .then(playNotes)
+      .catch(() => {
+        playChimeAudioElementFallback();
+      });
   } else {
     playNotes();
   }
@@ -379,7 +498,7 @@ export async function showMessageNotification(opts: {
   if (Notification.permission !== 'granted') return;
 
   const title = opts.senderName || 'New message';
-  const body = (opts.previewText || 'Sent a message').slice(0, 180);
+  const body = sanitizeNotificationPreview(opts.previewText || 'Sent a message');
   const tag = `knect-chat-${opts.conversationId}`;
   const icon = resolveNotificationIcon(opts.senderPhoto);
 
@@ -524,13 +643,46 @@ export async function notifyRecipientMessagePush(opts: {
       body: JSON.stringify({
         toUid: opts.toUid,
         conversationId: opts.conversationId,
-        previewText: opts.previewText,
+        previewText: sanitizeNotificationPreview(opts.previewText),
         senderName: opts.senderName,
         senderPhoto: opts.senderPhoto || '',
       }),
     });
   } catch {
     // Ignore transient push dispatch errors
+  }
+}
+
+export interface ActiveCallLookupResult {
+  callId: string;
+  callerUid: string;
+  callerName: string;
+  callerPhoto: string;
+  calleeUid: string;
+  calleeName: string;
+  calleePhoto: string;
+  mode: 'video' | 'audio';
+  status: 'ringing' | 'active';
+}
+
+export async function fetchActiveCallById(
+  callId: string,
+  getIdToken: () => Promise<string | null>
+): Promise<ActiveCallLookupResult | null> {
+  if (!callId) return null;
+  try {
+    const token = await getIdToken();
+    if (!token) return null;
+    const res = await fetch(`/api/calls/${encodeURIComponent(callId)}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { call?: ActiveCallLookupResult };
+    return data.call || null;
+  } catch {
+    return null;
   }
 }
 

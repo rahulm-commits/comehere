@@ -535,10 +535,15 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                       {current.displayName}{' '}
                       <span className="font-normal text-white/90">{current.age}</span>
                     </h2>
-                    {onlineUids.includes(current.uid) && (
+                    {onlineUids.includes(current.uid) ? (
                       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300">
                         <span className="w-2 h-2 rounded-full bg-emerald-400" />
                         Online
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                        <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                        Offline
                       </span>
                     )}
                   </div>

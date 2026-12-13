@@ -55,6 +55,8 @@ import {
   pushOverlayHistory,
 } from './lib/callHistory';
 import {
+  ensureNotificationAudioUnlocked,
+  fetchActiveCallById,
   playCallEndedTone,
   playMessageNotificationChime,
   registerWebPushSubscription,
@@ -164,9 +166,12 @@ function MainApp() {
   const directRtcHandlerRef = useRef<((sig: RtcSignalMessage) => void) | null>(null);
   const pendingDirectSignalsRef = useRef<RtcSignalMessage[]>([]);
   const joinedUrlRoomRef = useRef(false);
+  const handledNotifUrlRef = useRef(false);
   const deliverySyncInFlightRef = useRef<Set<string>>(new Set());
+  const lastDeliveredSyncTsRef = useRef<Record<string, number>>({});
   const convosHydratedRef = useRef(false);
   const lastNotifiedConvoTsRef = useRef<Record<string, number>>({});
+  const lastPushChimeAtRef = useRef<number>(0);
   const viewFocusRef = useRef({ activeTab, selectedConversationId });
   viewFocusRef.current = { activeTab, selectedConversationId };
   const pendingNotifCallRef = useRef<{
@@ -377,31 +382,61 @@ function MainApp() {
     },
   });
 
-  // Auto-join ?live={roomId}&code={accessCode}, ?game={sessionId}&code={code}, ?chat={id}, or ?call={id}
-  useEffect(() => {
-    if (!profile || !socket.connected || joinedUrlRoomRef.current) return;
-    joinedUrlRoomRef.current = true;
-    const params = new URLSearchParams(window.location.search);
-    const liveId = params.get('live');
-    const gameId = params.get('game');
-    const code = params.get('code') || undefined;
-    const chatId = params.get('chat');
-    const callId = params.get('call');
-    const callAction = params.get('callAction');
-    if (!liveId && !gameId && !chatId && !callId) return;
+  const dismissOverlaysForNotification = useCallback((minimizeCallToo = false) => {
+    setAppExited(false);
+    setExitPromptOpen(false);
+    setSearchOpen(false);
+    setProfileOpen(false);
+    setCoinsOpen(false);
+    setAdminOpen(false);
+    setViewedSearchProfile(null);
+    setSwipeFilterOpen(false);
+    setMatchBanner(null);
+    setLiveMinimized(true);
+    if (minimizeCallToo) {
+      setCallMinimized(true);
+    }
+  }, []);
 
-    if (liveId) {
-      socket.joinRoom(liveId, code);
-    } else if (gameId) {
-      socket.joinStandaloneGame({ sessionId: gameId, code });
-    }
-    if (chatId) {
-      setSelectedConversationId(chatId);
-      setActiveTab('chat');
-    }
-    if (callId) {
-      const action: 'answer' | 'decline' | 'open' =
-        callAction === 'answer' ? 'answer' : callAction === 'decline' ? 'decline' : 'open';
+  const hydrateAndAttendCall = useCallback(
+    (callId: string, action: 'answer' | 'decline' | 'open') => {
+      if (!callId) return;
+      dismissOverlaysForNotification(false);
+
+      if (directCall && directCall.callId === callId) {
+        if (action === 'answer' && directCall.direction === 'incoming' && directCall.status === 'ringing') {
+          clearCallRingTimer();
+          unlockCallRingAudio();
+          if (callMetaRef.current?.callId === directCall.callId) {
+            callMetaRef.current.connectedAt = Date.now();
+          }
+          socket.sendCallEvent('call:accept', directCall.peer.uid, directCall.callId, directCall.mode);
+          setCallMinimized(false);
+          setDirectCall((prev) => (prev && prev.callId === directCall.callId ? { ...prev, status: 'active' } : prev));
+        } else if (action === 'decline' && directCall.status === 'ringing') {
+          clearCallRingTimer();
+          const meta = callMetaRef.current;
+          callMetaRef.current = null;
+          socket.sendCallEvent('call:decline', directCall.peer.uid, directCall.callId);
+          socket.clearCallChat();
+          playCallEndedTone();
+          setCallMinimized(false);
+          setDirectCall(null);
+          void recordCallLogRef.current?.({
+            callId: directCall.callId,
+            peerUid: directCall.peer.uid,
+            callerUid: meta?.callerUid || directCall.peer.uid,
+            mode: directCall.mode,
+            outcome: 'declined',
+            durationSec: 0,
+            isFallback: true,
+          });
+        } else {
+          setCallMinimized(false);
+        }
+        return;
+      }
+
       if (pendingNotifCallRef.current?.timer) {
         clearTimeout(pendingNotifCallRef.current.timer);
       }
@@ -412,19 +447,151 @@ function MainApp() {
           if (pendingNotifCallRef.current?.callId === callId) {
             pendingNotifCallRef.current = null;
             setRoomToast('Call already ended or timed out');
-            setTimeout(() => setRoomToast((cur) => (cur === 'Call already ended or timed out' ? null : cur)), 3500);
+            setTimeout(
+              () =>
+                setRoomToast((cur) =>
+                  cur === 'Call already ended or timed out' ? null : cur
+                ),
+              3500
+            );
           }
-        }, 6500),
+        }, 7000),
       };
+
+      if (socket.connected) {
+        socket.syncCallState(callId);
+      }
+
+      void fetchActiveCallById(callId, getFirebaseIdToken).then((active) => {
+        if (!active || !profile) return;
+        if (pendingNotifCallRef.current?.callId === callId) {
+          if (pendingNotifCallRef.current.timer) {
+            clearTimeout(pendingNotifCallRef.current.timer);
+          }
+          pendingNotifCallRef.current = null;
+        }
+        const isIncoming = active.calleeUid === profile.uid;
+        const otherUid = isIncoming ? active.callerUid : active.calleeUid;
+        const otherName = isIncoming ? active.callerName : active.calleeName;
+        const otherPhoto = isIncoming ? active.callerPhoto : active.calleePhoto;
+        const peer = allKnownRef.current.get(otherUid) || {
+          uid: otherUid,
+          displayName: otherName || 'Friend',
+          username: 'friend',
+          age: 21,
+          location: '',
+          bio: '',
+          socialHandle: '',
+          socialPlatform: 'none',
+          photoUrl: otherPhoto || '',
+          photos: otherPhoto ? [otherPhoto] : [],
+          interests: [],
+          isDiscoverable: true,
+          isBoosted: false,
+        };
+
+        if (action === 'decline' && active.status === 'ringing') {
+          socket.sendCallEvent('call:decline', otherUid, active.callId);
+          playCallEndedTone();
+          setDirectCall(null);
+          return;
+        }
+
+        clearCallRingTimer();
+        const shouldAutoAccept =
+          action === 'answer' && isIncoming && active.status === 'ringing';
+        if (callMetaRef.current?.callId !== active.callId) {
+          callMetaRef.current = {
+            callId: active.callId,
+            peerUid: otherUid,
+            callerUid: active.callerUid,
+            mode: active.mode,
+            startedAt: Date.now(),
+            connectedAt: shouldAutoAccept || active.status === 'active' ? Date.now() : null,
+            ringTimer: null,
+          };
+        } else if (shouldAutoAccept && !callMetaRef.current.connectedAt) {
+          callMetaRef.current.connectedAt = Date.now();
+        }
+        setCallMinimized(false);
+        setDirectCall((prev) => {
+          if (prev && prev.callId === active.callId) {
+            if (shouldAutoAccept && prev.status === 'ringing') {
+              return { ...prev, status: 'active' };
+            }
+            return prev;
+          }
+          return {
+            callId: active.callId,
+            peer,
+            mode: active.mode,
+            direction: isIncoming ? 'incoming' : 'outgoing',
+            status: shouldAutoAccept ? 'active' : active.status,
+          };
+        });
+        if (shouldAutoAccept) {
+          unlockCallRingAudio();
+          socket.sendCallEvent('call:accept', otherUid, active.callId, active.mode);
+        }
+      });
+    },
+    [directCall, dismissOverlaysForNotification, getFirebaseIdToken, profile, socket]
+  );
+
+  // Unlock audio playback on first user interaction anywhere in the app
+  useEffect(() => {
+    ensureNotificationAudioUnlocked();
+  }, []);
+
+  // Immediately handle ?chat= and ?call= notification launch params as soon as profile loads
+  useEffect(() => {
+    if (!profile || handledNotifUrlRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const chatId = params.get('chat');
+    const callId = params.get('call');
+    const callAction = params.get('callAction');
+    if (!chatId && !callId) return;
+    handledNotifUrlRef.current = true;
+
+    if (chatId) {
+      dismissOverlaysForNotification(true);
+      setSelectedConversationId(chatId);
+      setActiveTab('chat');
+    }
+    if (callId) {
+      const action: 'answer' | 'decline' | 'open' =
+        callAction === 'answer' ? 'answer' : callAction === 'decline' ? 'decline' : 'open';
+      hydrateAndAttendCall(callId, action);
+    }
+
+    const url = new URL(window.location.href);
+    url.searchParams.delete('chat');
+    url.searchParams.delete('call');
+    url.searchParams.delete('callAction');
+    window.history.replaceState(window.history.state, '', url.toString());
+    ensureAppBackTrap();
+  }, [profile?.uid, dismissOverlaysForNotification, hydrateAndAttendCall]);
+
+  // Auto-join ?live={roomId}&code={accessCode} or ?game={sessionId}&code={code}
+  useEffect(() => {
+    if (!profile || !socket.connected || joinedUrlRoomRef.current) return;
+    joinedUrlRoomRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const liveId = params.get('live');
+    const gameId = params.get('game');
+    const code = params.get('code') || undefined;
+    if (!liveId && !gameId) return;
+
+    if (liveId) {
+      socket.joinRoom(liveId, code);
+    } else if (gameId) {
+      socket.joinStandaloneGame({ sessionId: gameId, code });
     }
 
     const url = new URL(window.location.href);
     url.searchParams.delete('live');
     url.searchParams.delete('game');
     url.searchParams.delete('code');
-    url.searchParams.delete('chat');
-    url.searchParams.delete('call');
-    url.searchParams.delete('callAction');
     window.history.replaceState(window.history.state, '', url.toString());
     ensureAppBackTrap();
   }, [profile?.uid, socket.connected]);
@@ -491,9 +658,28 @@ function MainApp() {
             action?: string;
           }
         | undefined;
-      if (!payload || payload.type !== 'knect:notif-action') return;
+      if (!payload) return;
+
+      if (payload.type === 'knect:push-received') {
+        if (payload.kind === 'message') {
+          const isViewing =
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'visible' &&
+            document.hasFocus() &&
+            viewFocusRef.current.activeTab === 'chat' &&
+            viewFocusRef.current.selectedConversationId === payload.conversationId;
+          if (!isViewing && Date.now() - lastPushChimeAtRef.current > 900) {
+            lastPushChimeAtRef.current = Date.now();
+            playMessageNotificationChime();
+          }
+        }
+        return;
+      }
+
+      if (payload.type !== 'knect:notif-action') return;
 
       if (payload.kind === 'message' && payload.conversationId) {
+        dismissOverlaysForNotification(true);
         setSelectedConversationId(payload.conversationId);
         setActiveTab('chat');
         return;
@@ -506,53 +692,7 @@ function MainApp() {
             : payload.action === 'decline'
               ? 'decline'
               : 'open';
-
-        if (directCall && directCall.callId === payload.callId) {
-          if (action === 'answer' && directCall.direction === 'incoming' && directCall.status === 'ringing') {
-            clearCallRingTimer();
-            unlockCallRingAudio();
-            if (callMetaRef.current?.callId === directCall.callId) {
-              callMetaRef.current.connectedAt = Date.now();
-            }
-            socket.sendCallEvent('call:accept', directCall.peer.uid, directCall.callId, directCall.mode);
-            setCallMinimized(false);
-            setDirectCall((prev) => (prev && prev.callId === directCall.callId ? { ...prev, status: 'active' } : prev));
-          } else if (action === 'decline' && directCall.status === 'ringing') {
-            clearCallRingTimer();
-            const meta = callMetaRef.current;
-            callMetaRef.current = null;
-            socket.sendCallEvent('call:decline', directCall.peer.uid, directCall.callId);
-            socket.clearCallChat();
-            playCallEndedTone();
-            setCallMinimized(false);
-            setDirectCall(null);
-            void recordCallLogRef.current?.({
-              callId: directCall.callId,
-              peerUid: directCall.peer.uid,
-              callerUid: meta?.callerUid || directCall.peer.uid,
-              mode: directCall.mode,
-              outcome: 'declined',
-              durationSec: 0,
-              isFallback: true,
-            });
-          } else {
-            setCallMinimized(false);
-          }
-          return;
-        }
-
-        if (pendingNotifCallRef.current?.timer) {
-          clearTimeout(pendingNotifCallRef.current.timer);
-        }
-        pendingNotifCallRef.current = {
-          callId: payload.callId,
-          action,
-          timer: setTimeout(() => {
-            if (pendingNotifCallRef.current?.callId === payload.callId) {
-              pendingNotifCallRef.current = null;
-            }
-          }, 6500),
-        };
+        hydrateAndAttendCall(payload.callId, action);
       }
     };
 
@@ -560,7 +700,7 @@ function MainApp() {
     return () => {
       navigator.serviceWorker.removeEventListener('message', onSwMessage);
     };
-  }, [directCall, socket.connected]);
+  }, [dismissOverlaysForNotification, hydrateAndAttendCall]);
 
   useEffect(() => {
     setLiveMinimized(false);
@@ -959,13 +1099,17 @@ function MainApp() {
 
             if (!isActivelyViewingThread) {
               const sender = allKnownRef.current.get(c.lastSenderId);
-              playMessageNotificationChime();
+              if (Date.now() - lastPushChimeAtRef.current > 900) {
+                lastPushChimeAtRef.current = Date.now();
+                playMessageNotificationChime();
+              }
               void showMessageNotification({
                 senderName: sender?.displayName || 'New message',
                 senderPhoto: sender?.photoUrl,
                 previewText: c.lastMessage || 'Sent a message',
                 conversationId: c.id,
                 onOpen: () => {
+                  dismissOverlaysForNotification(true);
                   setSelectedConversationId(c.id);
                   setActiveTab('chat');
                 },
@@ -975,17 +1119,34 @@ function MainApp() {
         }
 
         for (const c of list) {
-          if (!c.lastSenderId || c.lastSenderId === uid || c.lastMessageDeliveredAt) continue;
-          const updatedSec = (c.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
-          const syncKey = `${c.id}_${updatedSec}`;
+          if (!c.lastSenderId || c.lastSenderId === uid) continue;
+          const ts = c.updatedAt as { toMillis?: () => number; seconds?: number } | null | undefined;
+          const updatedMs =
+            typeof ts?.toMillis === 'function'
+              ? ts.toMillis()
+              : typeof ts?.seconds === 'number'
+                ? ts.seconds * 1000
+                : 0;
+          const prevSyncedMs = lastDeliveredSyncTsRef.current[c.id] ?? 0;
+          const needsConvoDeliver = !c.lastMessageDeliveredAt;
+          const needsMsgSweep = updatedMs > prevSyncedMs;
+          if (!needsConvoDeliver && !needsMsgSweep) continue;
+
+          const syncKey = `${c.id}_${updatedMs}_${needsConvoDeliver ? 'c' : 'm'}`;
           if (deliverySyncInFlightRef.current.has(syncKey)) continue;
           deliverySyncInFlightRef.current.add(syncKey);
 
           void (async () => {
             try {
-              await updateDoc(doc(db, 'conversations', c.id), {
-                lastMessageDeliveredAt: serverTimestamp(),
-              });
+              if (needsConvoDeliver) {
+                try {
+                  await updateDoc(doc(db, 'conversations', c.id), {
+                    lastMessageDeliveredAt: serverTimestamp(),
+                  });
+                } catch {
+                  // Ignore concurrent update race on conversation header
+                }
+              }
               const msgSnap = await getDocs(
                 query(
                   collection(db, 'conversations', c.id, 'messages'),
@@ -1002,6 +1163,12 @@ function MainApp() {
                   batch.update(d.ref, { deliveredAt: serverTimestamp() });
                 }
                 await batch.commit();
+              }
+              if (updatedMs > 0) {
+                lastDeliveredSyncTsRef.current[c.id] = Math.max(
+                  lastDeliveredSyncTsRef.current[c.id] ?? 0,
+                  updatedMs
+                );
               }
             } catch {
               deliverySyncInFlightRef.current.delete(syncKey);
@@ -2013,6 +2180,7 @@ function MainApp() {
             lastSeenByUid={socket.lastSeenByUid}
             typingByConvo={socket.typingByConvo}
             inChatByConvo={socket.inChatByConvo}
+            deliveredByConvo={socket.deliveredByConvo}
             pendingReactions={pendingIncomingReactions}
             selectedConversationId={selectedConversationId}
             unreadConversationIds={unreadConversationIds}

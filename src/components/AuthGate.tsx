@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { User, signInWithPopup } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { Camera, Check, Radio, Heart, MessageCircle, Sparkles, ArrowRight } from 'lucide-react';
+import { Camera, Check, Loader2, Radio, Heart, MessageCircle, Sparkles, ArrowRight } from 'lucide-react';
 import {
   auth,
   compressImageFileToDataUrl,
@@ -59,6 +59,17 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   );
   const [interests, setInterests] = useState<string[]>(['Live Debates', 'Music Prod']);
   const [saving, setSaving] = useState(false);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const uploadingPreviewRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (uploadingPreviewRef.current) {
+        URL.revokeObjectURL(uploadingPreviewRef.current);
+        uploadingPreviewRef.current = null;
+      }
+    };
+  }, []);
 
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
@@ -74,12 +85,29 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    const prevUrl = photoUrl;
+    const previewUrl = URL.createObjectURL(file);
+    if (uploadingPreviewRef.current) {
+      URL.revokeObjectURL(uploadingPreviewRef.current);
+    }
+    uploadingPreviewRef.current = previewUrl;
+    setPhotoUrl(previewUrl);
+    setUploadingPhoto(true);
+    setAuthError(null);
     try {
       const compressed = await compressImageFileToDataUrl(file);
       setPhotoUrl(compressed);
     } catch {
+      setPhotoUrl(prevUrl);
       setAuthError('Could not process that image file.');
+    } finally {
+      if (uploadingPreviewRef.current === previewUrl) {
+        uploadingPreviewRef.current = null;
+      }
+      URL.revokeObjectURL(previewUrl);
+      setUploadingPhoto(false);
     }
   };
 
@@ -312,16 +340,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
-              <label className="absolute inset-0 bg-black/45 opacity-0 hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-xs font-medium text-white gap-1">
-                <Camera className="w-5 h-5" />
-                <span>Upload</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handlePhotoUpload}
-                  className="hidden"
-                />
-              </label>
+              {uploadingPhoto ? (
+                <div className="absolute inset-0 bg-black/55 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1 text-xs font-medium text-white">
+                  <Loader2 className="w-5 h-5 animate-spin text-violet-300" />
+                  <span>Uploading</span>
+                </div>
+              ) : (
+                <label className="absolute inset-0 bg-black/45 opacity-0 hover:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-xs font-medium text-white gap-1">
+                  <Camera className="w-5 h-5" />
+                  <span>Upload</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handlePhotoUpload}
+                    className="hidden"
+                  />
+                </label>
+              )}
             </div>
             <div className="flex-1 space-y-2">
               <p className="text-xs font-medium text-zinc-300">

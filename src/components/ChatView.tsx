@@ -10,6 +10,7 @@ import {
   Flag,
   Forward,
   Image as ImageIcon,
+  Loader2,
   Lock,
   Mic,
   MoreHorizontal,
@@ -417,6 +418,7 @@ interface ChatViewProps {
   lastSeenByUid?: Record<string, number>;
   typingByConvo?: Record<string, string>;
   inChatByConvo?: Record<string, string>;
+  deliveredByConvo?: Record<string, number>;
   pendingReactions: ReactionRecord[];
   selectedConversationId: string | null;
   unreadConversationIds?: Set<string>;
@@ -560,6 +562,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   lastSeenByUid,
   typingByConvo,
   inChatByConvo,
+  deliveredByConvo,
   pendingReactions,
   selectedConversationId,
   unreadConversationIds,
@@ -623,6 +626,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [forwardingMessage, setForwardingMessage] = useState<MessageRecord | null>(null);
   const [forwardingToUid, setForwardingToUid] = useState<string | null>(null);
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
+  const [pendingPhoto, setPendingPhoto] = useState<{
+    previewUrl: string;
+    dataUrl: string | null;
+    compressing: boolean;
+    sending: boolean;
+    fileName: string;
+    error: string | null;
+  } | null>(null);
+  const pendingPhotoPreviewUrlRef = useRef<string | null>(null);
 
   // Custom, Imported & Sound Stickers state
   const [stickerDrawerOpen, setStickerDrawerOpen] = useState(false);
@@ -742,6 +754,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     prevLastMsgIdRef.current = null;
     initialPinUntilRef.current = 0;
     setMessages([]);
+
+    if (pendingPhotoPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPhotoPreviewUrlRef.current);
+      pendingPhotoPreviewUrlRef.current = null;
+    }
+    setPendingPhoto(null);
 
     if (!selectedConvo) {
       return;
@@ -893,7 +911,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         }
         if (Object.keys(convoPatch).length > 0) {
           const convoKey = `convo_${selectedConvo.id}_${
-            (selectedConvo.updatedAt as { seconds?: number } | null)?.seconds ?? 0
+            getTimestampMs(selectedConvo.updatedAt) ?? 0
           }_${isVisible ? 's' : 'd'}`;
           if (!markingReceiptsRef.current.has(convoKey)) {
             markingReceiptsRef.current.add(convoKey);
@@ -1673,11 +1691,96 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const clearPendingPhoto = () => {
+    if (pendingPhotoPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPhotoPreviewUrlRef.current);
+      pendingPhotoPreviewUrlRef.current = null;
+    }
+    setPendingPhoto(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pendingPhotoPreviewUrlRef.current) {
+        URL.revokeObjectURL(pendingPhotoPreviewUrlRef.current);
+        pendingPhotoPreviewUrlRef.current = null;
+      }
+    };
+  }, []);
+
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const compressed = await compressImageFileToDataUrl(file);
-    await sendMessage('', compressed, 'Sent a photo');
+
+    if (pendingPhotoPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPhotoPreviewUrlRef.current);
+      pendingPhotoPreviewUrlRef.current = null;
+    }
+
+    const previewUrl = URL.createObjectURL(file);
+    pendingPhotoPreviewUrlRef.current = previewUrl;
+    setEditingMessage(null);
+    setStickerDrawerOpen(false);
+    setSendError(null);
+    setPendingPhoto({
+      previewUrl,
+      dataUrl: null,
+      compressing: true,
+      sending: false,
+      fileName: file.name,
+      error: null,
+    });
+
+    try {
+      const compressed = await compressImageFileToDataUrl(file);
+      if (pendingPhotoPreviewUrlRef.current !== previewUrl) return;
+      if (compressed.length > MAX_MEDIA_DATAURL_CHARS) {
+        setPendingPhoto((prev) =>
+          prev && prev.previewUrl === previewUrl
+            ? {
+                ...prev,
+                compressing: false,
+                error: 'Photo is too large to send. Please choose a smaller image.',
+              }
+            : prev
+        );
+        return;
+      }
+      setPendingPhoto((prev) =>
+        prev && prev.previewUrl === previewUrl
+          ? { ...prev, dataUrl: compressed, compressing: false, error: null }
+          : prev
+      );
+      setTimeout(() => textInputRef.current?.focus(), 20);
+    } catch {
+      if (pendingPhotoPreviewUrlRef.current !== previewUrl) return;
+      setPendingPhoto((prev) =>
+        prev && prev.previewUrl === previewUrl
+          ? {
+              ...prev,
+              compressing: false,
+              error: 'Could not read that image. Please try another file.',
+            }
+          : prev
+      );
+    }
+  };
+
+  const handleSendPendingPhoto = async () => {
+    if (!pendingPhoto || pendingPhoto.compressing || pendingPhoto.sending || !pendingPhoto.dataUrl) {
+      return;
+    }
+    const targetPreviewUrl = pendingPhoto.previewUrl;
+    const mediaToSend = pendingPhoto.dataUrl;
+    const caption = text.trim();
+    setPendingPhoto((prev) =>
+      prev && prev.previewUrl === targetPreviewUrl ? { ...prev, sending: true, error: null } : prev
+    );
+    await sendMessage(caption, mediaToSend, caption || 'Sent a photo');
+    if (pendingPhotoPreviewUrlRef.current === targetPreviewUrl) {
+      clearPendingPhoto();
+    }
   };
 
   const sendAudioBlob = async (blob: Blob) => {
@@ -2055,12 +2158,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     {isFriendOnline ? (
                       <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10]" />
                     ) : (
-                      friendLastSeen && (
-                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/70 backdrop-blur-sm border border-white/10 inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-100 leading-none">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/90" />
-                          <span>{friendLastSeen}</span>
-                        </span>
-                      )
+                      <>
+                        <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-black border-[1.5px] border-emerald-400 ring-2 ring-[#0B0C10]" />
+                        {friendLastSeen && (
+                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/70 backdrop-blur-sm border border-white/10 inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-100 leading-none">
+                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                            <span>{friendLastSeen}</span>
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                   <span className="text-xs font-semibold text-white truncate max-w-full">
@@ -2167,8 +2273,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           className="w-full h-full object-cover"
                         />
                       )}
-                      {isOnline && (
+                      {isOnline ? (
                         <span className="absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10]" />
+                      ) : (
+                        <span className="absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#0B0C10]" />
                       )}
                     </div>
 
@@ -2186,7 +2294,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </div>
                         {!isOnline && otherLastSeen && (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
                             <span>{otherLastSeen}</span>
                           </span>
                         )}
@@ -2207,22 +2315,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         >
                           {isLastMine &&
                             hasMessagesAfterClear &&
-                            (convo.lastMessageSeenAt ? (
-                              <CheckCheck
-                                className="w-3.5 h-3.5 text-[#25D366] shrink-0"
-                                aria-label="Seen"
-                              />
-                            ) : convo.lastMessageDeliveredAt ? (
-                              <CheckCheck
-                                className="w-3.5 h-3.5 text-zinc-400 shrink-0"
-                                aria-label="Delivered"
-                              />
-                            ) : (
-                              <Check
-                                className="w-3.5 h-3.5 text-zinc-400 shrink-0"
-                                aria-label="Sent"
-                              />
-                            ))}
+                            (() => {
+                              const convoUpdatedMs = getTimestampMs(convo.updatedAt);
+                              const wmMs = deliveredByConvo?.[convo.id] ?? 0;
+                              const isConvoDelivered =
+                                Boolean(convo.lastMessageDeliveredAt) ||
+                                (convoUpdatedMs !== null && wmMs >= convoUpdatedMs - 2000);
+                              if (convo.lastMessageSeenAt) {
+                                return (
+                                  <CheckCheck
+                                    className="w-3.5 h-3.5 text-[#25D366] shrink-0"
+                                    aria-label="Seen"
+                                  />
+                                );
+                              }
+                              if (isConvoDelivered) {
+                                return (
+                                  <CheckCheck
+                                    className="w-3.5 h-3.5 text-zinc-400 shrink-0"
+                                    aria-label="Delivered"
+                                  />
+                                );
+                              }
+                              return (
+                                <Check
+                                  className="w-3.5 h-3.5 text-zinc-400 shrink-0"
+                                  aria-label="Sent"
+                                />
+                              );
+                            })()}
                           <span className="truncate">
                             {hasMessagesAfterClear
                               ? `${convo.lastMessage} · ${formatTimestamp(convo.updatedAt)}`
@@ -2281,14 +2402,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   }}
                   className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-2xl py-1 pr-1.5 hover:bg-white/[0.04] transition-colors cursor-pointer"
                 >
-                  <div className="relative w-9 h-9 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
-                    {peerProfile?.photoUrl && (
-                      <img
-                        src={peerProfile.photoUrl}
-                        alt={peerProfile.displayName}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                  <div className="relative w-9 h-9 shrink-0">
+                    <div className="w-9 h-9 rounded-full overflow-hidden bg-[#1D202A]">
+                      {peerProfile?.photoUrl && (
+                        <img
+                          src={peerProfile.photoUrl}
+                          alt={peerProfile.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      )}
+                    </div>
+                    {isPeerOnline ? (
+                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#12141C]" />
+                    ) : (
+                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-black border-[1.5px] border-emerald-400 ring-2 ring-[#12141C]" />
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
@@ -2306,17 +2434,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </p>
                     ) : isPeerOnline ? (
                       <p className="text-[11px] text-emerald-400 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                        <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
                         <span>Online</span>
                       </p>
                     ) : peerLastSeenLabel ? (
                       <p className="text-[11px] text-zinc-300 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85 shrink-0" />
+                        <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400 shrink-0" />
                         <span>{peerLastSeenLabel}</span>
                       </p>
                     ) : (
-                      <p className="text-[11px] text-zinc-500 leading-tight truncate">
-                        Offline
+                      <p className="text-[11px] text-zinc-400 leading-tight inline-flex items-center gap-1 truncate max-w-full">
+                        <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400 shrink-0" />
+                        <span>Offline</span>
                       </p>
                     )}
                   </div>
@@ -2594,22 +2723,37 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                 {formatMessageClock(msg.createdAt)}
                               </span>
                               {isMine &&
-                                (msg.seenAt ? (
-                                  <CheckCheck
-                                    className="w-3.5 h-3.5 text-[#4ADE80] shrink-0"
-                                    aria-label="Seen"
-                                  />
-                                ) : msg.deliveredAt ? (
-                                  <CheckCheck
-                                    className="w-3.5 h-3.5 text-white/80 shrink-0"
-                                    aria-label="Delivered"
-                                  />
-                                ) : (
-                                  <Check
-                                    className="w-3.5 h-3.5 text-white/75 shrink-0"
-                                    aria-label="Sent"
-                                  />
-                                ))}
+                                (() => {
+                                  const msgCreatedMs = getMessageCreatedMs(msg);
+                                  const wmMs = selectedConvo
+                                    ? (deliveredByConvo?.[selectedConvo.id] ?? 0)
+                                    : 0;
+                                  const isMsgDelivered =
+                                    Boolean(msg.deliveredAt) ||
+                                    (msgCreatedMs !== null && wmMs >= msgCreatedMs - 2000);
+                                  if (msg.seenAt) {
+                                    return (
+                                      <CheckCheck
+                                        className="w-3.5 h-3.5 text-[#4ADE80] shrink-0"
+                                        aria-label="Seen"
+                                      />
+                                    );
+                                  }
+                                  if (isMsgDelivered) {
+                                    return (
+                                      <CheckCheck
+                                        className="w-3.5 h-3.5 text-white/80 shrink-0"
+                                        aria-label="Delivered"
+                                      />
+                                    );
+                                  }
+                                  return (
+                                    <Check
+                                      className="w-3.5 h-3.5 text-white/75 shrink-0"
+                                      aria-label="Sent"
+                                    />
+                                  );
+                                })()}
                             </>
                           );
 
@@ -2897,8 +3041,58 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             )}
 
+            {/* Photo Upload Preview Card above Composer */}
+            {pendingPhoto && (
+              <div className="px-3.5 py-3 border-t border-white/[0.08] bg-[#141722] shrink-0 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ImageIcon className="w-4 h-4 text-violet-300 shrink-0" />
+                    <span className="text-xs font-semibold text-white truncate">
+                      {pendingPhoto.sending
+                        ? 'Uploading picture...'
+                        : pendingPhoto.compressing
+                          ? 'Preparing picture preview...'
+                          : 'Picture preview'}
+                    </span>
+                    <span className="text-[11px] text-zinc-400 truncate hidden sm:inline">
+                      {pendingPhoto.fileName}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={pendingPhoto.sending}
+                    onClick={clearPendingPhoto}
+                    aria-label="Cancel photo upload"
+                    className="w-7 h-7 rounded-full bg-[#212536] hover:bg-[#2B3045] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="relative rounded-2xl overflow-hidden bg-black/55 border border-white/10 flex items-center justify-center max-h-56">
+                  <img
+                    src={pendingPhoto.dataUrl || pendingPhoto.previewUrl}
+                    alt="Selected picture preview"
+                    className="max-h-56 w-auto max-w-full object-contain"
+                  />
+                  {(pendingPhoto.compressing || pendingPhoto.sending) && (
+                    <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 text-white">
+                      <Loader2 className="w-6 h-6 animate-spin text-violet-300" />
+                      <span className="text-xs font-semibold">
+                        {pendingPhoto.sending ? 'Uploading...' : 'Preparing preview...'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {pendingPhoto.error && (
+                  <p className="text-xs text-rose-400">{pendingPhoto.error}</p>
+                )}
+              </div>
+            )}
+
             {/* WhatsApp-style Sticker Drawer */}
-            {stickerDrawerOpen && voiceState === 'idle' && !editingMessage && (
+            {stickerDrawerOpen && voiceState === 'idle' && !editingMessage && !pendingPhoto && (
               <StickerDrawer
                 currentUserUid={currentUser.uid}
                 userStickers={userStickers}
@@ -3088,7 +3282,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void sendMessage(text);
+                    if (pendingPhoto) {
+                      void handleSendPendingPhoto();
+                    } else {
+                      void sendMessage(text);
+                    }
                   }}
                   className="p-3 flex items-center gap-2"
                 >
@@ -3209,20 +3407,45 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           }
                         }}
                         onBlur={() => stopTypingSignal()}
-                        placeholder={editingMessage ? 'Edit message...' : 'Message...'}
+                        placeholder={
+                          pendingPhoto
+                            ? 'Add a caption (optional)...'
+                            : editingMessage
+                              ? 'Edit message...'
+                              : 'Message...'
+                        }
                         className="flex-1 min-w-0 min-h-[44px] px-4 rounded-full bg-[#1A1D26] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-violet-500"
                       />
                     </>
                   )}
 
-                  {editingMessage || (text.trim().length > 0 && voiceState === 'idle') ? (
+                  {pendingPhoto || editingMessage || (text.trim().length > 0 && voiceState === 'idle') ? (
                     <button
                       type="submit"
-                      disabled={sending || !text.trim()}
-                      aria-label={editingMessage ? 'Save edited message' : 'Send message'}
+                      disabled={
+                        pendingPhoto
+                          ? pendingPhoto.compressing ||
+                            pendingPhoto.sending ||
+                            Boolean(pendingPhoto.error) ||
+                            !pendingPhoto.dataUrl
+                          : sending || !text.trim()
+                      }
+                      aria-label={
+                        pendingPhoto
+                          ? 'Send picture'
+                          : editingMessage
+                            ? 'Save edited message'
+                            : 'Send message'
+                      }
                       className="min-w-[44px] min-h-[44px] rounded-full bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
                     >
-                      {editingMessage ? <Check className="w-5 h-5" /> : <ArrowUp className="w-5 h-5" />}
+                      {pendingPhoto?.sending || pendingPhoto?.compressing ? (
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                      ) : editingMessage ? (
+                        <Check className="w-5 h-5" />
+                      ) : (
+                        <ArrowUp className="w-5 h-5" />
+                      )}
                     </button>
                   ) : (
                     <button

@@ -87,6 +87,8 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   const typingTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   // Peer actively viewing the chat thread (conversationId -> peerUid)
   const [inChatByConvo, setInChatByConvo] = useState<Record<string, string>>({});
+  // Real-time delivery watermarks per conversationId (ms timestamp)
+  const [deliveredByConvo, setDeliveredByConvo] = useState<Record<string, number>>({});
 
   // Temporary in-call chat state (clears completely when call ends)
   const [callChatState, setCallChatState] = useState<{
@@ -344,6 +346,16 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
               const next = { ...prev };
               delete next[conversationId];
               return next;
+            });
+          }
+        } else if (type === 'chat:delivered') {
+          const conversationId = String(data.conversationId || '');
+          const deliveredAtMs = Number(data.deliveredAtMs || Date.now());
+          if (conversationId && Number.isFinite(deliveredAtMs)) {
+            setDeliveredByConvo((prev) => {
+              const cur = prev[conversationId] || 0;
+              if (deliveredAtMs <= cur) return prev;
+              return { ...prev, [conversationId]: deliveredAtMs };
             });
           }
         } else if (type === 'call:invite') {
@@ -838,6 +850,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     clearCallChat,
     typingByConvo,
     inChatByConvo,
+    deliveredByConvo,
     sendTypingStatus,
     sendChatFocus,
     syncCallState,

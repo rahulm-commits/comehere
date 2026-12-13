@@ -108,17 +108,15 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
             {isOnline ? (
               <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
                 <span>·</span>
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                <span className="w-2 h-2 rounded-full bg-emerald-400" />
                 <span>Online</span>
               </span>
             ) : (
-              lastSeenLabel && (
-                <span className="inline-flex items-center gap-1 text-zinc-200 font-semibold">
-                  <span>·</span>
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
-                  <span>{lastSeenLabel}</span>
-                </span>
-              )
+              <span className="inline-flex items-center gap-1 text-zinc-200 font-semibold">
+                <span>·</span>
+                <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                <span>{lastSeenLabel || 'Offline'}</span>
+              </span>
             )}
           </div>
         </div>
@@ -264,12 +262,10 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                     Online
                   </span>
                 ) : (
-                  lastSeenLabel && (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/55 border border-white/15 text-zinc-100 text-[11px] font-semibold">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
-                      {lastSeenLabel}
-                    </span>
-                  )
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/55 border border-white/15 text-zinc-100 text-[11px] font-semibold">
+                    <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                    {lastSeenLabel || 'Offline'}
+                  </span>
                 )}
                 {profile.isBoosted && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/25 border border-violet-400/40 text-violet-200 text-[11px] font-bold">

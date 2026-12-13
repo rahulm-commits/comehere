@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Loader2,
   LogOut,
   Plus,
   Square,
@@ -66,6 +67,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [photos, setPhotos] = useState<string[]>(
     profile.photos.length > 0 ? profile.photos : [profile.photoUrl]
   );
+  const [uploadingPhotoPreview, setUploadingPhotoPreview] = useState<string | null>(null);
+  const uploadingPhotoPreviewRef = useRef<string | null>(null);
   const [videoUrl, setVideoUrl] = useState(profile.videoUrl || '');
   const [uploadingVideo, setUploadingVideo] = useState(false);
   const [videoNotice, setVideoNotice] = useState<string | null>(null);
@@ -299,14 +302,34 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (uploadingPhotoPreviewRef.current) {
+        URL.revokeObjectURL(uploadingPhotoPreviewRef.current);
+        uploadingPhotoPreviewRef.current = null;
+      }
+    };
+  }, []);
+
   const handleAddPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || photos.length >= 5) return;
+    e.target.value = '';
+    if (!file || photos.length >= 5 || uploadingPhotoPreviewRef.current) return;
+    const previewUrl = URL.createObjectURL(file);
+    uploadingPhotoPreviewRef.current = previewUrl;
+    setUploadingPhotoPreview(previewUrl);
+    setError(null);
     try {
       const compressed = await compressImageFileToDataUrl(file);
       setPhotos((prev) => [...prev, compressed].slice(0, 5));
     } catch {
       setError('Could not process selected photo.');
+    } finally {
+      if (uploadingPhotoPreviewRef.current === previewUrl) {
+        uploadingPhotoPreviewRef.current = null;
+        setUploadingPhotoPreview(null);
+      }
+      URL.revokeObjectURL(previewUrl);
     }
   };
 
@@ -412,7 +435,20 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   )}
                 </div>
               ))}
-              {photos.length < 5 && (
+              {uploadingPhotoPreview && (
+                <div className="relative w-20 h-24 rounded-2xl overflow-hidden bg-[#1D202A] shrink-0 border border-violet-400/50">
+                  <img
+                    src={uploadingPhotoPreview}
+                    alt="Uploading photo preview"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 bg-black/55 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1 text-white">
+                    <Loader2 className="w-4 h-4 animate-spin text-violet-300" />
+                    <span className="text-[10px] font-semibold">Uploading</span>
+                  </div>
+                </div>
+              )}
+              {photos.length < 5 && !uploadingPhotoPreview && (
                 <label className="w-20 h-24 rounded-2xl border border-dashed border-white/20 bg-[#1A1D26] hover:bg-[#222632] flex flex-col items-center justify-center gap-1 text-xs text-zinc-300 shrink-0 cursor-pointer">
                   <Plus className="w-5 h-5" />
                   <span>Add</span>

@@ -1,5 +1,27 @@
 /* Shared Knect background push & notification action handler */
 
+function sanitizePushPreviewText(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return '';
+  return text
+    .replace(/https?:\/\/[^\s]+/gi, (match) => {
+      try {
+        const parsed = new URL(match);
+        if (parsed.searchParams.has('live')) return 'Live room invite';
+        if (parsed.searchParams.has('game')) return 'Game invite';
+        if (parsed.searchParams.has('call')) return 'Call invite';
+        if (parsed.searchParams.has('chat')) return 'Chat link';
+        const host = parsed.hostname.replace(/^www\./i, '');
+        return host ? 'Link (' + host + ')' : 'Shared link';
+      } catch {
+        return 'Shared link';
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
 self.addEventListener('push', (event) => {
   let data = {};
   if (event.data) {
@@ -16,12 +38,13 @@ self.addEventListener('push', (event) => {
 
   const kind = data.kind === 'call' ? 'call' : 'message';
   const title = typeof data.title === 'string' && data.title ? data.title : 'Knect';
-  const body =
+  const rawBody =
     typeof data.body === 'string' && data.body
       ? data.body
       : kind === 'call'
         ? 'Incoming call · Tap to answer'
         : 'New message';
+  const body = sanitizePushPreviewText(rawBody) || (kind === 'call' ? 'Incoming call · Tap to answer' : 'New message');
   const icon = typeof data.icon === 'string' && data.icon ? data.icon : '/pwa-192x192.png';
   const tag =
     typeof data.tag === 'string' && data.tag
@@ -37,9 +60,9 @@ self.addEventListener('push', (event) => {
     icon,
     badge: '/pwa-192x192.png',
     tag,
-    renotify: data.renotify !== false,
+    renotify: true,
     requireInteraction: kind === 'call' ? true : Boolean(data.requireInteraction),
-    vibrate: kind === 'call' ? [400, 180, 400, 180, 400] : [180, 90, 180],
+    vibrate: kind === 'call' ? [450, 180, 450, 180, 450] : [200, 90, 200],
     silent: false,
     data: {
       kind,
@@ -56,6 +79,8 @@ self.addEventListener('push', (event) => {
       callerUid: data.callerUid || '',
       mode: data.mode || 'video',
       conversationId: data.conversationId || '',
+      toUid: data.toUid || '',
+      deliveryToken: data.deliveryToken || '',
     },
     actions: Array.isArray(data.actions)
       ? data.actions
@@ -67,7 +92,43 @@ self.addEventListener('push', (event) => {
         : [],
   };
 
-  event.waitUntil(self.registration.showNotification(title, options));
+  const tasks = [self.registration.showNotification(title, options)];
+
+  if (kind === 'message' && data.deliveryToken && data.conversationId) {
+    tasks.push(
+      fetch('/api/notify/message-delivered', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          toUid: data.toUid || '',
+          conversationId: data.conversationId,
+          deliveryToken: data.deliveryToken,
+        }),
+      }).catch(() => {})
+    );
+  }
+
+  tasks.push(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((clientsList) => {
+        for (const client of clientsList) {
+          try {
+            client.postMessage({
+              type: 'knect:push-received',
+              kind,
+              callId: data.callId || '',
+              conversationId: data.conversationId || '',
+            });
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {})
+  );
+
+  event.waitUntil(Promise.all(tasks));
 });
 
 self.addEventListener('notificationclick', (event) => {
@@ -138,19 +199,23 @@ self.addEventListener('notificationclick', (event) => {
       }
 
       if (targetClient) {
+        let focused = false;
         try {
-          await targetClient.focus();
+          const res = await targetClient.focus();
+          focused = Boolean(res || targetClient);
         } catch {
-          // ignore focus errors
+          focused = false;
         }
-        targetClient.postMessage({
-          type: 'knect:notif-action',
-          kind: data.kind || 'message',
-          callId: data.callId || '',
-          conversationId: data.conversationId || '',
-          action: action || 'open',
-        });
-        return;
+        if (focused) {
+          targetClient.postMessage({
+            type: 'knect:notif-action',
+            kind: data.kind || 'message',
+            callId: data.callId || '',
+            conversationId: data.conversationId || '',
+            action: action || 'open',
+          });
+          return;
+        }
       }
 
       if (self.clients.openWindow) {

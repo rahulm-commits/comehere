@@ -2206,8 +2206,10 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                               className="w-full h-full object-cover"
                             />
                           )}
-                          {u.online && (
+                          {u.online ? (
                             <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#13151C]" />
+                          ) : (
+                            <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-black border-[1.5px] border-emerald-400 ring-2 ring-[#13151C]" />
                           )}
                         </div>
                         <div className="min-w-0">

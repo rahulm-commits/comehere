@@ -242,8 +242,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                      {isOnline && (
+                      {isOnline ? (
                         <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#13151C]" />
+                      ) : (
+                        <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#13151C]" />
                       )}
                     </div>
                     <div className="min-w-0">
@@ -255,16 +257,19 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         <span>·</span>
                         {isOnline ? (
                           <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                            <span className="w-2 h-2 rounded-full bg-emerald-400" />
                             <span>Online</span>
                           </span>
                         ) : lastSeenLabel ? (
                           <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
+                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
                             <span>{lastSeenLabel}</span>
                           </span>
                         ) : (
-                          <span className="text-zinc-500 shrink-0">Offline</span>
+                          <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
+                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                            <span>Offline</span>
+                          </span>
                         )}
                       </div>
                     </div>
@@ -346,8 +351,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
-                        {candidateOnline && (
-                          <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#191C26]" />
+                        {candidateOnline ? (
+                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#191C26]" />
+                        ) : (
+                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#191C26]" />
                         )}
                       </div>
                       <div className="min-w-0">
@@ -361,16 +368,19 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                           </span>
                           {candidateOnline ? (
                             <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              <span className="w-2 h-2 rounded-full bg-emerald-400" />
                               <span>Online</span>
                             </span>
+                          ) : candidateLastSeen ? (
+                            <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
+                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span>{candidateLastSeen}</span>
+                            </span>
                           ) : (
-                            candidateLastSeen && (
-                              <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
-                                <span>{candidateLastSeen}</span>
-                              </span>
-                            )
+                            <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
+                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span>Offline</span>
+                            </span>
                           )}
                         </div>
                       </div>

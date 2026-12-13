@@ -201,8 +201,10 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                             referrerPolicy="no-referrer"
                             className="w-full h-full object-cover"
                           />
-                          {isOnline && (
-                            <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#191C27]" />
+                          {isOnline ? (
+                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#191C27]" />
+                          ) : (
+                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#191C27]" />
                           )}
                         </div>
                         <div className="min-w-0">
@@ -217,12 +219,20 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                               @{p.username}
                               {p.location ? ` · ${p.location}` : ''}
                             </span>
-                            {!isOnline && lastSeenLabel && (
-                              <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
+                            {isOnline ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
                                 <span>·</span>
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
-                                <span>{lastSeenLabel}</span>
+                                <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                                <span>Online</span>
                               </span>
+                            ) : (
+                              lastSeenLabel && (
+                                <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
+                                  <span>·</span>
+                                  <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                                  <span>{lastSeenLabel}</span>
+                                </span>
+                              )
                             )}
                           </div>
                         </div>
@@ -421,8 +431,10 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
-                        {isOnline && (
+                        {isOnline ? (
                           <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#181B24]" />
+                        ) : (
+                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#181B24]" />
                         )}
                       </div>
                       <div className="min-w-0">
@@ -440,17 +452,21 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           {isOnline ? (
                             <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
                               <span>·</span>
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              <span className="w-2 h-2 rounded-full bg-emerald-400" />
                               <span>Online</span>
                             </span>
+                          ) : lastSeenLabel ? (
+                            <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
+                              <span>·</span>
+                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span>{lastSeenLabel}</span>
+                            </span>
                           ) : (
-                            lastSeenLabel && (
-                              <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
-                                <span>·</span>
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/85" />
-                                <span>{lastSeenLabel}</span>
-                              </span>
-                            )
+                            <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
+                              <span>·</span>
+                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span>Offline</span>
+                            </span>
                           )}
                         </div>
                       </div>
