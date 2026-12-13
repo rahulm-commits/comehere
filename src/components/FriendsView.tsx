@@ -110,14 +110,21 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   className="bg-[#13151C] border border-white/[0.06] rounded-2xl p-3 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-13 h-13 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
-                      {requester?.photoUrl && (
-                        <img
-                          src={requester.photoUrl}
-                          alt={requester.displayName}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
+                    <div className="relative w-13 h-13 shrink-0">
+                      <div className="w-13 h-13 rounded-full overflow-hidden bg-[#1D202A]">
+                        {requester?.photoUrl && (
+                          <img
+                            src={requester.photoUrl}
+                            alt={requester.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                      </div>
+                      {requester && onlineUids.includes(requester.uid) ? (
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#13151C] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
+                      ) : (
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#13151C]" />
                       )}
                     </div>
                     <div className="min-w-0">
@@ -235,17 +242,19 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   className="bg-[#13151C] border border-white/[0.07] rounded-2xl p-3.5 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="relative w-12 h-12 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
-                      <img
-                        src={friend.photoUrl}
-                        alt={friend.displayName}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                    <div className="relative w-12 h-12 shrink-0">
+                      <div className="w-12 h-12 rounded-full overflow-hidden bg-[#1D202A]">
+                        <img
+                          src={friend.photoUrl}
+                          alt={friend.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
                       {isOnline ? (
-                        <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#13151C]" />
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#13151C] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                       ) : (
-                        <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#13151C]" />
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#13151C]" />
                       )}
                     </div>
                     <div className="min-w-0">
@@ -261,13 +270,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                             <span>Online</span>
                           </span>
                         ) : lastSeenLabel ? (
-                          <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
-                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                          <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
+                            <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                             <span>{lastSeenLabel}</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
-                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                            <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                             <span>Offline</span>
                           </span>
                         )}
@@ -344,17 +353,19 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                     className="p-3 rounded-2xl bg-[#191C26] flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="relative w-12 h-12 rounded-full overflow-hidden bg-[#242836] shrink-0">
-                        <img
-                          src={candidate.photoUrl}
-                          alt={candidate.displayName}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
+                      <div className="relative w-12 h-12 shrink-0">
+                        <div className="w-12 h-12 rounded-full overflow-hidden bg-[#242836]">
+                          <img
+                            src={candidate.photoUrl}
+                            alt={candidate.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
                         {candidateOnline ? (
-                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#191C26]" />
+                          <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#191C26] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                         ) : (
-                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#191C26]" />
+                          <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#191C26]" />
                         )}
                       </div>
                       <div className="min-w-0">
@@ -372,13 +383,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                               <span>Online</span>
                             </span>
                           ) : candidateLastSeen ? (
-                            <span className="inline-flex items-center gap-1 text-zinc-300 font-medium shrink-0">
-                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                            <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
+                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                               <span>{candidateLastSeen}</span>
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
-                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                               <span>Offline</span>
                             </span>
                           )}

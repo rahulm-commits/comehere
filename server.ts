@@ -1722,7 +1722,7 @@ async function startServer() {
     if (prunedAny) {
       broadcastPresence();
     }
-  }, 10000);
+  }, 6000);
 
   wss.on('connection', (ws) => {
     socketAlive.set(ws, true);

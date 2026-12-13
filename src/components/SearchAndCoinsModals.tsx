@@ -194,17 +194,19 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                         }}
                         className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                       >
-                        <div className="relative w-10 h-10 rounded-full overflow-hidden bg-[#242836] shrink-0">
-                          <img
-                            src={p.photoUrl}
-                            alt={p.displayName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
+                        <div className="relative w-10 h-10 shrink-0">
+                          <div className="w-10 h-10 rounded-full overflow-hidden bg-[#242836]">
+                            <img
+                              src={p.photoUrl}
+                              alt={p.displayName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
                           {isOnline ? (
-                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#191C27]" />
+                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#191C27] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                           ) : (
-                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#191C27]" />
+                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#191C27]" />
                           )}
                         </div>
                         <div className="min-w-0">
@@ -226,13 +228,11 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                                 <span>Online</span>
                               </span>
                             ) : (
-                              lastSeenLabel && (
-                                <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
-                                  <span>·</span>
-                                  <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
-                                  <span>{lastSeenLabel}</span>
-                                </span>
-                              )
+                              <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
+                                <span>·</span>
+                                <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
+                                <span>{lastSeenLabel || 'Offline'}</span>
+                              </span>
                             )}
                           </div>
                         </div>
@@ -424,17 +424,19 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       }}
                       className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
                     >
-                      <div className="relative w-11 h-11 rounded-full overflow-hidden bg-[#232734] shrink-0">
-                        <img
-                          src={p.photoUrl}
-                          alt={p.displayName}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
+                      <div className="relative w-11 h-11 shrink-0">
+                        <div className="w-11 h-11 rounded-full overflow-hidden bg-[#232734]">
+                          <img
+                            src={p.photoUrl}
+                            alt={p.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
                         {isOnline ? (
-                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#181B24]" />
+                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#181B24] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                         ) : (
-                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#181B24]" />
+                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#181B24]" />
                         )}
                       </div>
                       <div className="min-w-0">
@@ -456,15 +458,15 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                               <span>Online</span>
                             </span>
                           ) : lastSeenLabel ? (
-                            <span className="inline-flex items-center gap-1 text-zinc-300 shrink-0">
+                            <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
                               <span>·</span>
-                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                               <span>{lastSeenLabel}</span>
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
                               <span>·</span>
-                              <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                               <span>Offline</span>
                             </span>
                           )}

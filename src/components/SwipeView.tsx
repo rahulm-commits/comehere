@@ -537,12 +537,12 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                     </h2>
                     {onlineUids.includes(current.uid) ? (
                       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                         Online
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                        <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                        <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                         Offline
                       </span>
                     )}

@@ -2156,13 +2156,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                     />
                     {isFriendOnline ? (
-                      <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10]" />
+                      <span className="absolute top-2 right-2 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                     ) : (
                       <>
-                        <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-black border-[1.5px] border-emerald-400 ring-2 ring-[#0B0C10]" />
+                        <span className="absolute top-2 right-2 w-3 h-3 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#0B0C10]" />
                         {friendLastSeen && (
-                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/70 backdrop-blur-sm border border-white/10 inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-100 leading-none">
-                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/75 backdrop-blur-sm border border-white/10 inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-200 leading-none">
+                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-zinc-400" />
                             <span>{friendLastSeen}</span>
                           </span>
                         )}
@@ -2264,19 +2264,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       isSelected ? 'bg-[#1D202C]' : 'hover:bg-[#151720]'
                     }`}
                   >
-                    <div className="relative w-14 h-14 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
-                      {other?.photoUrl && (
-                        <img
-                          src={other.photoUrl}
-                          alt={other.displayName}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      )}
+                    <div className="relative w-14 h-14 shrink-0">
+                      <div className="w-14 h-14 rounded-full overflow-hidden bg-[#1D202A]">
+                        {other?.photoUrl && (
+                          <img
+                            src={other.photoUrl}
+                            alt={other.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                      </div>
                       {isOnline ? (
-                        <span className="absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10]" />
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#0B0C10] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                       ) : (
-                        <span className="absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-black border-2 border-emerald-400 ring-2 ring-[#0B0C10]" />
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#0B0C10]" />
                       )}
                     </div>
 
@@ -2294,7 +2296,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </div>
                         {!isOnline && otherLastSeen && (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 shrink-0">
-                            <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                            <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                             <span>{otherLastSeen}</span>
                           </span>
                         )}
@@ -2414,9 +2416,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       )}
                     </div>
                     {isPeerOnline ? (
-                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#12141C]" />
+                      <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#12141C] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
                     ) : (
-                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-black border-[1.5px] border-emerald-400 ring-2 ring-[#12141C]" />
+                      <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#12141C]" />
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
@@ -2438,13 +2440,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <span>Online</span>
                       </p>
                     ) : peerLastSeenLabel ? (
-                      <p className="text-[11px] text-zinc-300 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
-                        <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400 shrink-0" />
+                      <p className="text-[11px] text-zinc-400 font-medium leading-tight inline-flex items-center gap-1 truncate max-w-full">
+                        <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400 shrink-0" />
                         <span>{peerLastSeenLabel}</span>
                       </p>
                     ) : (
                       <p className="text-[11px] text-zinc-400 leading-tight inline-flex items-center gap-1 truncate max-w-full">
-                        <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400 shrink-0" />
+                        <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400 shrink-0" />
                         <span>Offline</span>
                       </p>
                     )}

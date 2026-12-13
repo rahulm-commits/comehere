@@ -479,14 +479,43 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
       sendByeAndClose();
     };
 
+    const handleOffline = () => {
+      sendByeAndClose();
+      try {
+        wsRef.current?.close();
+      } catch {
+        // ignore
+      }
+      setConnected(false);
+      setOnlineUids([]);
+    };
+
+    const handleOnlineOrShow = () => {
+      if (cancelled) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        connect();
+      }
+    };
+
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnlineOrShow);
+    window.addEventListener('pageshow', handleOnlineOrShow);
     connect();
 
     return () => {
       cancelled = true;
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnlineOrShow);
+      window.removeEventListener('pageshow', handleOnlineOrShow);
       if (pingTimer) clearInterval(pingTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       Object.values(typingTimeoutsRef.current).forEach((t) => clearTimeout(t));

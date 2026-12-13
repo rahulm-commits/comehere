@@ -112,9 +112,9 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                 <span>Online</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 text-zinc-200 font-semibold">
+              <span className="inline-flex items-center gap-1 text-zinc-400 font-semibold">
                 <span>·</span>
-                <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                 <span>{lastSeenLabel || 'Offline'}</span>
               </span>
             )}
@@ -262,8 +262,8 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                     Online
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/55 border border-white/15 text-zinc-100 text-[11px] font-semibold">
-                    <span className="w-2 h-2 rounded-full bg-black border-[1.5px] border-emerald-400" />
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/65 border border-white/15 text-zinc-300 text-[11px] font-semibold">
+                    <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
                     {lastSeenLabel || 'Offline'}
                   </span>
                 )}
