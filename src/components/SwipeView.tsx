@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { PublicProfile, ReactionKind } from '../types';
+import { PresenceBadge } from './PresenceStatus';
 
 interface SwipeViewProps {
   profiles: PublicProfile[];
@@ -535,17 +536,10 @@ export const SwipeView: React.FC<SwipeViewProps> = ({
                       {current.displayName}{' '}
                       <span className="font-normal text-white/90">{current.age}</span>
                     </h2>
-                    {onlineUids.includes(current.uid) ? (
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300">
-                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-                        Online
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                        <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                        Offline
-                      </span>
-                    )}
+                    <PresenceBadge
+                      online={onlineUids.includes(current.uid)}
+                      textSizeClass="text-xs"
+                    />
                   </div>
 
                   {current.location && (

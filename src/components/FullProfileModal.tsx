@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCompactLastSeen, getTimestampMs } from '../lib/presence';
+import { PresenceBadge } from './PresenceStatus';
 import { PublicProfile } from '../types';
 
 interface FullProfileModalProps {
@@ -105,19 +106,8 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
           </p>
           <div className="flex items-center justify-center gap-1.5 text-[11px] text-zinc-400 truncate">
             <span>@{profile.username}</span>
-            {isOnline ? (
-              <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
-                <span>·</span>
-                <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                <span>Online</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-zinc-400 font-semibold">
-                <span>·</span>
-                <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                <span>{lastSeenLabel || 'Offline'}</span>
-              </span>
-            )}
+            <span>·</span>
+            <PresenceBadge online={isOnline} lastSeenLabel={lastSeenLabel} />
           </div>
         </div>
 
@@ -254,17 +244,6 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-black/60 border border-white/20 text-white text-[11px] font-bold">
                     <Film className="w-3 h-3 text-violet-300" />
                     Profile Video
-                  </span>
-                )}
-                {isOnline ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    Online
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/65 border border-white/15 text-zinc-300 text-[11px] font-semibold">
-                    <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                    {lastSeenLabel || 'Offline'}
                   </span>
                 )}
                 {profile.isBoosted && (

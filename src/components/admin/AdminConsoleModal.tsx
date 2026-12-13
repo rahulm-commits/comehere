@@ -24,6 +24,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { PresenceDot } from '../PresenceStatus';
 import {
   appendModerationLog,
   ArchivedDeletedMessageEntry,
@@ -2197,26 +2198,20 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                       className="px-4 py-3 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div className="relative w-9 h-9 shrink-0">
-                          <div className="w-9 h-9 rounded-full overflow-hidden bg-[#1D202A]">
-                            {u.photoUrl && (
-                              <img
-                                src={u.photoUrl}
-                                alt={u.displayName}
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover"
-                              />
-                            )}
-                          </div>
-                          {u.online ? (
-                            <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#13151C]" />
-                          ) : (
-                            <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#13151C]" />
+                        <div className="w-9 h-9 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
+                          {u.photoUrl && (
+                            <img
+                              src={u.photoUrl}
+                              alt={u.displayName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
                           )}
                         </div>
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-white truncate">
-                            {u.displayName}{' '}
+                          <p className="text-xs font-bold text-white truncate inline-flex items-center gap-1.5">
+                            <PresenceDot online={u.online} />
+                            <span>{u.displayName}</span>
                             <span className="font-normal text-zinc-400">@{u.username}</span>
                             {isSelf && (
                               <span className="text-amber-300 font-semibold"> · You</span>

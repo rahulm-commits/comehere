@@ -10,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
+import { PresenceBadge } from './PresenceStatus';
 import { LiveRoomInfo, PublicProfile } from '../types';
 
 function dedupeProfiles(profiles: PublicProfile[], excludeUid?: string): PublicProfile[] {
@@ -194,20 +195,13 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                         }}
                         className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                       >
-                        <div className="relative w-10 h-10 shrink-0">
-                          <div className="w-10 h-10 rounded-full overflow-hidden bg-[#242836]">
-                            <img
-                              src={p.photoUrl}
-                              alt={p.displayName}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          </div>
-                          {isOnline ? (
-                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#191C27] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-                          ) : (
-                            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#191C27]" />
-                          )}
+                        <div className="w-10 h-10 rounded-full overflow-hidden bg-[#242836] shrink-0">
+                          <img
+                            src={p.photoUrl}
+                            alt={p.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
                         </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
@@ -221,19 +215,8 @@ export const SectionSearchBar: React.FC<SectionSearchBarProps> = ({
                               @{p.username}
                               {p.location ? ` · ${p.location}` : ''}
                             </span>
-                            {isOnline ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                                <span>·</span>
-                                <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                                <span>Online</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
-                                <span>·</span>
-                                <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                                <span>{lastSeenLabel || 'Offline'}</span>
-                              </span>
-                            )}
+                            <span>·</span>
+                            <PresenceBadge online={isOnline} lastSeenLabel={lastSeenLabel} />
                           </div>
                         </div>
                       </button>
@@ -424,20 +407,13 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       }}
                       className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
                     >
-                      <div className="relative w-11 h-11 shrink-0">
-                        <div className="w-11 h-11 rounded-full overflow-hidden bg-[#232734]">
-                          <img
-                            src={p.photoUrl}
-                            alt={p.displayName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                        {isOnline ? (
-                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#181B24] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-                        ) : (
-                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#181B24]" />
-                        )}
+                      <div className="w-11 h-11 rounded-full overflow-hidden bg-[#232734] shrink-0">
+                        <img
+                          src={p.photoUrl}
+                          alt={p.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
@@ -451,25 +427,12 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                             @{p.username}
                             {p.location ? ` · ${p.location}` : ''}
                           </span>
-                          {isOnline ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                              <span>·</span>
-                              <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                              <span>Online</span>
-                            </span>
-                          ) : lastSeenLabel ? (
-                            <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
-                              <span>·</span>
-                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                              <span>{lastSeenLabel}</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-zinc-400 shrink-0">
-                              <span>·</span>
-                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                              <span>Offline</span>
-                            </span>
-                          )}
+                          <span>·</span>
+                          <PresenceBadge
+                            online={isOnline}
+                            lastSeenLabel={lastSeenLabel}
+                            textSizeClass="text-xs"
+                          />
                         </div>
                       </div>
                     </button>

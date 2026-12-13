@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronsRight, MessageCircle, Plus, UserCheck, UserPlus, Users, X } from 'lucide-react';
 import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
+import { PresenceBadge } from './PresenceStatus';
 import { FriendshipRecord, PublicProfile } from '../types';
 
 interface FriendsViewProps {
@@ -110,30 +111,40 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   className="bg-[#13151C] border border-white/[0.06] rounded-2xl p-3 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="relative w-13 h-13 shrink-0">
-                      <div className="w-13 h-13 rounded-full overflow-hidden bg-[#1D202A]">
-                        {requester?.photoUrl && (
-                          <img
-                            src={requester.photoUrl}
-                            alt={requester.displayName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        )}
-                      </div>
-                      {requester && onlineUids.includes(requester.uid) ? (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#13151C] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-                      ) : (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#13151C]" />
+                    <div className="w-13 h-13 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
+                      {requester?.photoUrl && (
+                        <img
+                          src={requester.photoUrl}
+                          alt={requester.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
                       )}
                     </div>
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-white truncate">
                         {requester?.displayName || 'New Member'}
                       </p>
-                      <p className="text-xs text-zinc-400 truncate">
-                        @{requester?.username || 'member'}
-                      </p>
+                      <div className="flex items-center gap-1.5 text-xs text-zinc-400 truncate">
+                        <span className="truncate">@{requester?.username || 'member'}</span>
+                        {requester && (
+                          <>
+                            <span>·</span>
+                            <PresenceBadge
+                              online={onlineUids.includes(requester.uid)}
+                              lastSeenLabel={
+                                !onlineUids.includes(requester.uid)
+                                  ? formatCompactLastSeen(
+                                      resolveLastSeenMs(requester.uid, lastSeenByUid, requester),
+                                      nowMs
+                                    )
+                                  : null
+                              }
+                              textSizeClass="text-xs"
+                            />
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -242,20 +253,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   className="bg-[#13151C] border border-white/[0.07] rounded-2xl p-3.5 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="relative w-12 h-12 shrink-0">
-                      <div className="w-12 h-12 rounded-full overflow-hidden bg-[#1D202A]">
-                        <img
-                          src={friend.photoUrl}
-                          alt={friend.displayName}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
-                      {isOnline ? (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#13151C] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-                      ) : (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#13151C]" />
-                      )}
+                    <div className="w-12 h-12 rounded-full overflow-hidden bg-[#1D202A] shrink-0">
+                      <img
+                        src={friend.photoUrl}
+                        alt={friend.displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
                     </div>
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-white truncate">
@@ -264,22 +268,11 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       <div className="flex items-center gap-1.5 text-xs text-zinc-400 truncate">
                         <span className="truncate">@{friend.username}</span>
                         <span>·</span>
-                        {isOnline ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                            <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                            <span>Online</span>
-                          </span>
-                        ) : lastSeenLabel ? (
-                          <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
-                            <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                            <span>{lastSeenLabel}</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
-                            <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                            <span>Offline</span>
-                          </span>
-                        )}
+                        <PresenceBadge
+                          online={isOnline}
+                          lastSeenLabel={lastSeenLabel}
+                          textSizeClass="text-xs"
+                        />
                       </div>
                     </div>
                   </div>
@@ -353,20 +346,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                     className="p-3 rounded-2xl bg-[#191C26] flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="relative w-12 h-12 shrink-0">
-                        <div className="w-12 h-12 rounded-full overflow-hidden bg-[#242836]">
-                          <img
-                            src={candidate.photoUrl}
-                            alt={candidate.displayName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                        {candidateOnline ? (
-                          <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-[#191C26] shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-                        ) : (
-                          <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-black border-2 border-zinc-400 ring-2 ring-[#191C26]" />
-                        )}
+                      <div className="w-12 h-12 rounded-full overflow-hidden bg-[#242836] shrink-0">
+                        <img
+                          src={candidate.photoUrl}
+                          alt={candidate.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
                       </div>
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-white truncate">
@@ -377,22 +363,12 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                             @{candidate.username}
                             {candidate.location ? ` · ${candidate.location}` : ''}
                           </span>
-                          {candidateOnline ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                              <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                              <span>Online</span>
-                            </span>
-                          ) : candidateLastSeen ? (
-                            <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
-                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                              <span>{candidateLastSeen}</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-zinc-400 font-medium shrink-0">
-                              <span className="w-2.5 h-2.5 rounded-full bg-black border-2 border-zinc-400" />
-                              <span>Offline</span>
-                            </span>
-                          )}
+                          <span>·</span>
+                          <PresenceBadge
+                            online={candidateOnline}
+                            lastSeenLabel={candidateLastSeen}
+                            textSizeClass="text-xs"
+                          />
                         </div>
                       </div>
                     </div>
