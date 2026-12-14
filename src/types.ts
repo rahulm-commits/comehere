@@ -222,6 +222,11 @@ export interface RoomChatMessage {
   photoUrl: string;
   text: string;
   createdAt: number;
+  deliveredAt?: number;
+  seenAt?: number;
+  keptPermanent?: boolean;
+  keptByUid?: string;
+  keptMessageId?: string;
 }
 
 export interface FloatingReaction {
@@ -606,6 +611,23 @@ export interface AdminCarromTableSnapshot {
   startedAt: number | null;
 }
 
+export interface AdminCallTranscriptRecord {
+  callId: string;
+  callerUid: string;
+  callerName: string;
+  callerPhoto: string;
+  calleeUid: string;
+  calleeName: string;
+  calleePhoto: string;
+  mode: 'video' | 'audio';
+  status: 'ringing' | 'active' | 'ended';
+  endReason?: string;
+  startedAt: number;
+  acceptedAt: number | null;
+  endedAt: number | null;
+  chat: RoomChatMessage[];
+}
+
 export interface AdminOverviewPayload {
   onlineUsers: Array<{
     uid: string;
@@ -619,6 +641,7 @@ export interface AdminOverviewPayload {
   liveRooms: AdminLiveRoomSnapshot[];
   carromMatches: AdminCarromTableSnapshot[];
   activeCalls: AdminDirectCallSnapshot[];
+  callTranscripts?: AdminCallTranscriptRecord[];
   queueCount: number;
   feed: AdminFeedEvent[];
   bannedUids: Record<string, string>;

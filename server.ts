@@ -18,6 +18,7 @@ import {
   startPlatoLobbyGame,
 } from './server/platoGames.ts';
 import type {
+  AdminCallTranscriptRecord,
   AdminDirectCallSnapshot,
   AdminFeedEvent,
   AdminLiveRoomSnapshot,
@@ -74,6 +75,11 @@ interface RoomChatMessage {
   photoUrl: string;
   text: string;
   createdAt: number;
+  deliveredAt?: number;
+  seenAt?: number;
+  keptPermanent?: boolean;
+  keptByUid?: string;
+  keptMessageId?: string;
 }
 
 interface LiveRoom {
@@ -262,10 +268,39 @@ const socketAlive = new WeakMap<WebSocket, boolean>();
 const liveRooms = new Map<string, LiveRoom>();
 const standaloneGames = new Map<string, StandaloneGameSession>();
 const activeCalls = new Map<string, ActiveDirectCall>();
+const endedCallTranscripts: AdminCallTranscriptRecord[] = [];
 const pendingCallDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const bannedUsers = new Map<string, string>();
 const mutedChatUsers = new Set<string>();
 const adminFeed: AdminFeedEvent[] = [];
+
+function archiveEndedCall(call: ActiveDirectCall, endReason: string) {
+  if (call.chat.length === 0 && call.status !== 'active') return;
+  const existingIdx = endedCallTranscripts.findIndex((c) => c.callId === call.callId);
+  const entry: AdminCallTranscriptRecord = {
+    callId: call.callId,
+    callerUid: call.callerUid,
+    callerName: call.callerName,
+    callerPhoto: call.callerPhoto,
+    calleeUid: call.calleeUid,
+    calleeName: call.calleeName,
+    calleePhoto: call.calleePhoto,
+    mode: call.mode,
+    status: 'ended',
+    endReason,
+    startedAt: call.startedAt,
+    acceptedAt: call.acceptedAt,
+    endedAt: Date.now(),
+    chat: call.chat.map((m) => ({ ...m })),
+  };
+  if (existingIdx >= 0) {
+    endedCallTranscripts.splice(existingIdx, 1);
+  }
+  endedCallTranscripts.unshift(entry);
+  if (endedCallTranscripts.length > 80) {
+    endedCallTranscripts.length = 80;
+  }
+}
 
 function pruneExpiredChatBans(room: LiveRoom): boolean {
   const now = Date.now();
@@ -499,7 +534,7 @@ function buildAdminOverview(): AdminOverviewPayload {
       status: c.status,
       startedAt: c.startedAt,
       acceptedAt: c.acceptedAt,
-      chat: c.chat.slice(-80),
+      chat: c.chat.slice(-120),
     }));
 
   const carromSnap = carromArena.getAdminSnapshot();
@@ -508,6 +543,7 @@ function buildAdminOverview(): AdminOverviewPayload {
     liveRooms: roomsSnapshot,
     carromMatches: carromSnap.matches,
     activeCalls: callsSnapshot,
+    callTranscripts: endedCallTranscripts.slice(0, 60),
     queueCount: carromSnap.queueCount,
     feed: adminFeed.slice(0, 200),
     bannedUids: Object.fromEntries(bannedUsers.entries()),
@@ -660,6 +696,7 @@ function terminateCallsForUser(uid: string, reason: string, notifyTargetToo = fa
         reason,
       });
     }
+    archiveEndedCall(call, reason);
     activeCalls.delete(callId);
     pushAdminFeed({
       id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1055,6 +1092,7 @@ async function startServer() {
       return;
     }
     clearCallRingTimer(call);
+    archiveEndedCall(call, 'declined');
     activeCalls.delete(callId);
     pushAdminFeed({
       id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1489,6 +1527,7 @@ async function startServer() {
         mode: call.mode,
         reason,
       });
+      archiveEndedCall(call, reason);
       activeCalls.delete(callId);
       pushAdminFeed({
         id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3076,6 +3115,7 @@ async function startServer() {
           const ringTimer = setTimeout(() => {
             const timedOut = activeCalls.get(callId);
             if (!timedOut || timedOut.status !== 'ringing') return;
+            archiveEndedCall(timedOut, 'missed');
             activeCalls.delete(callId);
             sendToUser(timedOut.callerUid, {
               type: 'call:end',
@@ -3184,6 +3224,7 @@ async function startServer() {
           const call = activeCalls.get(callId);
           if (call) {
             clearCallRingTimer(call);
+            archiveEndedCall(call, type === 'call:decline' ? 'declined' : 'ended');
             activeCalls.delete(callId);
             pushAdminFeed({
               id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3229,13 +3270,16 @@ async function startServer() {
         const text = String(msg.text || '').trim().slice(0, 400);
         if (!text) return;
 
+        const now = Date.now();
+        const peerUid = call.callerUid === client.uid ? call.calleeUid : call.callerUid;
         const chatMsg: RoomChatMessage = {
-          id: `cc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          id: `cc_${now}_${Math.random().toString(36).slice(2, 7)}`,
           uid: client.uid,
           displayName: client.displayName,
           photoUrl: client.photoUrl,
           text,
-          createdAt: Date.now(),
+          createdAt: now,
+          ...(hasOnlineSocket(peerUid) ? { deliveredAt: now } : {}),
         };
         call.chat.push(chatMsg);
         if (call.chat.length > 120) call.chat.shift();
@@ -3244,7 +3288,7 @@ async function startServer() {
         sendToUser(call.calleeUid, { type: 'call:chat', callId, message: chatMsg });
 
         pushAdminFeed({
-          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: `ev_${now}_${Math.random().toString(36).slice(2, 6)}`,
           kind: 'call_chat',
           channelId: call.callId,
           channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
@@ -3252,6 +3296,91 @@ async function startServer() {
           displayName: client.displayName,
           text,
           createdAt: chatMsg.createdAt,
+        });
+        broadcastAdminOverview();
+        return;
+      }
+
+      if (type === 'call:chat-receipt') {
+        const callId = String(msg.callId || '');
+        const kind = msg.kind === 'seen' ? 'seen' : 'delivered';
+        if (!callId) return;
+        const call = activeCalls.get(callId);
+        if (!call || (call.callerUid !== client.uid && call.calleeUid !== client.uid)) {
+          return;
+        }
+        const now = Date.now();
+        let changed = false;
+        for (const m of call.chat) {
+          if (m.uid === client.uid) continue;
+          if (!m.deliveredAt) {
+            m.deliveredAt = now;
+            changed = true;
+          }
+          if (kind === 'seen' && !m.seenAt) {
+            m.seenAt = now;
+            changed = true;
+          }
+        }
+        if (changed) {
+          sendToUser(call.callerUid, {
+            type: 'call:chat-receipt',
+            callId,
+            fromUid: client.uid,
+            kind,
+            at: now,
+          });
+          sendToUser(call.calleeUid, {
+            type: 'call:chat-receipt',
+            callId,
+            fromUid: client.uid,
+            kind,
+            at: now,
+          });
+          broadcastAdminOverview();
+        }
+        return;
+      }
+
+      if (type === 'call:chat-keep') {
+        const callId = String(msg.callId || '');
+        const messageId = String(msg.messageId || '');
+        const keptMessageId = String(msg.keptMessageId || '').slice(0, 128);
+        if (!callId || !messageId) return;
+        const call = activeCalls.get(callId);
+        if (!call || (call.callerUid !== client.uid && call.calleeUid !== client.uid)) {
+          return;
+        }
+        const target = call.chat.find((m) => m.id === messageId);
+        if (!target) return;
+        target.keptPermanent = true;
+        target.keptByUid = client.uid;
+        if (keptMessageId) {
+          target.keptMessageId = keptMessageId;
+        }
+        sendToUser(call.callerUid, {
+          type: 'call:chat-kept',
+          callId,
+          messageId,
+          keptByUid: client.uid,
+          keptMessageId: target.keptMessageId || '',
+        });
+        sendToUser(call.calleeUid, {
+          type: 'call:chat-kept',
+          callId,
+          messageId,
+          keptByUid: client.uid,
+          keptMessageId: target.keptMessageId || '',
+        });
+        pushAdminFeed({
+          id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'call_chat',
+          channelId: call.callId,
+          channelTitle: `Call: ${call.callerName} ↔ ${call.calleeName}`,
+          uid: client.uid,
+          displayName: client.displayName,
+          text: `Kept temporary message permanently: "${target.text.slice(0, 120)}"`,
+          createdAt: Date.now(),
         });
         broadcastAdminOverview();
         return;

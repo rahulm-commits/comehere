@@ -3,9 +3,11 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Eye,
   Film,
   Flag,
   Instagram,
+  KeyRound,
   MapPin,
   MessageCircle,
   Phone,
@@ -18,7 +20,7 @@ import {
 } from 'lucide-react';
 import { formatCompactLastSeen, getTimestampMs } from '../lib/presence';
 import { PresenceBadge } from './PresenceStatus';
-import { PublicProfile } from '../types';
+import { MessageAccessGrantRecord, PublicProfile } from '../types';
 
 interface FullProfileModalProps {
   profile: PublicProfile;
@@ -28,6 +30,9 @@ interface FullProfileModalProps {
   onMessage?: (peer: PublicProfile) => void;
   onStartDirectCall?: (peer: PublicProfile, mode: 'video' | 'audio') => void;
   onReportProfile?: (reason: string) => Promise<void> | void;
+  messageAccessGrant?: MessageAccessGrantRecord | null;
+  onAskMessageAccess?: (peer: PublicProfile) => Promise<void> | void;
+  onOpenSharedMessages?: (grant: MessageAccessGrantRecord) => void;
 }
 
 export const FullProfileModal: React.FC<FullProfileModalProps> = ({
@@ -38,6 +43,9 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
   onMessage,
   onStartDirectCall,
   onReportProfile,
+  messageAccessGrant,
+  onAskMessageAccess,
+  onOpenSharedMessages,
 }) => {
   const photos = useMemo(() => {
     const raw = (profile.photos || []).filter((p) => Boolean(p && p.trim()));
@@ -62,6 +70,8 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
   const [videoMuted, setVideoMuted] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportDone, setReportDone] = useState(false);
+  const [askingAccess, setAskingAccess] = useState(false);
+  const [accessRequestedLocal, setAccessRequestedLocal] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const touchStartXRef = useRef<number | null>(null);
 
@@ -383,6 +393,58 @@ export const FullProfileModal: React.FC<FullProfileModalProps> = ({
                     <p className="text-sm font-bold text-white">@{profile.socialHandle}</p>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {!profile.isStarter && (onAskMessageAccess || messageAccessGrant) && (
+              <div className="rounded-2xl bg-[#131620] border border-white/[0.07] p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/20 text-violet-300 flex items-center justify-center shrink-0">
+                    <KeyRound className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-white">Message View Access</p>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      {messageAccessGrant?.status === 'granted'
+                        ? 'Read-only view permission active'
+                        : messageAccessGrant?.status === 'pending' || accessRequestedLocal
+                          ? 'Request pending their approval'
+                          : 'Ask permission to view their messages read-only'}
+                    </p>
+                  </div>
+                </div>
+
+                {messageAccessGrant?.status === 'granted' && onOpenSharedMessages ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSharedMessages(messageAccessGrant);
+                    }}
+                    className="min-h-[36px] px-3.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Open Messages</span>
+                  </button>
+                ) : messageAccessGrant?.status === 'pending' || accessRequestedLocal ? (
+                  <span className="px-3 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/30 text-amber-200 text-[11px] font-semibold shrink-0">
+                    Pending
+                  </span>
+                ) : onAskMessageAccess ? (
+                  <button
+                    type="button"
+                    disabled={askingAccess}
+                    onClick={() => {
+                      setAskingAccess(true);
+                      void Promise.resolve(onAskMessageAccess(profile))
+                        .then(() => setAccessRequestedLocal(true))
+                        .finally(() => setAskingAccess(false));
+                    }}
+                    className="min-h-[36px] px-3.5 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-50"
+                  >
+                    {askingAccess ? 'Asking...' : 'Ask Access'}
+                  </button>
+                ) : null}
               </div>
             )}
           </div>

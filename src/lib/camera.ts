@@ -1,3 +1,5 @@
+import { build4kVideoConstraintCandidates, prepareHighResVideoTrack } from './videoQuality';
+
 export type CameraFacing = 'user' | 'environment';
 
 export interface CameraSwitchResult {
@@ -29,14 +31,15 @@ export async function acquireCameraStreamForFacing(
   const tryConstraints = async (
     video: MediaTrackConstraints
   ): Promise<MediaStream | null> => {
-    const attempts: MediaTrackConstraints[] = [
-      { ...video, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-      video,
-    ];
+    const attempts = build4kVideoConstraintCandidates(video);
     for (const candidate of attempts) {
       try {
         const s = await navigator.mediaDevices.getUserMedia({ video: candidate, audio: false });
-        if (s.getVideoTracks().length > 0) return s;
+        const tracks = s.getVideoTracks();
+        if (tracks.length > 0) {
+          tracks.forEach((t) => prepareHighResVideoTrack(t, 'camera'));
+          return s;
+        }
       } catch {
         // try next fallback constraint
       }

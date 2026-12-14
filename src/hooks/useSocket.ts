@@ -400,6 +400,59 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
               if (base.some((m) => m.id === msg.id)) return prev;
               return { callId: cid, messages: [...base.slice(-119), msg] };
             });
+            if (msg.uid && msg.uid !== profile.uid && ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:chat-receipt',
+                  callId: cid,
+                  kind: 'delivered',
+                })
+              );
+            }
+          }
+        } else if (type === 'call:chat-receipt') {
+          const cid = String(data.callId || '');
+          const fromUid = String(data.fromUid || '');
+          const kind = data.kind === 'seen' ? 'seen' : 'delivered';
+          const at = typeof data.at === 'number' ? data.at : Date.now();
+          if (cid && fromUid) {
+            setCallChatState((prev) => {
+              if (prev.callId !== cid) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map((m) => {
+                  if (m.uid === fromUid) return m;
+                  return {
+                    ...m,
+                    deliveredAt: m.deliveredAt || at,
+                    ...(kind === 'seen' ? { seenAt: m.seenAt || at } : {}),
+                  };
+                }),
+              };
+            });
+          }
+        } else if (type === 'call:chat-kept') {
+          const cid = String(data.callId || '');
+          const messageId = String(data.messageId || '');
+          const keptByUid = String(data.keptByUid || '');
+          const keptMessageId = String(data.keptMessageId || '');
+          if (cid && messageId) {
+            setCallChatState((prev) => {
+              if (prev.callId !== cid) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map((m) =>
+                  m.id === messageId
+                    ? {
+                        ...m,
+                        keptPermanent: true,
+                        ...(keptByUid ? { keptByUid } : {}),
+                        ...(keptMessageId ? { keptMessageId } : {}),
+                      }
+                    : m
+                ),
+              };
+            });
           }
         } else if (type === 'call:chat-sync') {
           const cid = String(data.callId || '');
@@ -416,6 +469,18 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
               merged.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
               return { callId: cid, messages: merged.slice(-120) };
             });
+            if (
+              list.some((m) => m.uid && m.uid !== profile.uid && !m.deliveredAt) &&
+              ws.readyState === WebSocket.OPEN
+            ) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:chat-receipt',
+                  callId: cid,
+                  kind: 'delivered',
+                })
+              );
+            }
           }
         } else if (type === 'call:error') {
           setCallError(String(data.error || 'Could not send call message'));
@@ -671,6 +736,38 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     [send]
   );
 
+  const markCallChatSeen = useCallback(
+    (callId: string) => {
+      if (!callId) return;
+      send({ type: 'call:chat-receipt', callId, kind: 'seen' });
+    },
+    [send]
+  );
+
+  const markCallChatKept = useCallback(
+    (callId: string, messageId: string, keptMessageId: string) => {
+      if (!callId || !messageId) return;
+      setCallChatState((prev) => {
+        if (prev.callId !== callId) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  keptPermanent: true,
+                  keptByUid: profile?.uid,
+                  ...(keptMessageId ? { keptMessageId } : {}),
+                }
+              : m
+          ),
+        };
+      });
+      send({ type: 'call:chat-keep', callId, messageId, keptMessageId });
+    },
+    [send, profile?.uid]
+  );
+
   const clearCallChat = useCallback(() => {
     setCallChatState({ callId: null, messages: [] });
     setCallError(null);
@@ -892,6 +989,8 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
     callError,
     setCallError,
     sendCallChat,
+    markCallChatSeen,
+    markCallChatKept,
     clearCallChat,
     typingByConvo,
     inChatByConvo,

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronsRight, MessageCircle, Plus, UserCheck, UserPlus, Users, X } from 'lucide-react';
+import { ChevronsRight, KeyRound, MessageCircle, Plus, UserCheck, UserPlus, Users, X } from 'lucide-react';
 import { formatCompactLastSeen, resolveLastSeenMs } from '../lib/presence';
 import { PresenceBadge } from './PresenceStatus';
 import { FriendshipRecord, PublicProfile } from '../types';
@@ -18,6 +18,9 @@ interface FriendsViewProps {
   onSendFriendRequest: (target: PublicProfile) => Promise<void>;
   onOpenChat: (friend: PublicProfile) => Promise<void>;
   onRemoveFriend: (friendship: FriendshipRecord) => Promise<void>;
+  messageAccessPendingCount?: number;
+  sharedMessageGrantsCount?: number;
+  onOpenMessageAccess?: () => void;
 }
 
 export const FriendsView: React.FC<FriendsViewProps> = ({
@@ -34,6 +37,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
   onSendFriendRequest,
   onOpenChat,
   onRemoveFriend,
+  messageAccessPendingCount = 0,
+  sharedMessageGrantsCount = 0,
+  onOpenMessageAccess,
 }) => {
   const [fastAddOpen, setFastAddOpen] = useState(false);
   const [addingUid, setAddingUid] = useState<string | null>(null);
@@ -66,27 +72,67 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
   return (
     <div className="flex-1 px-4 lg:px-8 py-4 pb-24 lg:pb-10 max-w-4xl w-full mx-auto space-y-6">
-      {/* Fast Add Banner Card */}
-      <button
-        type="button"
-        onClick={() => setFastAddOpen(true)}
-        className="w-full rounded-3xl bg-[#1A1C24] hover:bg-[#21242E] border border-white/[0.08] p-5 flex items-center justify-between gap-4 text-left transition-colors cursor-pointer"
-      >
-        <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-2xl bg-[#272B36] flex items-center justify-center shrink-0">
-            <UserPlus className="w-6 h-6 text-white" />
+      {/* Quick Actions Row */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={() => setFastAddOpen(true)}
+          className="w-full rounded-3xl bg-[#1A1C24] hover:bg-[#21242E] border border-white/[0.08] p-4 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-[#272B36] flex items-center justify-center shrink-0">
+              <UserPlus className="w-5 h-5 text-white" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base font-bold text-white">Fast Add</h2>
+              <p className="text-xs text-zinc-400 truncate">
+                {fastAddCandidates.length > 0
+                  ? `${fastAddCandidates.length} people ready to add`
+                  : 'Quickly connect with people nearby'}
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="font-display text-lg font-bold text-white">Fast Add</h2>
-            <p className="text-sm text-zinc-400">
-              {fastAddCandidates.length > 0
-                ? `${fastAddCandidates.length} people ready to add right now`
-                : 'Quickly connect with active people nearby'}
-            </p>
-          </div>
-        </div>
-        <ChevronsRight className="w-5 h-5 text-zinc-400 shrink-0" />
-      </button>
+          <ChevronsRight className="w-5 h-5 text-zinc-400 shrink-0" />
+        </button>
+
+        {onOpenMessageAccess && (
+          <button
+            type="button"
+            onClick={onOpenMessageAccess}
+            className="w-full rounded-3xl bg-[#1A1C24] hover:bg-[#21242E] border border-white/[0.08] p-4 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-2xl bg-violet-600/20 border border-violet-400/30 flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5 text-violet-300" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="font-display text-base font-bold text-white truncate">
+                    Message Access
+                  </h2>
+                  {(messageAccessPendingCount > 0 || sharedMessageGrantsCount > 0) && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none shrink-0 ${
+                        messageAccessPendingCount > 0
+                          ? 'bg-amber-400 text-zinc-950'
+                          : 'bg-emerald-500/25 text-emerald-300'
+                      }`}
+                    >
+                      {messageAccessPendingCount > 0
+                        ? `${messageAccessPendingCount} new`
+                        : `${sharedMessageGrantsCount} shared`}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-zinc-400 truncate">
+                  Share or ask for read-only message view
+                </p>
+              </div>
+            </div>
+            <ChevronsRight className="w-5 h-5 text-zinc-400 shrink-0" />
+          </button>
+        )}
+      </div>
 
       {/* Recent Incoming Friend Requests */}
       <section className="space-y-3">

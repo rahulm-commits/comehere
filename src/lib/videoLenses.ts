@@ -84,6 +84,8 @@ export function createLensPipeline(
   if (!ctx || typeof canvas.captureStream !== 'function') {
     return null;
   }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   const bloomCanvas = document.createElement('canvas');
   bloomCanvas.width = 240;

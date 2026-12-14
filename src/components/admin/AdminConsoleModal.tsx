@@ -2,7 +2,11 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
+  BookmarkCheck,
+  Check,
+  CheckCheck,
   CheckCircle2,
+  Clock,
   Eye,
   Gamepad2,
   Lock,
@@ -24,6 +28,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { AdministrationLogo } from './AdministrationLogo';
 import { PresenceDot } from '../PresenceStatus';
 import {
   appendModerationLog,
@@ -53,6 +58,7 @@ import { isBootstrapAdminEmail } from '../../lib/adminConfig';
 import { getTimestampMs } from '../../lib/presence';
 import { LiveWhiteboardBoard } from '../LiveWhiteboardBoard';
 import {
+  AdminCallTranscriptRecord,
   AdminOverviewPayload,
   AdminRoleDoc,
   ConversationRecord,
@@ -140,7 +146,10 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
   const [selectedConvoId, setSelectedConvoId] = useState<string | null>(null);
   const [convoMessages, setConvoMessages] = useState<MessageRecord[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  const [messageViewMode, setMessageViewMode] = useState<'threads' | 'deleted_archive'>('threads');
+  const [messageViewMode, setMessageViewMode] = useState<'threads' | 'call_temp' | 'deleted_archive'>('threads');
+  const [selectedCallTranscriptId, setSelectedCallTranscriptId] = useState<string | null>(null);
+  const [callTempFilter, setCallTempFilter] = useState<'all' | 'live' | 'ended'>('all');
+  const [callTempSearch, setCallTempSearch] = useState('');
   const [threadMsgFilter, setThreadMsgFilter] = useState<'all' | 'deleted'>('all');
   const [convoSearch, setConvoSearch] = useState('');
   const [deletedArchive, setDeletedArchive] = useState<ArchivedDeletedMessageEntry[]>([]);
@@ -718,19 +727,10 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
       {/* Top Bar */}
       <header className="h-14 px-4 lg:px-6 border-b border-white/[0.08] bg-[#101218] flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/30 text-amber-300 flex items-center justify-center shrink-0">
-            <ShieldCheck className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="font-display text-sm sm:text-base font-bold text-white truncate">
-                Knect Moderation Console
-              </h1>
-              <span className="hidden sm:inline text-xs text-zinc-400 truncate">
-                · {adminEmail}
-              </span>
-            </div>
-          </div>
+          <AdministrationLogo
+            variant="full"
+            subtitle={`Moderation Console · ${adminEmail}`}
+          />
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -860,16 +860,31 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
               <div className="xl:col-span-7 space-y-5">
                 {/* Active Direct Calls & Temporary Call Chat */}
                 <section className="rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden">
-                  <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                  <div className="px-4 py-3 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Phone className="w-4 h-4 text-emerald-400" />
                       <h2 className="font-display text-sm font-bold text-white">
                         Active 1:1 Calls &amp; Temp Chat ({overview?.activeCalls?.length ?? 0})
                       </h2>
                     </div>
-                    <span className="text-[11px] text-zinc-400">
-                      Monitored while active
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-zinc-400 hidden sm:inline">
+                        Live temp messages
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('messages');
+                          setMessageViewMode('call_temp');
+                        }}
+                        className="h-7 px-2.5 rounded-lg bg-[#1C202E] hover:bg-[#252A3C] border border-white/10 text-[11px] font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Clock className="w-3 h-3 text-violet-300" />
+                        <span>
+                          Call Chat Archive ({(overview?.activeCalls?.length || 0) + (overview?.callTranscripts?.length || 0)})
+                        </span>
+                      </button>
+                    </div>
                   </div>
 
                   {!overview || !overview.activeCalls || overview.activeCalls.length === 0 ? (
@@ -966,19 +981,63 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                             </div>
 
                             {/* Temporary in-call chat messages */}
-                            {call.chat.length > 0 && (
-                              <div className="rounded-lg bg-[#0F1117] border border-white/[0.06] p-2.5 max-h-36 overflow-y-auto space-y-1">
-                                <p className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider mb-1">
-                                  Temporary Call Chat ({call.chat.length})
+                            <div className="rounded-lg bg-[#0F1117] border border-white/[0.06] p-2.5 max-h-48 overflow-y-auto space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider inline-flex items-center gap-1">
+                                  <Clock className="w-3 h-3 text-violet-300" />
+                                  <span>Temporary Call Chat ({call.chat.length})</span>
                                 </p>
-                                {call.chat.slice(-12).map((m) => (
-                                  <p key={m.id} className="text-xs text-zinc-200 break-words">
-                                    <span className="font-semibold text-white">{m.displayName}: </span>
-                                    {m.text}
-                                  </p>
-                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCallTranscriptId(call.callId);
+                                    setActiveTab('messages');
+                                    setMessageViewMode('call_temp');
+                                  }}
+                                  className="text-[10px] font-semibold text-violet-300 hover:text-violet-200 cursor-pointer"
+                                >
+                                  Inspect full transcript →
+                                </button>
                               </div>
-                            )}
+                              {call.chat.length === 0 ? (
+                                <p className="text-[11px] text-zinc-500">
+                                  No temporary messages yet — live messages will appear here immediately.
+                                </p>
+                              ) : (
+                                call.chat.map((m) => (
+                                  <div
+                                    key={m.id}
+                                    className="flex items-start justify-between gap-2 text-xs text-zinc-200"
+                                  >
+                                    <p className="min-w-0 break-words">
+                                      <span className="font-mono-tabular text-[10px] text-zinc-500 mr-1.5">
+                                        {formatTimeMs(m.createdAt)}
+                                      </span>
+                                      <span className="font-semibold text-white">{m.displayName}: </span>
+                                      <span>{m.text}</span>
+                                    </p>
+                                    <span className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-400 mt-0.5">
+                                      {m.keptPermanent ? (
+                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 font-semibold">
+                                          <BookmarkCheck className="w-2.5 h-2.5" />
+                                          <span>Kept</span>
+                                        </span>
+                                      ) : (
+                                        <Clock className="w-2.5 h-2.5 text-violet-300" aria-label="Temporary" />
+                                      )}
+                                      {m.uid !== 'moderator' &&
+                                        (m.seenAt ? (
+                                          <CheckCheck className="w-3 h-3 text-[#4ADE80]" />
+                                        ) : m.deliveredAt ? (
+                                          <CheckCheck className="w-3 h-3 text-zinc-300" />
+                                        ) : (
+                                          <Check className="w-3 h-3 text-zinc-500" />
+                                        ))}
+                                    </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
 
                             {/* Send Moderator Notice into Call Chat */}
                             <form
@@ -1565,10 +1624,59 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
           </>
         )}
 
-        {activeTab === 'messages' && (
+        {activeTab === 'messages' && (() => {
+          const callTranscriptRows: AdminCallTranscriptRecord[] = [];
+          const seenCallIds = new Set<string>();
+          for (const c of overview?.activeCalls || []) {
+            seenCallIds.add(c.callId);
+            callTranscriptRows.push({
+              callId: c.callId,
+              callerUid: c.callerUid,
+              callerName: c.callerName,
+              callerPhoto: c.callerPhoto,
+              calleeUid: c.calleeUid,
+              calleeName: c.calleeName,
+              calleePhoto: c.calleePhoto,
+              mode: c.mode,
+              status: c.status,
+              startedAt: c.startedAt,
+              acceptedAt: c.acceptedAt,
+              endedAt: null,
+              chat: c.chat,
+            });
+          }
+          for (const c of overview?.callTranscripts || []) {
+            if (seenCallIds.has(c.callId)) continue;
+            seenCallIds.add(c.callId);
+            callTranscriptRows.push(c);
+          }
+          callTranscriptRows.sort(
+            (a, b) => (b.endedAt || b.startedAt) - (a.endedAt || a.startedAt)
+          );
+
+          const callSearchLower = callTempSearch.trim().toLowerCase();
+          const filteredCallTranscripts = callTranscriptRows.filter((c) => {
+            if (callTempFilter === 'live' && c.status === 'ended') return false;
+            if (callTempFilter === 'ended' && c.status !== 'ended') return false;
+            if (!callSearchLower) return true;
+            return (
+              c.callerName.toLowerCase().includes(callSearchLower) ||
+              c.calleeName.toLowerCase().includes(callSearchLower) ||
+              c.callerUid.toLowerCase().includes(callSearchLower) ||
+              c.calleeUid.toLowerCase().includes(callSearchLower) ||
+              c.chat.some((m) => m.text.toLowerCase().includes(callSearchLower))
+            );
+          });
+
+          const activeSelectedCall =
+            filteredCallTranscripts.find((c) => c.callId === selectedCallTranscriptId) ||
+            filteredCallTranscripts[0] ||
+            null;
+
+          return (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setMessageViewMode('threads')}
@@ -1579,6 +1687,18 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
                   }`}
                 >
                   Conversation Threads ({conversations.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMessageViewMode('call_temp')}
+                  className={`h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 ${
+                    messageViewMode === 'call_temp'
+                      ? 'bg-violet-500 text-white'
+                      : 'bg-[#191C26] text-violet-200 hover:bg-violet-500/20'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Temporary Call Chats ({callTranscriptRows.length})</span>
                 </button>
                 <button
                   type="button"
@@ -1610,7 +1730,277 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
               )}
             </div>
 
-            {messageViewMode === 'deleted_archive' ? (
+            {messageViewMode === 'call_temp' ? (
+              <section className="rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden flex flex-col min-h-[480px] max-h-[720px]">
+                <div className="px-4 py-3 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Phone className="w-4 h-4 text-violet-300" />
+                    <div>
+                      <h2 className="font-display text-sm font-bold text-white">
+                        Temporary In-Call Chats ({filteredCallTranscripts.length})
+                      </h2>
+                      <p className="text-[11px] text-zinc-400">
+                        Live &amp; ended 1:1 call messages — auto-deleted for users on hangup, retained here for admin oversight
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={callTempSearch}
+                      onChange={(e) => setCallTempSearch(e.target.value)}
+                      placeholder="Filter caller or message..."
+                      className="h-7 w-44 px-2.5 rounded-lg bg-[#0F1117] border border-white/10 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/30"
+                    />
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          { id: 'all', label: 'All' },
+                          { id: 'live', label: 'Live Now' },
+                          { id: 'ended', label: 'Ended Calls' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setCallTempFilter(opt.id)}
+                          className={`h-7 px-2.5 rounded text-[11px] font-semibold cursor-pointer ${
+                            callTempFilter === opt.id
+                              ? 'bg-white text-zinc-950'
+                              : 'bg-[#191C26] text-zinc-300 hover:bg-[#232736]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-12">
+                  <div className="sm:col-span-5 border-b sm:border-b-0 sm:border-r border-white/[0.06] overflow-y-auto divide-y divide-white/[0.05]">
+                    {filteredCallTranscripts.length === 0 ? (
+                      <p className="p-6 text-xs text-zinc-400 text-center">
+                        No live or recent call transcripts match this filter.
+                      </p>
+                    ) : (
+                      filteredCallTranscripts.map((c) => {
+                        const isSelected = activeSelectedCall?.callId === c.callId;
+                        const isLive = c.status !== 'ended';
+                        const keptCount = c.chat.filter((m) => m.keptPermanent).length;
+                        const lastMsg = c.chat.length > 0 ? c.chat[c.chat.length - 1] : null;
+                        return (
+                          <button
+                            key={c.callId}
+                            type="button"
+                            onClick={() => setSelectedCallTranscriptId(c.callId)}
+                            className={`w-full p-3 text-left transition-colors cursor-pointer space-y-1 ${
+                              isSelected ? 'bg-[#1D212E]' : 'hover:bg-[#171A24]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-xs font-bold text-white truncate">
+                                {c.callerName} ↔ {c.calleeName}
+                              </p>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                                  isLive
+                                    ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
+                                    : 'bg-zinc-700/40 border border-white/10 text-zinc-300'
+                                }`}
+                              >
+                                {isLive ? 'Live' : 'Ended'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-zinc-400 truncate">
+                              {lastMsg ? `${lastMsg.displayName}: ${lastMsg.text}` : 'No temporary messages sent'}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500 font-mono-tabular">
+                              <span>{c.mode.toUpperCase()}</span>
+                              <span>· {formatTimeMs(c.endedAt || c.startedAt)}</span>
+                              <span>· {c.chat.length} msg{c.chat.length === 1 ? '' : 's'}</span>
+                              {keptCount > 0 && (
+                                <span className="text-emerald-300 font-semibold">
+                                  · {keptCount} kept
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="sm:col-span-7 flex flex-col min-h-0 bg-[#0F1117]">
+                    {!activeSelectedCall ? (
+                      <p className="text-xs text-zinc-500 text-center py-12">
+                        Select a call on the left to inspect its temporary call messages.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="px-4 py-2.5 border-b border-white/[0.06] bg-[#141722] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">
+                              {activeSelectedCall.callerName} ↔ {activeSelectedCall.calleeName}
+                            </p>
+                            <p className="text-[11px] text-zinc-400 font-mono-tabular">
+                              {activeSelectedCall.mode.toUpperCase()} · Started{' '}
+                              {formatTimeMs(activeSelectedCall.startedAt)}
+                              {activeSelectedCall.endedAt
+                                ? ` · Ended ${formatTimeMs(activeSelectedCall.endedAt)}${
+                                    activeSelectedCall.endReason ? ` (${activeSelectedCall.endReason})` : ''
+                                  }`
+                                : ' · Call active'}
+                            </p>
+                          </div>
+                          {activeSelectedCall.status !== 'ended' && (
+                            <button
+                              type="button"
+                              disabled={busyKey === `call_end_${activeSelectedCall.callId}`}
+                              onClick={() =>
+                                void runServerAction(
+                                  `call_end_${activeSelectedCall.callId}`,
+                                  {
+                                    action: 'call:end',
+                                    callId: activeSelectedCall.callId,
+                                    reason: 'Ended by moderator',
+                                  },
+                                  {
+                                    action: 'call:end',
+                                    targetType: 'room',
+                                    targetId: activeSelectedCall.callId,
+                                    details: `Terminated 1:1 ${activeSelectedCall.mode} call between ${activeSelectedCall.callerName} and ${activeSelectedCall.calleeName}`,
+                                  },
+                                  `Ended call between ${activeSelectedCall.callerName} & ${activeSelectedCall.calleeName}`
+                                )
+                              }
+                              className="h-7 px-2.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/35 text-rose-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              End Call
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+                          {activeSelectedCall.chat.length === 0 ? (
+                            <p className="text-xs text-zinc-500 text-center py-10">
+                              No temporary messages were sent in this call.
+                            </p>
+                          ) : (
+                            activeSelectedCall.chat.map((tm) => {
+                              const isMod = tm.uid === 'moderator';
+                              return (
+                                <div
+                                  key={tm.id}
+                                  className={`p-2.5 rounded-lg border space-y-1 ${
+                                    isMod
+                                      ? 'bg-amber-500/10 border-amber-400/30'
+                                      : tm.keptPermanent
+                                        ? 'bg-[#151A26] border-emerald-400/35'
+                                        : 'bg-[#151822] border-dashed border-violet-400/30'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-[11px] font-bold text-white truncate">
+                                        {tm.displayName}
+                                      </span>
+                                      <span className="text-[10px] font-mono-tabular text-zinc-400">
+                                        {formatTimeMs(tm.createdAt)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {tm.keptPermanent ? (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-semibold text-emerald-300 inline-flex items-center gap-1">
+                                          <BookmarkCheck className="w-3 h-3" />
+                                          <span>
+                                            Kept{tm.keptByUid ? ` by ${resolveUserLabel(tm.keptByUid)}` : ''}
+                                          </span>
+                                        </span>
+                                      ) : !isMod ? (
+                                        <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/30 text-[10px] font-semibold text-violet-200 inline-flex items-center gap-1">
+                                          <Clock className="w-2.5 h-2.5" />
+                                          <span>Temporary</span>
+                                        </span>
+                                      ) : null}
+                                      {!isMod &&
+                                        (tm.seenAt ? (
+                                          <CheckCheck className="w-3.5 h-3.5 text-[#4ADE80]" aria-label="Seen" />
+                                        ) : tm.deliveredAt ? (
+                                          <CheckCheck className="w-3.5 h-3.5 text-zinc-300" aria-label="Delivered" />
+                                        ) : (
+                                          <Check className="w-3.5 h-3.5 text-zinc-500" aria-label="Sent" />
+                                        ))}
+                                    </div>
+                                  </div>
+                                  <p className="text-xs text-zinc-100 break-words">{tm.text}</p>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {activeSelectedCall.status !== 'ended' && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const draft = (callNoticeDrafts[activeSelectedCall.callId] || '').trim();
+                              if (!draft) return;
+                              void runServerAction(
+                                `cann_call_${activeSelectedCall.callId}`,
+                                {
+                                  action: 'call:announce',
+                                  callId: activeSelectedCall.callId,
+                                  text: draft,
+                                },
+                                {
+                                  action: 'call:announce',
+                                  targetType: 'room',
+                                  targetId: activeSelectedCall.callId,
+                                  details: `Posted moderator notice in 1:1 call: "${draft}"`,
+                                },
+                                'Moderator notice sent to call chat'
+                              ).then(() => {
+                                setCallNoticeDrafts((prev) => ({
+                                  ...prev,
+                                  [activeSelectedCall.callId]: '',
+                                }));
+                              });
+                            }}
+                            className="p-3 border-t border-white/[0.06] bg-[#12141C] flex items-center gap-2 shrink-0"
+                          >
+                            <input
+                              type="text"
+                              maxLength={240}
+                              value={callNoticeDrafts[activeSelectedCall.callId] || ''}
+                              onChange={(e) =>
+                                setCallNoticeDrafts((prev) => ({
+                                  ...prev,
+                                  [activeSelectedCall.callId]: e.target.value,
+                                }))
+                              }
+                              placeholder="Send moderator notice into live call chat..."
+                              className="flex-1 min-w-0 h-8 px-3 rounded-lg bg-[#0F1117] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400"
+                            />
+                            <button
+                              type="submit"
+                              disabled={
+                                !(callNoticeDrafts[activeSelectedCall.callId] || '').trim() ||
+                                busyKey === `cann_call_${activeSelectedCall.callId}`
+                              }
+                              className="h-8 px-3 rounded-lg bg-emerald-400 text-zinc-950 font-semibold text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+                            >
+                              <Send className="w-3 h-3" />
+                              <span>Send Notice</span>
+                            </button>
+                          </form>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              </section>
+            ) : messageViewMode === 'deleted_archive' ? (
               <section className="rounded-xl bg-[#13151C] border border-white/[0.08] overflow-hidden">
                 <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between">
                   <div>
@@ -2004,7 +2394,8 @@ export const AdminConsoleModal: React.FC<AdminConsoleModalProps> = ({
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {activeTab === 'reports' && (
           <div className="space-y-5">

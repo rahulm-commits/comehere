@@ -2,6 +2,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUp,
+  Bookmark,
+  BookmarkCheck,
   Check,
   CheckCheck,
   ChevronLeft,
@@ -11,6 +13,7 @@ import {
   Flag,
   Forward,
   Image as ImageIcon,
+  KeyRound,
   Loader2,
   Lock,
   Mic,
@@ -61,6 +64,7 @@ import {
 import { notifyRecipientMessagePush } from '../lib/callNotification';
 import {
   ConversationRecord,
+  MessageAccessGrantRecord,
   MessageRecord,
   PublicProfile,
   ReactionRecord,
@@ -87,10 +91,15 @@ import {
 import { StickerSavePayload, StickerStudioModal } from './stickers/StickerStudioModal';
 import { StickerImportModal } from './stickers/StickerImportModal';
 import { renderTextWithLinks } from '../lib/linkify';
+import {
+  formatVoiceClock,
+  isAudioMediaUrl,
+  VoiceMessagePlayer,
+  WAVEFORM_BAR_COUNT,
+} from './VoiceMessagePlayer';
 
 const MAX_VOICE_SECONDS = 42;
 const MAX_MEDIA_DATAURL_CHARS = 340000;
-const WAVEFORM_BAR_COUNT = 28;
 const CANCEL_DRAG_THRESHOLD_PX = -72;
 const LOCK_DRAG_THRESHOLD_PX = -48;
 const MESSAGE_ACTION_WINDOW_MS = 60 * 60 * 1000;
@@ -116,18 +125,6 @@ const MORE_MESSAGE_REACTIONS = [
   '😈',
   '🫡',
 ];
-
-function formatClock(totalSeconds: number): string {
-  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '0:00';
-  const secs = Math.floor(totalSeconds);
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-function isAudioMediaUrl(url?: string): boolean {
-  return Boolean(url && url.startsWith('data:audio/'));
-}
 
 function pickAudioMimeType(): string {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
@@ -161,22 +158,6 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function fallbackPeaksFromSeed(seedStr: string, count = WAVEFORM_BAR_COUNT): number[] {
-  let hash = 2166136261;
-  for (let i = 0; i < Math.min(seedStr.length, 160); i++) {
-    hash ^= seedStr.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const peaks: number[] = [];
-  for (let i = 0; i < count; i++) {
-    hash ^= (i + 1) * 31;
-    hash = Math.imul(hash, 16777619);
-    const val = ((hash >>> 0) % 72) + 20;
-    peaks.push(val / 100);
-  }
-  return peaks;
-}
-
 function downsampleLevels(samples: number[], count = WAVEFORM_BAR_COUNT): number[] {
   if (samples.length === 0) {
     return Array.from({ length: count }, (_, idx) => 0.25 + ((idx * 7) % 5) * 0.12);
@@ -194,247 +175,6 @@ function downsampleLevels(samples: number[], count = WAVEFORM_BAR_COUNT): number
   }
   return out;
 }
-
-interface DecodedWaveform {
-  peaks: number[];
-  duration: number;
-}
-
-const decodedWaveformCache = new Map<string, DecodedWaveform>();
-let sharedDecodeCtx: AudioContext | null = null;
-
-function getSharedDecodeContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null;
-  if (sharedDecodeCtx && sharedDecodeCtx.state !== 'closed') return sharedDecodeCtx;
-  const Ctor =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctor) return null;
-  try {
-    sharedDecodeCtx = new Ctor();
-    return sharedDecodeCtx;
-  } catch {
-    return null;
-  }
-}
-
-async function decodeWaveformFromDataUrl(src: string): Promise<DecodedWaveform | null> {
-  const cached = decodedWaveformCache.get(src);
-  if (cached) return cached;
-
-  const ctx = getSharedDecodeContext();
-  if (!ctx) return null;
-
-  try {
-    const commaIdx = src.indexOf(',');
-    if (commaIdx === -1) return null;
-    const base64 = src.slice(commaIdx + 1);
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
-    const channel = buffer.getChannelData(0);
-    const peaks: number[] = [];
-    const blockSize = Math.max(1, Math.floor(channel.length / WAVEFORM_BAR_COUNT));
-    let maxPeak = 0.01;
-
-    for (let i = 0; i < WAVEFORM_BAR_COUNT; i++) {
-      const start = i * blockSize;
-      const end = Math.min(channel.length, start + blockSize);
-      let peak = 0;
-      const stride = Math.max(1, Math.floor((end - start) / 48));
-      for (let j = start; j < end; j += stride) {
-        const abs = Math.abs(channel[j]);
-        if (abs > peak) peak = abs;
-      }
-      if (peak > maxPeak) maxPeak = peak;
-      peaks.push(peak);
-    }
-
-    const normalized = peaks.map((p) =>
-      Math.min(1, Math.max(0.18, Math.pow(p / maxPeak, 0.72)))
-    );
-    const result: DecodedWaveform = {
-      peaks: normalized,
-      duration: Number.isFinite(buffer.duration) ? buffer.duration : 0,
-    };
-    decodedWaveformCache.set(src, result);
-    return result;
-  } catch {
-    return null;
-  }
-}
-
-const VoiceMessagePlayer: React.FC<{ src: string; isMine: boolean }> = ({ src, isMine }) => {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [playbackRate, setPlaybackRate] = useState<1 | 1.5 | 2>(1);
-  const [peaks, setPeaks] = useState<number[]>(() => fallbackPeaksFromSeed(src));
-
-  useEffect(() => {
-    setPlaying(false);
-    setCurrentTime(0);
-    setDuration(0);
-    setPlaybackRate(1);
-    setPeaks(fallbackPeaksFromSeed(src));
-
-    let cancelled = false;
-    void decodeWaveformFromDataUrl(src).then((res) => {
-      if (cancelled || !res) return;
-      setPeaks(res.peaks);
-      if (res.duration > 0) {
-        setDuration(res.duration);
-      }
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [src]);
-
-  useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.playbackRate = playbackRate;
-    }
-  }, [playbackRate]);
-
-  const togglePlay = () => {
-    const el = audioRef.current;
-    if (!el) return;
-    if (playing) {
-      el.pause();
-      setPlaying(false);
-    } else {
-      el.playbackRate = playbackRate;
-      el.play()
-        .then(() => setPlaying(true))
-        .catch(() => setPlaying(false));
-    }
-  };
-
-  const handleSeekByFraction = (fraction: number) => {
-    const el = audioRef.current;
-    const total = Number.isFinite(duration) && duration > 0 ? duration : el?.duration || 0;
-    if (!el || !Number.isFinite(total) || total <= 0) return;
-    const clamped = Math.min(1, Math.max(0, fraction));
-    el.currentTime = clamped * total;
-    setCurrentTime(el.currentTime);
-  };
-
-  const cycleSpeed = () => {
-    setPlaybackRate((prev) => (prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1));
-  };
-
-  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  const progress = safeDuration > 0 ? Math.min(1, currentTime / safeDuration) : 0;
-  const displayTime =
-    playing || currentTime > 0
-      ? formatClock(safeDuration > 0 ? Math.max(0, safeDuration - currentTime) : currentTime)
-      : formatClock(safeDuration);
-
-  return (
-    <div className="flex items-center gap-2.5 min-w-[220px] sm:min-w-[250px] py-0.5 select-none">
-      <audio
-        ref={audioRef}
-        src={src}
-        preload="metadata"
-        onLoadedMetadata={(e) => {
-          const d = e.currentTarget.duration;
-          if (Number.isFinite(d) && d > 0) setDuration(d);
-        }}
-        onDurationChange={(e) => {
-          const d = e.currentTarget.duration;
-          if (Number.isFinite(d) && d > 0) setDuration(d);
-        }}
-        onTimeUpdate={(e) => {
-          setCurrentTime(e.currentTarget.currentTime);
-        }}
-        onEnded={() => {
-          setPlaying(false);
-          setCurrentTime(0);
-        }}
-      />
-
-      <button
-        type="button"
-        onClick={togglePlay}
-        aria-label={playing ? 'Pause voice message' : 'Play voice message'}
-        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer active:scale-95 transition-transform ${
-          isMine
-            ? 'bg-white text-violet-700 hover:bg-zinc-100'
-            : 'bg-violet-500 text-white hover:bg-violet-400'
-        }`}
-      >
-        {playing ? (
-          <Pause className="w-4 h-4 fill-current" />
-        ) : (
-          <Play className="w-4 h-4 ml-0.5 fill-current" />
-        )}
-      </button>
-
-      <div className="flex-1 min-w-0 flex flex-col gap-1">
-        <div
-          role="slider"
-          tabIndex={0}
-          aria-label="Voice message waveform"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(safeDuration || 1)}
-          aria-valuenow={Math.round(currentTime)}
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const frac = (e.clientX - rect.left) / Math.max(1, rect.width);
-            handleSeekByFraction(frac);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowRight') handleSeekByFraction(progress + 0.1);
-            if (e.key === 'ArrowLeft') handleSeekByFraction(progress - 0.1);
-          }}
-          className="h-7 flex items-center gap-[2.5px] cursor-pointer"
-        >
-          {peaks.map((amp, idx) => {
-            const barFrac = (idx + 0.5) / peaks.length;
-            const active = barFrac <= progress;
-            return (
-              <span
-                key={idx}
-                style={{ height: `${Math.round(amp * 100)}%` }}
-                className={`flex-1 min-w-[2px] rounded-full transition-colors duration-100 ${
-                  active
-                    ? isMine
-                      ? 'bg-white'
-                      : 'bg-violet-400'
-                    : isMine
-                      ? 'bg-white/35'
-                      : 'bg-white/20'
-                }`}
-              />
-            );
-          })}
-        </div>
-
-        <div className="flex items-center justify-between text-[11px] font-mono-tabular leading-none">
-          <span className={isMine ? 'text-white/85' : 'text-zinc-400'}>{displayTime}</span>
-          <button
-            type="button"
-            onClick={cycleSpeed}
-            aria-label={`Playback speed ${playbackRate}x`}
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
-              isMine
-                ? 'bg-white/20 hover:bg-white/30 text-white'
-                : 'bg-white/10 hover:bg-white/20 text-zinc-200'
-            }`}
-          >
-            {playbackRate}x
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-};
 
 interface ChatViewProps {
   currentUser: PublicProfile;
@@ -465,12 +205,20 @@ interface ChatViewProps {
     error?: string | null;
   } | null;
   onSendActiveCallChat?: (text: string) => void;
+  onMarkActiveCallChatSeen?: () => void;
+  onKeepActiveCallChat?: (msg: RoomChatMessage) => Promise<void> | void;
   onReportConversation?: (
     targetUid: string,
     conversationId: string,
     summary: string,
     reason: string
   ) => Promise<void>;
+  messageAccessPendingCount?: number;
+  sharedMessageGrantsCount?: number;
+  onOpenMessageAccess?: () => void;
+  getMessageAccessGrant?: (ownerUid: string) => MessageAccessGrantRecord | null;
+  onAskMessageAccess?: (peer: PublicProfile) => Promise<void> | void;
+  onOpenSharedMessages?: (grant: MessageAccessGrantRecord) => void;
 }
 
 function getMessageCreatedMs(msg: MessageRecord): number | null {
@@ -541,7 +289,7 @@ function summarizeMessage(msg: MessageRecord): string {
     const parsed = parseCallEvent(msg.callEvent);
     if (parsed) {
       const kind = parsed.mode === 'video' ? 'Video call' : 'Voice call';
-      if (parsed.outcome === 'completed') return `${kind} · ${formatClock(parsed.durationSec)}`;
+      if (parsed.outcome === 'completed') return `${kind} · ${formatVoiceClock(parsed.durationSec)}`;
       if (parsed.outcome === 'declined') return `Declined ${kind.toLowerCase()}`;
       if (parsed.outcome === 'missed') return `Missed ${kind.toLowerCase()}`;
       return `Canceled ${kind.toLowerCase()}`;
@@ -611,11 +359,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onEnsureConversation,
   activeCall,
   onSendActiveCallChat,
+  onMarkActiveCallChatSeen,
+  onKeepActiveCallChat,
   onReportConversation,
+  messageAccessPendingCount = 0,
+  sharedMessageGrantsCount = 0,
+  onOpenMessageAccess,
+  getMessageAccessGrant,
+  onAskMessageAccess,
+  onOpenSharedMessages,
 }) => {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [text, setText] = useState('');
   const [tempCallSendMode, setTempCallSendMode] = useState(false);
+  const [keepingTempIds, setKeepingTempIds] = useState<Record<string, boolean>>({});
+  const [tempActionMsg, setTempActionMsg] = useState<RoomChatMessage | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -700,6 +458,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const prevVisibleCountRef = useRef<number>(0);
   const prevLastMsgIdRef = useRef<string | null>(null);
   const prevTempCallCountRef = useRef<number>(0);
+  const autoTempCallIdRef = useRef<string | null>(null);
+  const optimisticCreatedMsRef = useRef<Map<string, number>>(new Map());
+  const onMarkActiveCallChatSeenRef = useRef(onMarkActiveCallChatSeen);
+  onMarkActiveCallChatSeenRef.current = onMarkActiveCallChatSeen;
   const initialPinUntilRef = useRef<number>(0);
   const forceScrollBottomUntilRef = useRef<number>(0);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -779,11 +541,46 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const activeCallMessages = isOnCallWithPeer && activeCall ? activeCall.messages : [];
 
   useEffect(() => {
-    if (!isOnCallWithPeer) {
+    if (!isOnCallWithPeer || !activeCall?.callId) {
+      autoTempCallIdRef.current = null;
       setTempCallSendMode(false);
+      setTempActionMsg(null);
+      setKeepingTempIds({});
       prevTempCallCountRef.current = 0;
+      return;
+    }
+    if (autoTempCallIdRef.current !== activeCall.callId) {
+      autoTempCallIdRef.current = activeCall.callId;
+      setTempCallSendMode(true);
+      setStickerDrawerOpen(false);
     }
   }, [isOnCallWithPeer, activeCall?.callId]);
+
+  useEffect(() => {
+    if (tempCallSendMode) {
+      setStickerDrawerOpen(false);
+    }
+  }, [tempCallSendMode]);
+
+  useEffect(() => {
+    if (!selectedConvo || !isOnCallWithPeer) return;
+    const markSeenIfVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const hasUnseenTemp = activeCallMessages.some(
+        (m) => m.uid !== currentUser.uid && m.uid !== 'moderator' && !m.seenAt
+      );
+      if (hasUnseenTemp) {
+        onMarkActiveCallChatSeenRef.current?.();
+      }
+    };
+    markSeenIfVisible();
+    window.addEventListener('focus', markSeenIfVisible);
+    document.addEventListener('visibilitychange', markSeenIfVisible);
+    return () => {
+      window.removeEventListener('focus', markSeenIfVisible);
+      document.removeEventListener('visibilitychange', markSeenIfVisible);
+    };
+  }, [selectedConvo?.id, isOnCallWithPeer, activeCallMessages, currentUser.uid]);
 
   const markingReceiptsRef = useRef<Set<string>>(new Set());
   const lastTypingSentAtRef = useRef<number>(0);
@@ -1169,6 +966,96 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return true;
   });
 
+  const messagesById = new Map<string, MessageRecord>();
+  for (const m of visibleMessages) {
+    messagesById.set(m.id, m);
+  }
+
+  // While the call is active, any kept temporary message remains strictly in-place inside
+  // the temporary timeline so it stays between surrounding temporary messages; once the call
+  // cuts, the Firestore record stays in visibleMessages permanently.
+  const suppressedKeptIds = new Set<string>();
+  if (isOnCallWithPeer) {
+    for (const tm of activeCallMessages) {
+      if (tm.keptPermanent && tm.keptMessageId) {
+        suppressedKeptIds.add(tm.keptMessageId);
+      }
+    }
+  }
+
+  let maxKnownSortMs = 0;
+  for (const m of visibleMessages) {
+    const ms = getMessageCreatedMs(m);
+    if (ms !== null && ms > maxKnownSortMs) maxKnownSortMs = ms;
+  }
+  for (const tm of activeCallMessages) {
+    if (tm.createdAt > maxKnownSortMs) maxKnownSortMs = tm.createdAt;
+  }
+
+  type ChatTimelineItem =
+    | { kind: 'saved'; key: string; sortMs: number; seq: number; msg: MessageRecord }
+    | { kind: 'temp'; key: string; sortMs: number; seq: number; tm: RoomChatMessage };
+
+  const timelineItems: ChatTimelineItem[] = [];
+  visibleMessages.forEach((msg, idx) => {
+    if (suppressedKeptIds.has(msg.id)) return;
+    const serverMs = getMessageCreatedMs(msg);
+    let sortMs: number;
+    if (serverMs !== null) {
+      sortMs = serverMs;
+      optimisticCreatedMsRef.current.delete(msg.id);
+    } else {
+      const existingFallback = optimisticCreatedMsRef.current.get(msg.id);
+      if (existingFallback !== undefined) {
+        sortMs = existingFallback;
+      } else {
+        sortMs = Math.max(Date.now(), maxKnownSortMs + 1);
+        maxKnownSortMs = sortMs;
+        optimisticCreatedMsRef.current.set(msg.id, sortMs);
+      }
+    }
+    timelineItems.push({
+      kind: 'saved',
+      key: msg.id,
+      sortMs,
+      seq: idx,
+      msg,
+    });
+  });
+
+  if (isOnCallWithPeer) {
+    activeCallMessages.forEach((tm, idx) => {
+      timelineItems.push({
+        kind: 'temp',
+        key: `call_temp_${tm.id}`,
+        sortMs: tm.createdAt || Date.now(),
+        seq: visibleMessages.length + idx,
+        tm,
+      });
+    });
+  }
+
+  timelineItems.sort((a, b) => a.sortMs - b.sortMs || a.seq - b.seq);
+
+  const handleKeepTempMessage = async (tm: RoomChatMessage) => {
+    if (!onKeepActiveCallChat || tm.keptPermanent || keepingTempIds[tm.id]) return;
+    setKeepingTempIds((prev) => ({ ...prev, [tm.id]: true }));
+    setSendError(null);
+    try {
+      await onKeepActiveCallChat(tm);
+      flashStatus('Message kept permanently in chat');
+    } catch (err) {
+      console.error('Failed to keep temporary message', err);
+      setSendError('Could not save that message permanently. Please try again.');
+    } finally {
+      setKeepingTempIds((prev) => {
+        const next = { ...prev };
+        delete next[tm.id];
+        return next;
+      });
+    }
+  };
+
   const scrollMessagesToBottom = (smooth = false) => {
     const snap = () => {
       const el = messagesScrollRef.current;
@@ -1190,14 +1077,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const el = messagesScrollRef.current;
     if (!el) return;
 
-    const lastMsg =
-      visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null;
-    const lastId = lastMsg?.id ?? null;
+    const lastItem =
+      timelineItems.length > 0 ? timelineItems[timelineItems.length - 1] : null;
+    const lastKey = lastItem?.key ?? null;
 
     if (initialScrollConvoIdRef.current !== selectedConvo.id) {
       initialScrollConvoIdRef.current = selectedConvo.id;
-      prevVisibleCountRef.current = visibleMessages.length;
-      prevLastMsgIdRef.current = lastId;
+      prevVisibleCountRef.current = timelineItems.length;
+      prevLastMsgIdRef.current = lastKey;
       prevTempCallCountRef.current = activeCallMessages.length;
       initialPinUntilRef.current = Date.now() + 450;
       el.scrollTop = el.scrollHeight;
@@ -1205,20 +1092,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
 
     const appended =
-      visibleMessages.length > prevVisibleCountRef.current ||
-      (lastId !== null && lastId !== prevLastMsgIdRef.current);
-    const tempAppended = activeCallMessages.length > prevTempCallCountRef.current;
+      timelineItems.length > prevVisibleCountRef.current ||
+      (lastKey !== null && lastKey !== prevLastMsgIdRef.current);
 
-    prevVisibleCountRef.current = visibleMessages.length;
-    prevLastMsgIdRef.current = lastId;
+    prevVisibleCountRef.current = timelineItems.length;
+    prevLastMsgIdRef.current = lastKey;
     prevTempCallCountRef.current = activeCallMessages.length;
 
-    if (appended || tempAppended) {
-      const lastTempMsg =
-        activeCallMessages.length > 0 ? activeCallMessages[activeCallMessages.length - 1] : null;
-      const isMine = tempAppended
-        ? lastTempMsg?.uid === currentUser.uid
-        : lastMsg?.senderId === currentUser.uid;
+    if (appended && lastItem) {
+      const isMine =
+        lastItem.kind === 'temp'
+          ? lastItem.tm.uid === currentUser.uid
+          : lastItem.msg.senderId === currentUser.uid;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const forceScroll = Date.now() < forceScrollBottomUntilRef.current;
       if (isMine || forceScroll) {
@@ -1227,7 +1112,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
       }
     }
-  }, [selectedConvo?.id, visibleMessages, currentUser.uid, activeCallMessages.length]);
+  }, [selectedConvo?.id, timelineItems.length, timelineItems[timelineItems.length - 1]?.key, currentUser.uid, activeCallMessages.length]);
 
   const sendMessage = async (payloadText: string, mediaUrl = '', customLastMessage?: string) => {
     if (!selectedConvo) return;
@@ -2314,7 +2199,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
         {/* Conversations List */}
         <div className="space-y-3">
-          <h2 className="font-display text-lg font-bold text-white">Conversations</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-lg font-bold text-white">Conversations</h2>
+            {onOpenMessageAccess && (
+              <button
+                type="button"
+                onClick={onOpenMessageAccess}
+                className="min-h-[34px] px-3 rounded-full bg-[#171A24] hover:bg-[#1F2433] border border-white/10 text-xs font-semibold text-zinc-100 flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-violet-300" />
+                <span>Message Access</span>
+                {(messageAccessPendingCount > 0 || sharedMessageGrantsCount > 0) && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                      messageAccessPendingCount > 0
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'bg-emerald-500/25 text-emerald-300'
+                    }`}
+                  >
+                    {messageAccessPendingCount > 0
+                      ? messageAccessPendingCount
+                      : sharedMessageGrantsCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
           {visibleConversations.length === 0 ? (
             <div className="bg-[#14161D] border border-white/[0.08] rounded-3xl p-6 text-center space-y-2">
               <p className="text-sm font-semibold text-white">No conversations yet</p>
@@ -2672,12 +2582,231 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
 
+            {/* Top Call-Mode Status Banner (pinned directly under Thread Header when on call) */}
+            {isOnCallWithPeer && onSendActiveCallChat && (
+              <div
+                className={`px-3 sm:px-4 py-1.5 border-b flex items-center justify-between gap-2 shrink-0 transition-colors ${
+                  tempCallSendMode
+                    ? 'bg-violet-500/12 border-violet-400/25'
+                    : 'bg-[#151822] border-white/[0.06]'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {tempCallSendMode ? (
+                    <Clock className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  )}
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <span
+                      className={`text-[11px] font-bold shrink-0 ${
+                        tempCallSendMode ? 'text-violet-200' : 'text-zinc-100'
+                      }`}
+                    >
+                      {tempCallSendMode ? 'Temporary mode' : 'Normal mode'}
+                    </span>
+                    <span className="text-[11px] text-zinc-400 truncate">
+                      {tempCallSendMode
+                        ? '· Auto-deletes when call ends'
+                        : '· Saved permanently in chat'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 p-0.5 rounded-full bg-[#0E1017] border border-white/10 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setTempCallSendMode(false)}
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
+                      !tempCallSendMode
+                        ? 'bg-[#25293A] text-white'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Normal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTempCallSendMode(true);
+                      setTimeout(() => textInputRef.current?.focus(), 20);
+                    }}
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                      tempCallSendMode
+                        ? 'bg-violet-600 text-white'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    <span>Temp</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Messages Scroll Area */}
             <div
               ref={messagesScrollRef}
               className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-4 py-3 space-y-1.5 select-none"
             >
-              {visibleMessages.map((msg) => {
+              {timelineItems.map((item) => {
+                if (item.kind === 'temp') {
+                  const tm = item.tm;
+                  const isMineTemp = tm.uid === currentUser.uid;
+                  const isModTemp = tm.uid === 'moderator';
+                  const isKept = Boolean(tm.keptPermanent);
+                  const isKeeping = Boolean(keepingTempIds[tm.id]);
+                  const linkedKeptMsg =
+                    isKept && tm.keptMessageId ? messagesById.get(tm.keptMessageId) : undefined;
+                  const isTempSeen = Boolean(
+                    tm.seenAt ||
+                      (isKept && tm.keptByUid === currentUser.uid && linkedKeptMsg?.seenAt)
+                  );
+                  const isTempDelivered = Boolean(
+                    tm.deliveredAt ||
+                      (isKept && tm.keptByUid === currentUser.uid && linkedKeptMsg?.deliveredAt)
+                  );
+
+                  return (
+                    <div
+                      key={item.key}
+                      onContextMenu={(e) => {
+                        if (isModTemp) return;
+                        e.preventDefault();
+                        setTempActionMsg(tm);
+                      }}
+                      className={`relative flex items-center group ${
+                        isModTemp
+                          ? 'justify-center'
+                          : isMineTemp
+                            ? 'justify-end'
+                            : 'justify-start'
+                      }`}
+                    >
+                      <div
+                        className={`flex items-center gap-1.5 max-w-[82%] ${
+                          isMineTemp ? 'flex-row-reverse' : 'flex-row'
+                        }`}
+                      >
+                        <div
+                          onClick={() => {
+                            if (!isModTemp) setTempActionMsg(tm);
+                          }}
+                          title={
+                            isKept
+                              ? 'Kept permanently in chat'
+                              : 'Temporary call message — tap to keep permanently or copy'
+                          }
+                          className={`rounded-[18px] px-3 py-1.5 select-text border transition-colors ${
+                            isModTemp
+                              ? 'bg-amber-500/15 border-dashed border-amber-400/40 text-amber-100 text-center'
+                              : isKept
+                                ? isMineTemp
+                                  ? 'bg-gradient-to-br from-violet-600/90 to-indigo-600/90 border-emerald-400/55 text-white rounded-br-[5px] shadow-sm cursor-pointer'
+                                  : 'bg-[#191C26] border-emerald-400/45 text-zinc-100 rounded-bl-[5px] cursor-pointer'
+                                : isMineTemp
+                                  ? 'bg-violet-600/25 border-dashed border-violet-400/50 text-white rounded-br-[5px] cursor-pointer hover:border-violet-300/75'
+                                  : 'bg-[#171C28]/90 border-dashed border-emerald-400/35 text-zinc-100 rounded-bl-[5px] cursor-pointer hover:border-emerald-300/60'
+                          }`}
+                        >
+                          {!isMineTemp && !isModTemp && (
+                            <p className="text-[10px] font-bold text-emerald-300 mb-0.5">
+                              {tm.displayName}
+                            </p>
+                          )}
+                          <div className="text-[13.5px] leading-[1.35] break-words after:content-[''] after:block after:clear-both">
+                            <span className="whitespace-pre-wrap">
+                              {renderTextWithLinks(
+                                tm.text,
+                                isMineTemp
+                                  ? 'underline underline-offset-2 text-sky-200 hover:text-white break-all'
+                                  : 'underline underline-offset-2 text-sky-400 hover:text-sky-300 break-all'
+                              )}
+                            </span>
+                            <span
+                              className={`float-right ml-2.5 mt-[3px] inline-flex items-center gap-1 text-[10px] leading-none whitespace-nowrap select-none ${
+                                isMineTemp ? 'text-white/80' : 'text-zinc-400'
+                              }`}
+                            >
+                              {isKept ? (
+                                <BookmarkCheck
+                                  className="w-2.5 h-2.5 text-emerald-300 shrink-0"
+                                  aria-label="Kept permanently"
+                                />
+                              ) : (
+                                <Clock
+                                  className="w-2.5 h-2.5 shrink-0"
+                                  aria-label="Temporary message"
+                                />
+                              )}
+                              <span className="font-mono-tabular">
+                                {new Date(tm.createdAt).toLocaleTimeString([], {
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                              {isMineTemp &&
+                                !isModTemp &&
+                                (isTempSeen ? (
+                                  <CheckCheck
+                                    className="w-3.5 h-3.5 text-[#4ADE80] shrink-0"
+                                    aria-label="Seen"
+                                  />
+                                ) : isTempDelivered ? (
+                                  <CheckCheck
+                                    className="w-3.5 h-3.5 text-white/80 shrink-0"
+                                    aria-label="Delivered"
+                                  />
+                                ) : (
+                                  <Check
+                                    className="w-3.5 h-3.5 text-white/75 shrink-0"
+                                    aria-label="Sent"
+                                  />
+                                ))}
+                            </span>
+                          </div>
+                        </div>
+
+                        {!isModTemp && (
+                          <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-1 shrink-0 transition-opacity">
+                            {!isKept && onKeepActiveCallChat && (
+                              <button
+                                type="button"
+                                disabled={isKeeping}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleKeepTempMessage(tm);
+                                }}
+                                aria-label="Keep message permanently"
+                                title="Keep permanently in chat"
+                                className="w-7 h-7 rounded-full bg-[#1C1F2B] hover:bg-emerald-500/25 text-zinc-300 hover:text-emerald-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                              >
+                                {isKeeping ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Bookmark className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setTempActionMsg(tm);
+                              }}
+                              aria-label="Temporary message options"
+                              className="w-7 h-7 rounded-full bg-[#1C1F2B] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer"
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
+                const msg = item.msg;
                 const isMine = msg.senderId === currentUser.uid;
                 const dragX = swipeOffsets[msg.id] || 0;
                 const isDeleted = Boolean(msg.deletedForEveryone);
@@ -2768,7 +2897,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                     parsedCall.mode === 'video' ? 'video' : 'voice'
                                   } call`;
                           const subtitleText = isCompleted
-                            ? formatClock(parsedCall.durationSec)
+                            ? formatVoiceClock(parsedCall.durationSec)
                             : 'Tap to call back';
                           const CallDirectionIcon = !isCompleted
                             ? PhoneMissed
@@ -3168,103 +3297,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </div>
                 </div>
               )}
-
-              {/* Live In-Call Temporary Messages (Synced with Call Screen, Auto-Deleted When Call Cuts) */}
-              {isOnCallWithPeer && activeCallMessages.length > 0 && (
-                <div className="pt-3 pb-1 space-y-2">
-                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-violet-500/10 border border-dashed border-violet-400/35">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <Clock className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-                      <span className="text-[11px] font-semibold text-violet-200 truncate">
-                        In-call temporary messages · Auto-deletes when call ends
-                      </span>
-                    </div>
-                    {onSendActiveCallChat && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTempCallSendMode(true);
-                          setTimeout(() => textInputRef.current?.focus(), 20);
-                        }}
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 cursor-pointer transition-colors ${
-                          tempCallSendMode
-                            ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
-                            : 'bg-violet-600 hover:bg-violet-500 text-white'
-                        }`}
-                      >
-                        {tempCallSendMode ? 'Temp mode ON' : 'Reply temp'}
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="space-y-1.5">
-                    {activeCallMessages.map((tm) => {
-                      const isMineTemp = tm.uid === currentUser.uid;
-                      const isModTemp = tm.uid === 'moderator';
-                      return (
-                        <div
-                          key={`call_temp_${tm.id}`}
-                          className={`flex ${
-                            isModTemp
-                              ? 'justify-center'
-                              : isMineTemp
-                                ? 'justify-end'
-                                : 'justify-start'
-                          }`}
-                        >
-                          <div
-                            onClick={() => {
-                              if (!isModTemp && onSendActiveCallChat) {
-                                setTempCallSendMode(true);
-                                setTimeout(() => textInputRef.current?.focus(), 20);
-                              }
-                            }}
-                            title="Temporary call message — disappears automatically when call ends"
-                            className={`max-w-[82%] rounded-[18px] px-3 py-1.5 border border-dashed select-text ${
-                              isModTemp
-                                ? 'bg-amber-500/15 border-amber-400/40 text-amber-100 text-center'
-                                : isMineTemp
-                                  ? 'bg-violet-600/25 border-violet-400/50 text-white rounded-br-[5px]'
-                                  : 'bg-[#171C28]/90 border-emerald-400/35 text-zinc-100 rounded-bl-[5px] cursor-pointer hover:border-emerald-300/60'
-                            }`}
-                          >
-                            {!isMineTemp && !isModTemp && (
-                              <p className="text-[10px] font-bold text-emerald-300 mb-0.5">
-                                {tm.displayName}
-                              </p>
-                            )}
-                            <div className="text-[13.5px] leading-[1.35] break-words after:content-[''] after:block after:clear-both">
-                              <span className="whitespace-pre-wrap">
-                                {renderTextWithLinks(
-                                  tm.text,
-                                  isMineTemp
-                                    ? 'underline underline-offset-2 text-sky-200 hover:text-white break-all'
-                                    : 'underline underline-offset-2 text-sky-400 hover:text-sky-300 break-all'
-                                )}
-                              </span>
-                              <span
-                                className={`float-right ml-2.5 mt-[3px] inline-flex items-center gap-1 text-[10px] leading-none whitespace-nowrap select-none ${
-                                  isMineTemp ? 'text-violet-200/85' : 'text-zinc-400'
-                                }`}
-                              >
-                                <Clock className="w-2.5 h-2.5 shrink-0" />
-                                <span>Temp</span>
-                                <span>·</span>
-                                <span className="font-mono-tabular">
-                                  {new Date(tm.createdAt).toLocaleTimeString([], {
-                                    hour: 'numeric',
-                                    minute: '2-digit',
-                                  })}
-                                </span>
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
             </div>
 
             {statusNotice && (
@@ -3401,51 +3433,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             {/* Composer */}
             <div className="relative border-t border-white/[0.06] bg-[#12141C] shrink-0">
-              {/* Active Call Temporary Chat Mode Switcher */}
-              {isOnCallWithPeer &&
-                onSendActiveCallChat &&
-                !editingMessage &&
-                !pendingPhoto &&
-                voiceState === 'idle' && (
-                  <div className="px-3 py-1.5 border-b border-white/[0.06] bg-[#151824] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                      <span className="text-[11px] text-zinc-300 truncate">
-                        {tempCallSendMode
-                          ? 'Temp mode · syncs to call screen & clears on hangup'
-                          : 'On call · switch to Temp to reply in call chat'}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1 p-0.5 rounded-full bg-[#0E1017] border border-white/10 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setTempCallSendMode(false)}
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
-                          !tempCallSendMode
-                            ? 'bg-[#25293A] text-white'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        Saved
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTempCallSendMode(true);
-                          setTimeout(() => textInputRef.current?.focus(), 20);
-                        }}
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                          tempCallSendMode
-                            ? 'bg-violet-600 text-white'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        <Clock className="w-3 h-3" />
-                        <span>Temp</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
               {isOnCallWithPeer && activeCall?.error && (
                 <p className="px-3.5 py-1 text-[11px] text-rose-300 bg-rose-500/10 border-b border-rose-500/20">
                   {activeCall.error}
@@ -3489,7 +3476,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         voiceSeconds >= 36 ? 'text-amber-300' : 'text-white'
                       }`}
                     >
-                      {formatClock(voiceSeconds)}
+                      {formatVoiceClock(voiceSeconds)}
                     </span>
                     <div className="flex-1 min-w-0 h-6 flex items-center gap-[2.5px] overflow-hidden">
                       {liveWaveBars.map((level, idx) => (
@@ -3607,7 +3594,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
 
                     <span className="font-mono-tabular text-xs font-semibold text-zinc-200 pr-1.5 shrink-0">
-                      {formatClock(voiceSeconds)}
+                      {formatVoiceClock(voiceSeconds)}
                     </span>
                   </div>
 
@@ -3660,7 +3647,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500" />
                         </span>
                         <span className="font-mono-tabular text-xs font-bold text-white">
-                          {formatClock(voiceSeconds)}
+                          {formatVoiceClock(voiceSeconds)}
                         </span>
                       </div>
 
@@ -3855,6 +3842,100 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </>
         )}
       </div>
+
+      {/* Temporary Call Message Action Sheet */}
+      {tempActionMsg && (
+        <div
+          onClick={() => setTempActionMsg(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-4 space-y-3 shadow-2xl"
+          >
+            <div className="px-3 py-2.5 rounded-2xl bg-[#1B1F2C] border border-white/[0.06] flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold text-zinc-400 inline-flex items-center gap-1">
+                  {tempActionMsg.keptPermanent ? (
+                    <BookmarkCheck className="w-3 h-3 text-emerald-300" />
+                  ) : (
+                    <Clock className="w-3 h-3 text-violet-300" />
+                  )}
+                  <span>
+                    {tempActionMsg.uid === currentUser.uid
+                      ? 'Your message'
+                      : tempActionMsg.displayName || peerProfile?.displayName || 'Call message'}
+                  </span>
+                </p>
+                <p className="text-sm text-white truncate mt-0.5">{tempActionMsg.text}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTempActionMsg(null)}
+                aria-label="Close message actions"
+                className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {tempActionMsg.keptPermanent ? (
+                <div className="w-full min-h-[44px] px-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-sm font-semibold flex items-center gap-3">
+                  <BookmarkCheck className="w-4 h-4 shrink-0" />
+                  <span>Saved permanently in chat</span>
+                </div>
+              ) : (
+                onKeepActiveCallChat && (
+                  <button
+                    type="button"
+                    disabled={Boolean(keepingTempIds[tempActionMsg.id])}
+                    onClick={() => {
+                      const target = tempActionMsg;
+                      setTempActionMsg(null);
+                      void handleKeepTempMessage(target);
+                    }}
+                    className="w-full min-h-[44px] px-3.5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-sm font-semibold flex items-center gap-3 cursor-pointer disabled:opacity-50"
+                  >
+                    <Bookmark className="w-4 h-4 shrink-0" />
+                    <span>Keep in chat permanently</span>
+                  </button>
+                )
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  const raw = tempActionMsg.text;
+                  setTempActionMsg(null);
+                  if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                    void navigator.clipboard.writeText(raw).then(() => flashStatus('Copied text'));
+                  }
+                }}
+                className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
+              >
+                <Copy className="w-4 h-4 text-zinc-300" />
+                <span>Copy</span>
+              </button>
+
+              {onSendActiveCallChat && !tempCallSendMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTempActionMsg(null);
+                    setTempCallSendMode(true);
+                    setTimeout(() => textInputRef.current?.focus(), 20);
+                  }}
+                  className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
+                >
+                  <Clock className="w-4 h-4 text-violet-300" />
+                  <span>Switch to temporary mode</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Long-Press Message Action Sheet */}
       {actionMessage && (
@@ -4444,6 +4525,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
           profile={peerProfile}
           isOnline={isPeerOnline}
           lastSeenMs={peerLastSeenMs}
+          messageAccessGrant={getMessageAccessGrant?.(peerProfile.uid) || null}
+          onAskMessageAccess={onAskMessageAccess}
+          onOpenSharedMessages={onOpenSharedMessages}
           onClose={() => setPeerProfileOpen(false)}
           onStartDirectCall={onStartDirectCall}
           onReportProfile={

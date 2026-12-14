@@ -53,6 +53,11 @@ import {
 } from '../lib/callNotification';
 import { createLensPipeline, LENS_OPTIONS, LensId, LensPipeline } from '../lib/videoLenses';
 import {
+  acquire4kMediaStream,
+  boostVideoSdpBitrate,
+  tuneVideoSendersFor4K,
+} from '../lib/videoQuality';
+import {
   FloatingReaction,
   LiveRoomInfo,
   PlatoGameId,
@@ -521,6 +526,8 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
         }
       }
     }
+    const screenIds = new Set(localScreenRef.current?.getTracks().map((t) => t.id) || []);
+    tuneVideoSendersFor4K(pc, screenIds);
   };
 
   const sendOfferToPeer = async (peerUid: string, retryCount = 0) => {
@@ -544,7 +551,14 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
       }
       const offer = await pc.createOffer();
       if (pc.signalingState !== 'stable') return;
-      await pc.setLocalDescription(offer);
+      const boostedOfferSdp = offer.sdp ? boostVideoSdpBitrate(offer.sdp) : offer.sdp;
+      try {
+        await pc.setLocalDescription(
+          boostedOfferSdp ? { type: offer.type, sdp: boostedOfferSdp } : offer
+        );
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
       onSendRtcSignal({
         toUid: peerUid,
         roomId: roomRef.current.id,
@@ -698,8 +712,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
           await camVideoSender.replaceTrack(newTrack).catch(() => {
             needsRenegotiate = true;
           });
+          tuneVideoSendersFor4K(pc, screenTrackIds);
         } else if (targetStream) {
           pc.addTrack(newTrack, targetStream);
+          tuneVideoSendersFor4K(pc, screenTrackIds);
           needsRenegotiate = true;
         }
       } else if (camVideoSender) {
@@ -765,14 +781,15 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     if (!navigator.mediaDevices?.getUserMedia) return;
     let stream: MediaStream | null = null;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: wantVideo ? { facingMode: facingModeRef.current } : false,
+      stream = await acquire4kMediaStream({
+        video: wantVideo,
         audio: wantAudio,
+        facingMode: facingModeRef.current,
       });
     } catch {
       if (wantVideo && wantAudio) {
         try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          stream = await acquire4kMediaStream({ video: false, audio: true });
           setMediaNotice('Camera unavailable — joined stage with audio only.');
         } catch {
           stream = null;
@@ -870,7 +887,14 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
           syncLocalTracksToPc(pc);
           const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
+          const boostedAnswerSdp = answer.sdp ? boostVideoSdpBitrate(answer.sdp) : answer.sdp;
+          try {
+            await pc.setLocalDescription(
+              boostedAnswerSdp ? { type: answer.type, sdp: boostedAnswerSdp } : answer
+            );
+          } catch {
+            await pc.setLocalDescription(answer);
+          }
           onSendRtcSignal({
             toUid: peerUid,
             roomId: roomRef.current.id,
@@ -1044,8 +1068,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     }
     if (!rawMediaRef.current || rawMediaRef.current.getVideoTracks().length === 0) {
       try {
-        const videoStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: facingModeRef.current },
+        const videoStream = await acquire4kMediaStream({
+          video: true,
+          audio: false,
+          facingMode: facingModeRef.current,
         });
         if (!rawMediaRef.current) {
           rawMediaRef.current = videoStream;

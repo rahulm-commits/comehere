@@ -76,6 +76,18 @@ export async function requestNativeDisplayMedia(): Promise<MediaStream> {
       {
         video: {
           displaySurface: 'monitor',
+          width: { ideal: 3840 },
+          height: { ideal: 2160 },
+          frameRate: { ideal: 30, max: 60 },
+        },
+        audio: true,
+        surfaceSwitching: 'include',
+        monitorTypeSurfaces: 'include',
+        selfBrowserSurface: 'exclude',
+      } as DisplayMediaStreamOptions,
+      {
+        video: {
+          displaySurface: 'monitor',
           width: { ideal: 1920 },
           height: { ideal: 1080 },
           frameRate: { ideal: 30 },
@@ -87,8 +99,8 @@ export async function requestNativeDisplayMedia(): Promise<MediaStream> {
       } as DisplayMediaStreamOptions,
       {
         video: {
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          width: { ideal: 3840 },
+          height: { ideal: 2160 },
           frameRate: { ideal: 30 },
         },
         audio: true,
@@ -286,13 +298,15 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
     video.muted = false;
 
     const canvas = document.createElement('canvas');
-    canvas.width = 1280;
-    canvas.height = 720;
+    canvas.width = 1920;
+    canvas.height = 1080;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       URL.revokeObjectURL(url);
       return;
     }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     let rafId = 0;
     let audioCtx: AudioContext | null = null;
@@ -312,7 +326,7 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
 
     video.onloadedmetadata = async () => {
       if (video.videoWidth > 0 && video.videoHeight > 0) {
-        const maxDim = 1280;
+        const maxDim = 3840;
         const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
         canvas.width = Math.max(360, Math.round(video.videoWidth * scale));
         canvas.height = Math.max(360, Math.round(video.videoHeight * scale));
@@ -383,13 +397,15 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
       const img = new Image();
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        canvas.width = 1280;
-        canvas.height = 720;
+        canvas.width = 1920;
+        canvas.height = 1080;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
           URL.revokeObjectURL(url);
           return;
         }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
 
         const paint = () => {
           ctx.fillStyle = '#0B0D14';
@@ -438,10 +454,12 @@ export const StageShareModal: React.FC<StageShareModalProps> = ({
       return img;
     });
     const canvas = document.createElement('canvas');
-    canvas.width = 1280;
-    canvas.height = 720;
+    canvas.width = 1920;
+    canvas.height = 1080;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     let current = slideIdx;
     const paint = () => {

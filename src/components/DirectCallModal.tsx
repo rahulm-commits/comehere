@@ -3,6 +3,11 @@ import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  Bookmark,
+  BookmarkCheck,
+  Check,
+  CheckCheck,
+  Clock,
   Maximize2,
   MessageCircle,
   Mic,
@@ -50,6 +55,13 @@ import {
   StageShareModal,
   StageShareResult,
 } from './StageShareModal';
+import {
+  acquire4kMediaStream,
+  boostVideoSdpBitrate,
+  classifyStreamResolutionTier,
+  tuneVideoSendersFor4K,
+  VideoResolutionTier,
+} from '../lib/videoQuality';
 import { renderTextWithLinks } from '../lib/linkify';
 
 interface DirectCallModalProps {
@@ -68,6 +80,8 @@ interface DirectCallModalProps {
   callChatError?: string | null;
   onClearCallChatError?: () => void;
   onSendCallChat: (text: string) => void;
+  onMarkCallChatSeen?: () => void;
+  onKeepCallChatMessage?: (msg: RoomChatMessage) => Promise<void> | void;
   onAcceptIncoming: (invite: IncomingCallInfo) => void;
   onDeclineIncoming: (invite: IncomingCallInfo) => void;
   onEndCall: () => void;
@@ -135,35 +149,11 @@ async function acquireCallStream(opts: {
   video: boolean;
   facingMode: 'user' | 'environment';
 }): Promise<MediaStream> {
-  const audioConstraints: MediaTrackConstraints = {
-    echoCancellation: true,
-    noiseSuppression: true,
-    autoGainControl: true,
-  };
-  if (!opts.video) {
-    try {
-      return await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-    } catch {
-      return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    }
-  }
-
-  try {
-    return await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: opts.facingMode,
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 },
-      },
-      audio: audioConstraints,
-    });
-  } catch {
-    return await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: opts.facingMode },
-      audio: true,
-    });
-  }
+  return acquire4kMediaStream({
+    video: opts.video,
+    audio: true,
+    facingMode: opts.facingMode,
+  });
 }
 
 export const DirectCallModal: React.FC<DirectCallModalProps> = ({
@@ -176,6 +166,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   callChatError,
   onClearCallChatError,
   onSendCallChat,
+  onMarkCallChatSeen,
+  onKeepCallChatMessage,
   onAcceptIncoming,
   onDeclineIncoming,
   onEndCall,
@@ -203,7 +195,9 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const [isDraggingMini, setIsDraggingMini] = useState(false);
   const [pipWindowOpen, setPipWindowOpen] = useState(false);
   const [rtcRttMs, setRtcRttMs] = useState<number | null>(null);
+  const [keepingMsgId, setKeepingMsgId] = useState<string | null>(null);
   const [netQuality, setNetQuality] = useState<'hd' | 'good' | 'fair' | 'poor'>('hd');
+  const [streamTier, setStreamTier] = useState<VideoResolutionTier>('HD');
   const [chatOpen, setChatOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false
   );
@@ -325,8 +319,15 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
     if (chatOpen && !minimized) {
       setUnreadChatCount(0);
+      let hasUnseenIncoming = false;
       for (const m of callChatMessages) {
         seenCallMsgIdsRef.current.add(m.id);
+        if (m.uid !== currentUser.uid && !m.seenAt) {
+          hasUnseenIncoming = true;
+        }
+      }
+      if (hasUnseenIncoming) {
+        onMarkCallChatSeen?.();
       }
       setTimeout(() => {
         const el = callChatScrollRef.current;
@@ -369,24 +370,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   };
 
   const tuneSenderParameters = (pc: RTCPeerConnection) => {
-    const screenIds = getScreenTrackIds();
-    for (const sender of pc.getSenders()) {
-      if (!sender.track || sender.track.kind !== 'video') continue;
-      const isScreen = screenIds.has(sender.track.id);
-      try {
-        const params = sender.getParameters();
-        if (!params.encodings || params.encodings.length === 0) {
-          params.encodings = [{}];
-        }
-        params.encodings[0].maxBitrate = isScreen ? 2_500_000 : 1_800_000;
-        params.encodings[0].maxFramerate = 30;
-        (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
-          'maintain-resolution';
-        void sender.setParameters(params).catch(() => {});
-      } catch {
-        // Ignore browsers that reject setParameters
-      }
-    }
+    tuneVideoSendersFor4K(pc, getScreenTrackIds());
   };
 
   const syncLocalTracksToPc = (pc: RTCPeerConnection) => {
@@ -552,7 +536,14 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       }
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       if (pc.signalingState !== 'stable') return;
-      await pc.setLocalDescription(offer);
+      const boostedOfferSdp = offer.sdp ? boostVideoSdpBitrate(offer.sdp) : offer.sdp;
+      try {
+        await pc.setLocalDescription(
+          boostedOfferSdp ? { type: offer.type, sdp: boostedOfferSdp } : offer
+        );
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
       initialOfferSentRef.current = true;
       onSendRtcSignal({
         toUid: callStateRef.current.peer.uid,
@@ -607,7 +598,14 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
       syncLocalTracksToPc(pc);
       const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const boostedAnswerSdp = answer.sdp ? boostVideoSdpBitrate(answer.sdp) : answer.sdp;
+      try {
+        await pc.setLocalDescription(
+          boostedAnswerSdp ? { type: answer.type, sdp: boostedAnswerSdp } : answer
+        );
+      } catch {
+        await pc.setLocalDescription(answer);
+      }
       onSendRtcSignal({
         toUid: callStateRef.current.peer.uid,
         callId: callStateRef.current.callId,
@@ -958,6 +956,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         const stats = await pc.getStats();
         let rttSec: number | null = null;
         let lossFrac = 0;
+        let maxVideoSide = 0;
 
         stats.forEach((report) => {
           if (
@@ -974,8 +973,32 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
             if (rttSec === null && typeof report.roundTripTime === 'number') {
               rttSec = report.roundTripTime;
             }
+          } else if (
+            (report.type === 'inbound-rtp' || report.type === 'outbound-rtp') &&
+            report.kind === 'video'
+          ) {
+            const w = (report as unknown as { frameWidth?: number }).frameWidth || 0;
+            const h = (report as unknown as { frameHeight?: number }).frameHeight || 0;
+            const longSide = Math.max(w, h);
+            if (report.type === 'inbound-rtp' && longSide > 0) {
+              maxVideoSide = Math.max(maxVideoSide, longSide);
+            } else if (maxVideoSide === 0 && longSide > 0) {
+              maxVideoSide = longSide;
+            }
           }
         });
+
+        if (maxVideoSide >= 3500) {
+          setStreamTier('4K');
+        } else if (maxVideoSide >= 2400) {
+          setStreamTier('2K');
+        } else if (maxVideoSide >= 1800) {
+          setStreamTier('1080p');
+        } else if (maxVideoSide > 0) {
+          setStreamTier('HD');
+        } else {
+          setStreamTier(classifyStreamResolutionTier(remoteCamStream || localStreamState));
+        }
 
         const rttMs =
           rttSec !== null ? Math.max(1, Math.round(rttSec * 1000)) : wsPingMs ?? null;
@@ -1202,13 +1225,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const toggleCam = async () => {
     if (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0) {
       try {
-        const vid = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode,
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 30 },
-          },
+        const vid = await acquire4kMediaStream({
+          video: true,
+          audio: false,
+          facingMode,
         });
         const videoTrack = vid.getVideoTracks()[0];
         if (!videoTrack) return;
@@ -1405,8 +1425,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         offline: false,
       };
     }
+    const tierLabel =
+      streamTier !== 'HD' ? streamTier : classifyStreamResolutionTier(remoteCamStream || localStreamState);
     return {
-      label: displayPingMs ? `HD · ${displayPingMs}ms` : 'HD',
+      label: displayPingMs ? `${tierLabel} · ${displayPingMs}ms` : tierLabel,
       cls: 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200',
       offline: false,
     };
@@ -2837,6 +2859,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                     callChatMessages.map((m) => {
                       const isMine = m.uid === currentUser.uid;
                       const isModerator = m.uid === 'moderator';
+                      const isKept = Boolean(m.keptPermanent);
+                      const isKeepingThis = keepingMsgId === m.id;
                       return (
                         <div
                           key={m.id}
@@ -2848,9 +2872,13 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                             className={`max-w-[85%] rounded-2xl px-3 py-1.5 text-xs leading-snug break-words border backdrop-blur-[2px] [text-shadow:0_1px_3px_rgba(0,0,0,0.95)] ${
                               isModerator
                                 ? 'bg-amber-500/20 border-amber-400/40 text-amber-50 text-center'
-                                : isMine
-                                  ? 'bg-violet-600/35 border-violet-300/30 text-white rounded-br-sm'
-                                  : 'bg-black/20 border-white/15 text-white rounded-bl-sm'
+                                : isKept
+                                  ? isMine
+                                    ? 'bg-violet-600/55 border-emerald-400/50 text-white rounded-br-sm'
+                                    : 'bg-black/45 border-emerald-400/50 text-white rounded-bl-sm'
+                                  : isMine
+                                    ? 'bg-violet-600/35 border-dashed border-violet-300/35 text-white rounded-br-sm'
+                                    : 'bg-black/25 border-dashed border-white/20 text-white rounded-bl-sm'
                             }`}
                           >
                             {!isMine && (
@@ -2864,16 +2892,69 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                                 'underline underline-offset-2 text-sky-300 hover:text-sky-100 break-all'
                               )}
                             </p>
-                            <p
-                              className={`text-[9px] mt-0.5 text-right ${
-                                isMine ? 'text-white/80' : 'text-zinc-200/85'
+                            <div
+                              className={`mt-1 flex items-center justify-between gap-2 text-[9px] ${
+                                isMine ? 'text-white/85' : 'text-zinc-200/85'
                               }`}
                             >
-                              {new Date(m.createdAt).toLocaleTimeString([], {
-                                hour: 'numeric',
-                                minute: '2-digit',
-                              })}
-                            </p>
+                              {!isModerator && onKeepCallChatMessage ? (
+                                isKept ? (
+                                  <span className="inline-flex items-center gap-0.5 text-emerald-300 font-semibold">
+                                    <BookmarkCheck className="w-2.5 h-2.5" />
+                                    <span>Kept</span>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isKeepingThis}
+                                    onClick={() => {
+                                      setKeepingMsgId(m.id);
+                                      void Promise.resolve(onKeepCallChatMessage(m)).finally(() =>
+                                        setKeepingMsgId((cur) => (cur === m.id ? null : cur))
+                                      );
+                                    }}
+                                    title="Keep this message permanently in chat"
+                                    className="inline-flex items-center gap-0.5 text-zinc-300 hover:text-emerald-300 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Bookmark className="w-2.5 h-2.5" />
+                                    <span>{isKeepingThis ? 'Saving...' : 'Keep'}</span>
+                                  </button>
+                                )
+                              ) : (
+                                <span />
+                              )}
+
+                              <span className="inline-flex items-center gap-1 ml-auto font-mono-tabular">
+                                {!isModerator && (
+                                  isKept ? (
+                                    <BookmarkCheck
+                                      className="w-2.5 h-2.5 text-emerald-300"
+                                      aria-label="Kept permanently"
+                                    />
+                                  ) : (
+                                    <Clock
+                                      className="w-2.5 h-2.5 opacity-80"
+                                      aria-label="Temporary message"
+                                    />
+                                  )
+                                )}
+                                <span>
+                                  {new Date(m.createdAt).toLocaleTimeString([], {
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                                {isMine && !isModerator && (
+                                  m.seenAt ? (
+                                    <CheckCheck className="w-3 h-3 text-[#4ADE80]" aria-label="Seen" />
+                                  ) : m.deliveredAt ? (
+                                    <CheckCheck className="w-3 h-3 text-white/85" aria-label="Delivered" />
+                                  ) : (
+                                    <Check className="w-3 h-3 text-white/75" aria-label="Sent" />
+                                  )
+                                )}
+                              </span>
+                            </div>
                           </div>
                         </div>
                       );

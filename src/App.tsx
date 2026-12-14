@@ -28,11 +28,13 @@ import { FriendsView } from './components/FriendsView';
 import { FullProfileModal } from './components/FullProfileModal';
 import { LiveRoomModal } from './components/LiveRoomModal';
 import { LiveView } from './components/LiveView';
+import { MessageAccessModal } from './components/MessageAccessModal';
 import { getPlatoGameMeta } from './components/games/catalog';
 import { StandaloneGameModal } from './components/games/StandaloneGameModal';
 import { ProfileModal } from './components/ProfileModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ReactionsView } from './components/ReactionsView';
+import { ReadOnlyMessagesModal } from './components/ReadOnlyMessagesModal';
 import { CoinsModal, SearchModal } from './components/SearchAndCoinsModals';
 import { SwipeView } from './components/SwipeView';
 import { TopBar } from './components/TopBar';
@@ -70,6 +72,7 @@ import {
   submitModerationReport,
   subscribeUserBanStatus,
 } from './lib/moderationStore';
+import { requestMessageAccess } from './lib/messageAccess';
 import type { LensId } from './lib/videoLenses';
 import {
   ConversationRecord,
@@ -77,11 +80,13 @@ import {
   IncomingCallInfo,
   LiveRoomInfo,
   LiveRoomInvite,
+  MessageAccessGrantRecord,
   ModerationBanDoc,
   PlatoGameId,
   PublicProfile,
   ReactionKind,
   ReactionRecord,
+  RoomChatMessage,
   RoomParticipant,
   RtcSignalMessage,
   StandaloneGameInvite,
@@ -119,6 +124,10 @@ function MainApp() {
   const [sentReactions, setSentReactions] = useState<ReactionRecord[]>([]);
   const [friendships, setFriendships] = useState<FriendshipRecord[]>([]);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
+  const [grantsReceived, setGrantsReceived] = useState<MessageAccessGrantRecord[]>([]);
+  const [grantsSent, setGrantsSent] = useState<MessageAccessGrantRecord[]>([]);
+  const [messageAccessOpen, setMessageAccessOpen] = useState(false);
+  const [readOnlyGrantId, setReadOnlyGrantId] = useState<string | null>(null);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [seenChatTimes, setSeenChatTimes] = useState<Record<string, number>>({});
   const [matchBanner, setMatchBanner] = useState<PublicProfile | null>(null);
@@ -390,6 +399,8 @@ function MainApp() {
     setCoinsOpen(false);
     setAdminOpen(false);
     setViewedSearchProfile(null);
+    setMessageAccessOpen(false);
+    setReadOnlyGrantId(null);
     setSwipeFilterOpen(false);
     setMatchBanner(null);
     setLiveMinimized(true);
@@ -755,6 +766,8 @@ function MainApp() {
     standaloneGame: socket.standaloneGame,
     adminOpen,
     profileOpen,
+    readOnlyGrantId,
+    messageAccessOpen,
     viewedSearchProfile,
     coinsOpen,
     searchOpen,
@@ -772,6 +785,8 @@ function MainApp() {
     standaloneGame: socket.standaloneGame,
     adminOpen,
     profileOpen,
+    readOnlyGrantId,
+    messageAccessOpen,
     viewedSearchProfile,
     coinsOpen,
     searchOpen,
@@ -817,6 +832,10 @@ function MainApp() {
         setLiveMinimized(true);
       } else if (st.standaloneGame) {
         socket.leaveStandaloneGame();
+      } else if (st.readOnlyGrantId) {
+        setReadOnlyGrantId(null);
+      } else if (st.messageAccessOpen) {
+        setMessageAccessOpen(false);
       } else if (st.viewedSearchProfile) {
         setViewedSearchProfile(null);
       } else if (st.adminOpen) {
@@ -1179,6 +1198,37 @@ function MainApp() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
     );
 
+    const sortGrantsByUpdated = (list: MessageAccessGrantRecord[]) =>
+      list.sort((a, b) => {
+        const aSec = (a.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
+        const bSec = (b.updatedAt as { seconds?: number } | null)?.seconds ?? 0;
+        return bSec - aSec;
+      });
+
+    const unsubGrantsReceived = onSnapshot(
+      query(collection(db, 'messageAccessGrants'), where('ownerUid', '==', uid)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MessageAccessGrantRecord, 'id'>),
+        }));
+        setGrantsReceived(sortGrantsByUpdated(list));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'messageAccessGrants')
+    );
+
+    const unsubGrantsSent = onSnapshot(
+      query(collection(db, 'messageAccessGrants'), where('viewerUid', '==', uid)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MessageAccessGrantRecord, 'id'>),
+        }));
+        setGrantsSent(sortGrantsByUpdated(list));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'messageAccessGrants')
+    );
+
     return () => {
       convosHydratedRef.current = false;
       unsubPrivate();
@@ -1189,6 +1239,8 @@ function MainApp() {
       unsubSentReactions();
       unsubFriendships();
       unsubConversations();
+      unsubGrantsReceived();
+      unsubGrantsSent();
     };
   }, [firebaseUser?.uid, profile?.uid]);
 
@@ -1249,6 +1301,12 @@ function MainApp() {
         if (id && id !== myUid) neededUids.add(id);
       }
     }
+    for (const g of grantsReceived) {
+      if (g.viewerUid && g.viewerUid !== myUid) neededUids.add(g.viewerUid);
+    }
+    for (const g of grantsSent) {
+      if (g.ownerUid && g.ownerUid !== myUid) neededUids.add(g.ownerUid);
+    }
 
     const toFetch = Array.from(neededUids).filter(
       (id) =>
@@ -1278,7 +1336,7 @@ function MainApp() {
     return () => {
       cancelled = true;
     };
-  }, [firebaseUser?.uid, profile?.uid, friendships, conversations, firestoreProfiles]);
+  }, [firebaseUser?.uid, profile?.uid, friendships, conversations, grantsReceived, grantsSent, firestoreProfiles]);
 
   const ensureConversation = useCallback(
     async (otherUid: string, initialMsg = 'Connected on Knect') => {
@@ -1322,6 +1380,43 @@ function MainApp() {
       }
     },
     [profile, conversations]
+  );
+
+  const handleKeepTempCallMessage = useCallback(
+    async (callId: string, peerUid: string, tm: RoomChatMessage) => {
+      if (!profile || !callId || !peerUid || !tm?.id || tm.keptPermanent) return;
+      const cleanText = (tm.text || '').trim().slice(0, 1000);
+      if (!cleanText) return;
+      const convId = await ensureConversation(peerUid, cleanText);
+      if (!convId) return;
+
+      const replyPreview =
+        tm.uid !== profile.uid
+          ? `Saved from ${tm.displayName || 'call'}`.slice(0, 180)
+          : '';
+
+      const msgRef = await addDoc(collection(db, 'conversations', convId, 'messages'), {
+        conversationId: convId,
+        participants: [profile.uid, peerUid].sort(),
+        senderId: profile.uid,
+        text: cleanText,
+        mediaUrl: '',
+        ...(replyPreview ? { replyPreview } : {}),
+        createdAt: serverTimestamp(),
+      });
+
+      await updateDoc(doc(db, 'conversations', convId), {
+        lastMessage: cleanText.slice(0, 480),
+        lastSenderId: profile.uid,
+        updatedAt: serverTimestamp(),
+        hiddenForUids: [],
+        lastMessageDeliveredAt: deleteField(),
+        lastMessageSeenAt: deleteField(),
+      });
+
+      socket.markCallChatKept(callId, tm.id, msgRef.id);
+    },
+    [profile, ensureConversation, socket.markCallChatKept]
   );
 
   const recordCallLog = useCallback(
@@ -2212,6 +2307,16 @@ function MainApp() {
                 socket.sendCallChat(directCall.callId, msgText);
               }
             }}
+            onMarkActiveCallChatSeen={() => {
+              if (directCall) {
+                socket.markCallChatSeen(directCall.callId);
+              }
+            }}
+            onKeepActiveCallChat={async (tm) => {
+              if (directCall) {
+                await handleKeepTempCallMessage(directCall.callId, directCall.peer.uid, tm);
+              }
+            }}
             onReportConversation={async (targetUid, conversationId, summary, reason) => {
               await submitModerationReport({
                 reporterUid: profile.uid,
@@ -2222,6 +2327,21 @@ function MainApp() {
                 reason,
               });
             }}
+            messageAccessPendingCount={
+              grantsReceived.filter((g) => g.status === 'pending').length
+            }
+            sharedMessageGrantsCount={
+              grantsSent.filter((g) => g.status === 'granted').length
+            }
+            onOpenMessageAccess={() => setMessageAccessOpen(true)}
+            getMessageAccessGrant={(ownerUid) =>
+              grantsSent.find((g) => g.ownerUid === ownerUid) || null
+            }
+            onAskMessageAccess={async (peer) => {
+              const existing = grantsSent.find((g) => g.ownerUid === peer.uid) || null;
+              await requestMessageAccess(peer.uid, profile.uid, existing);
+            }}
+            onOpenSharedMessages={(grant) => setReadOnlyGrantId(grant.id)}
           />
         )}
 
@@ -2251,6 +2371,13 @@ function MainApp() {
             onSendFriendRequest={handleSendFriendRequest}
             onOpenChat={handleOpenChatWithFriend}
             onRemoveFriend={handleDeclineFriendship}
+            messageAccessPendingCount={
+              grantsReceived.filter((g) => g.status === 'pending').length
+            }
+            sharedMessageGrantsCount={
+              grantsSent.filter((g) => g.status === 'granted').length
+            }
+            onOpenMessageAccess={() => setMessageAccessOpen(true)}
           />
         )}
 
@@ -2530,6 +2657,10 @@ function MainApp() {
           callChatError={socket.callError}
           onClearCallChatError={() => socket.setCallError(null)}
           onSendCallChat={(text) => socket.sendCallChat(directCall.callId, text)}
+          onMarkCallChatSeen={() => socket.markCallChatSeen(directCall.callId)}
+          onKeepCallChatMessage={async (tm) => {
+            await handleKeepTempCallMessage(directCall.callId, directCall.peer.uid, tm);
+          }}
           socketConnected={socket.connected}
           wsPingMs={socket.wsPingMs}
           peerOnline={directCallPeerOnline}
@@ -2689,6 +2820,14 @@ function MainApp() {
             socket.lastSeenByUid,
             viewedSearchProfile
           )}
+          messageAccessGrant={
+            grantsSent.find((g) => g.ownerUid === viewedSearchProfile.uid) || null
+          }
+          onAskMessageAccess={async (peer) => {
+            const existing = grantsSent.find((g) => g.ownerUid === peer.uid) || null;
+            await requestMessageAccess(peer.uid, profile.uid, existing);
+          }}
+          onOpenSharedMessages={(grant) => setReadOnlyGrantId(grant.id)}
           onClose={() => setViewedSearchProfile(null)}
           onMessage={(p) => void handleOpenChatWithFriend(p)}
           onStartDirectCall={handleStartDirectCall}
@@ -2704,6 +2843,38 @@ function MainApp() {
           }}
         />
       )}
+
+      {messageAccessOpen && (
+        <MessageAccessModal
+          currentUser={profile}
+          friendsProfiles={friendsProfiles}
+          allKnownProfiles={allKnownProfiles}
+          grantsReceived={grantsReceived}
+          grantsSent={grantsSent}
+          onlineUids={socket.onlineUids}
+          onOpenSharedMessages={(grant) => {
+            setMessageAccessOpen(false);
+            setReadOnlyGrantId(grant.id);
+          }}
+          onClose={() => setMessageAccessOpen(false)}
+        />
+      )}
+
+      {readOnlyGrantId && (() => {
+        const activeGrant = grantsSent.find((g) => g.id === readOnlyGrantId);
+        if (!activeGrant) return null;
+        return (
+          <ReadOnlyMessagesModal
+            currentUser={profile}
+            grant={activeGrant}
+            ownerProfile={allKnownProfiles.get(activeGrant.ownerUid) || null}
+            allKnownProfiles={allKnownProfiles}
+            onlineUids={socket.onlineUids}
+            lastSeenByUid={socket.lastSeenByUid}
+            onClose={() => setReadOnlyGrantId(null)}
+          />
+        );
+      })()}
 
       {coinsOpen && (
         <CoinsModal
