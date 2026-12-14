@@ -113,9 +113,18 @@ export function createLensPipeline(
   const drawFrame = () => {
     tick += 1;
     if (video.videoWidth > 0 && video.videoHeight > 0) {
-      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const maxLongSide = 1920;
+      const maxShortSide = 1080;
+      const longSide = Math.max(vw, vh);
+      const shortSide = Math.min(vw, vh);
+      const scale = Math.min(1, maxLongSide / longSide, maxShortSide / shortSide);
+      const targetW = Math.max(2, Math.round((vw * scale) / 2) * 2);
+      const targetH = Math.max(2, Math.round((vh * scale) / 2) * 2);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
     }
 

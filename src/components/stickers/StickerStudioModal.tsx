@@ -28,6 +28,7 @@ import {
   stopStickerSound,
 } from '../../lib/stickers';
 import { StickerRecord } from '../../types';
+import { acquireHdAudioStream, pickHdAudioRecorderMimeType } from '../../lib/audioQuality';
 
 export interface StickerSavePayload {
   id?: string;
@@ -633,10 +634,19 @@ export const StickerStudioModal: React.FC<StickerStudioModalProps> = ({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await acquireHdAudioStream({ dspNoiseSuppression: true, channelCount: 1 });
       recorderStreamRef.current = stream;
       recChunksRef.current = [];
-      const rec = new MediaRecorder(stream);
+      const mimeType = pickHdAudioRecorderMimeType();
+      let rec: MediaRecorder;
+      try {
+        rec = new MediaRecorder(stream, {
+          ...(mimeType ? { mimeType } : {}),
+          audioBitsPerSecond: 128000,
+        });
+      } catch {
+        rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      }
       recorderRef.current = rec;
 
       rec.ondataavailable = (ev) => {

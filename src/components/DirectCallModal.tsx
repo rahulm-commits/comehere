@@ -25,8 +25,6 @@ import {
   Video,
   VideoOff,
   Volume2,
-  Wifi,
-  WifiOff,
   X,
 } from 'lucide-react';
 import { acquireCameraStreamForFacing } from '../lib/camera';
@@ -56,10 +54,12 @@ import {
   StageShareResult,
 } from './StageShareModal';
 import {
-  acquire4kMediaStream,
+  acquireHighQualityMediaStream,
   boostVideoSdpBitrate,
-  classifyStreamResolutionTier,
-  tuneVideoSendersFor4K,
+  collectAdaptiveCallMetrics,
+  DEFAULT_RTC_CONFIG,
+  evaluateAdaptiveQualityTier,
+  tuneVideoSendersForHD,
   VideoResolutionTier,
 } from '../lib/videoQuality';
 import { renderTextWithLinks } from '../lib/linkify';
@@ -88,7 +88,7 @@ interface DirectCallModalProps {
   onSendRtcSignal: (opts: {
     toUid: string;
     callId: string;
-    signalType: 'offer' | 'answer' | 'ice' | 'ready';
+    signalType: 'offer' | 'answer' | 'ice' | 'ready' | 'media-state';
     payload: unknown;
   }) => void;
   registerDirectRtcHandler: (handler: ((sig: RtcSignalMessage) => void) | null) => void;
@@ -96,15 +96,6 @@ interface DirectCallModalProps {
   wsPingMs?: number | null;
   peerOnline?: boolean;
 }
-
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-};
 
 function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -133,13 +124,29 @@ const CallVideoEl: React.FC<CallVideoElProps> = ({
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
-    if (stream) {
+    if (!stream) return;
+
+    const tryPlay = () => {
       el.play().catch((err) => {
         if (err?.name === 'NotAllowedError') {
           onAutoplayBlocked?.();
         }
       });
-    }
+    };
+
+    tryPlay();
+    el.addEventListener('loadedmetadata', tryPlay);
+    el.addEventListener('canplay', tryPlay);
+    stream.addEventListener('addtrack', tryPlay);
+    const vTracks = stream.getVideoTracks();
+    vTracks.forEach((t) => t.addEventListener('unmute', tryPlay));
+
+    return () => {
+      el.removeEventListener('loadedmetadata', tryPlay);
+      el.removeEventListener('canplay', tryPlay);
+      stream.removeEventListener('addtrack', tryPlay);
+      vTracks.forEach((t) => t.removeEventListener('unmute', tryPlay));
+    };
   }, [stream, muted]);
 
   return <video ref={ref} autoPlay playsInline muted={muted} className={className} />;
@@ -149,7 +156,7 @@ async function acquireCallStream(opts: {
   video: boolean;
   facingMode: 'user' | 'environment';
 }): Promise<MediaStream> {
-  return acquire4kMediaStream({
+  return acquireHighQualityMediaStream({
     video: opts.video,
     audio: true,
     facingMode: opts.facingMode,
@@ -174,7 +181,6 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   onSendRtcSignal,
   registerDirectRtcHandler,
   socketConnected = true,
-  wsPingMs = null,
   peerOnline,
 }) => {
   const [micOn, setMicOn] = useState(true);
@@ -194,10 +200,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const [floatingPos, setFloatingPos] = useState<{ x: number; y: number } | null>(null);
   const [isDraggingMini, setIsDraggingMini] = useState(false);
   const [pipWindowOpen, setPipWindowOpen] = useState(false);
-  const [rtcRttMs, setRtcRttMs] = useState<number | null>(null);
   const [keepingMsgId, setKeepingMsgId] = useState<string | null>(null);
-  const [netQuality, setNetQuality] = useState<'hd' | 'good' | 'fair' | 'poor'>('hd');
-  const [streamTier, setStreamTier] = useState<VideoResolutionTier>('HD');
+  const [peerCamOff, setPeerCamOff] = useState(false);
   const [chatOpen, setChatOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false
   );
@@ -251,6 +255,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const initialOfferSentRef = useRef(false);
   const readySentRef = useRef(false);
   const iceRecoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastIceRestartAtRef = useRef(0);
+  const adaptiveTierRef = useRef<VideoResolutionTier>('1080p');
+  const healthyStreakRef = useRef(0);
+  const signalChainRef = useRef<Promise<void>>(Promise.resolve());
   const prevSocketConnectedRef = useRef(socketConnected);
   const callStateRef = useRef(callState);
   callStateRef.current = callState;
@@ -362,26 +370,90 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
   const findCameraVideoSender = (pc: RTCPeerConnection) => {
     const screenIds = getScreenTrackIds();
-    return pc.getSenders().find((s) => {
+    const activeVideoSender = pc.getSenders().find((s) => {
       if (s.track && screenIds.has(s.track.id)) return false;
-      if (s.track?.kind === 'video') return true;
-      return !s.track && localStreamRef.current?.getVideoTracks().length;
+      return s.track?.kind === 'video';
     });
+    if (activeVideoSender) return activeVideoSender;
+    const videoTransceiver = pc.getTransceivers().find((t) => {
+      if (t.sender.track && screenIds.has(t.sender.track.id)) return false;
+      const kind = t.sender.track?.kind || t.receiver.track?.kind;
+      return kind === 'video';
+    });
+    return videoTransceiver?.sender;
   };
 
   const tuneSenderParameters = (pc: RTCPeerConnection) => {
-    tuneVideoSendersFor4K(pc, getScreenTrackIds());
+    tuneVideoSendersForHD(pc, getScreenTrackIds(), adaptiveTierRef.current);
   };
 
-  const syncLocalTracksToPc = (pc: RTCPeerConnection) => {
+  const emitMediaState = () => {
+    if (callStateRef.current.status !== 'active') return;
+    onSendRtcSignal({
+      toUid: callStateRef.current.peer.uid,
+      callId: callStateRef.current.callId,
+      signalType: 'media-state',
+      payload: { camOn: camOnRef.current, micOn: micOnRef.current },
+    });
+  };
+
+  const syncLocalTracksToPc = (pc: RTCPeerConnection, allowCreateTransceivers = true) => {
+    const screenIds = getScreenTrackIds();
     const existingIds = new Set(pc.getSenders().map((s) => s.track?.id).filter(Boolean));
-    if (localStreamRef.current) {
-      for (const t of localStreamRef.current.getTracks()) {
-        if (!existingIds.has(t.id)) {
-          pc.addTrack(t, localStreamRef.current);
+    const localAudio = localStreamRef.current?.getAudioTracks()[0] || null;
+    const localVideo = localStreamRef.current?.getVideoTracks()[0] || null;
+
+    if (localAudio && !existingIds.has(localAudio.id)) {
+      const audioTransceiver = pc
+        .getTransceivers()
+        .find((t) => (t.sender.track?.kind || t.receiver.track?.kind) === 'audio');
+      if (audioTransceiver && !audioTransceiver.sender.track) {
+        void audioTransceiver.sender.replaceTrack(localAudio).catch(() => {});
+        try {
+          audioTransceiver.direction = 'sendrecv';
+        } catch {
+          // ignore
         }
+      } else {
+        pc.addTrack(localAudio, localStreamRef.current!);
       }
+    } else if (
+      allowCreateTransceivers &&
+      !localAudio &&
+      !pc.getTransceivers().some((t) => (t.sender.track?.kind || t.receiver.track?.kind) === 'audio')
+    ) {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
     }
+
+    if (localVideo && !existingIds.has(localVideo.id)) {
+      const camTransceiver = pc.getTransceivers().find((t) => {
+        if (t.sender.track && screenIds.has(t.sender.track.id)) return false;
+        const kind = t.sender.track?.kind || t.receiver.track?.kind;
+        return kind === 'video';
+      });
+      if (camTransceiver) {
+        void camTransceiver.sender.replaceTrack(localVideo).catch(() => {});
+        try {
+          camTransceiver.direction = 'sendrecv';
+        } catch {
+          // ignore
+        }
+      } else {
+        pc.addTrack(localVideo, localStreamRef.current!);
+      }
+    } else if (
+      allowCreateTransceivers &&
+      !localVideo &&
+      callStateRef.current.mode === 'video' &&
+      !pc.getTransceivers().some((t) => {
+        if (t.sender.track && screenIds.has(t.sender.track.id)) return false;
+        return (t.sender.track?.kind || t.receiver.track?.kind) === 'video';
+      })
+    ) {
+      // Ensure m=video exists in the offer even if camera is temporarily off/unavailable on one side
+      pc.addTransceiver('video', { direction: 'recvonly' });
+    }
+
     if (screenStreamRef.current) {
       for (const t of screenStreamRef.current.getTracks()) {
         if (!existingIds.has(t.id)) {
@@ -392,9 +464,18 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     tuneSenderParameters(pc);
   };
 
+  const enqueueSignalTask = (task: () => Promise<void>) => {
+    signalChainRef.current = signalChainRef.current.then(task).catch(() => {});
+    return signalChainRef.current;
+  };
+
   const triggerIceRestart = () => {
     const pc = pcRef.current;
     if (!pc || pc.signalingState === 'closed') return;
+    if (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected') return;
+    const now = Date.now();
+    if (now - lastIceRestartAtRef.current < 8000) return;
+    lastIceRestartAtRef.current = now;
     try {
       pc.restartIce();
     } catch {
@@ -407,10 +488,10 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
   const ensurePc = () => {
     if (pcRef.current) return pcRef.current;
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = new RTCPeerConnection(DEFAULT_RTC_CONFIG);
     pcRef.current = pc;
 
-    syncLocalTracksToPc(pc);
+    syncLocalTracksToPc(pc, true);
 
     pc.onicecandidate = (e) => {
       if (e.candidate) {
@@ -451,7 +532,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
             ) {
               triggerIceRestart();
             }
-          }, 3200);
+          }, 5000);
         }
       }
     };
@@ -462,15 +543,6 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     pc.ontrack = (e) => {
       const incoming = e.streams[0] || new MediaStream([e.track]);
       const role = remoteStreamRolesRef.current[incoming.id] || 'camera';
-
-      const refreshVideoFlag = (stream: MediaStream | null) => {
-        if (!stream) {
-          setRemoteHasVideo(false);
-          return;
-        }
-        const liveVid = stream.getVideoTracks().some((t) => t.readyState === 'live' && !t.muted);
-        setRemoteHasVideo(liveVid || stream.getVideoTracks().some((t) => t.readyState === 'live'));
-      };
 
       if (role === 'screen') {
         setRemoteScreenStream((prev) => {
@@ -494,10 +566,11 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
             if (t.readyState !== 'ended') map.set(t.id, t);
           });
           map.set(e.track.id, e.track);
-          const fresh = new MediaStream(Array.from(map.values()));
-          refreshVideoFlag(fresh);
-          return fresh;
+          return new MediaStream(Array.from(map.values()));
         });
+        if (e.track.kind === 'video' && e.track.readyState === 'live') {
+          setRemoteHasVideo(true);
+        }
       }
 
       e.track.onunmute = () => {
@@ -505,11 +578,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           setRemoteHasVideo(true);
         }
       };
-      e.track.onmute = () => {
-        if (role === 'camera' && e.track.kind === 'video') {
-          setRemoteHasVideo(false);
-        }
-      };
+      // Do NOT clear remoteHasVideo on transient e.track.onmute;
+      // keeping the <video> mounted prevents decoder freeze/blank screens during brief keyframe gaps.
       e.track.onended = () => {
         if (role === 'screen') {
           setRemoteScreenStream(null);
@@ -522,18 +592,13 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     return pc;
   };
 
-  const sendOffer = async (iceRestart = false) => {
+  const sendOfferInternal = async (iceRestart = false) => {
     const pc = ensurePc();
     if (makingOfferRef.current) return;
+    if (pc.signalingState !== 'stable') return;
     makingOfferRef.current = true;
     try {
-      syncLocalTracksToPc(pc);
-      if (pc.getTransceivers().length === 0) {
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-        if (callStateRef.current.mode === 'video') {
-          pc.addTransceiver('video', { direction: 'recvonly' });
-        }
-      }
+      syncLocalTracksToPc(pc, true);
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       if (pc.signalingState !== 'stable') return;
       const boostedOfferSdp = offer.sdp ? boostVideoSdpBitrate(offer.sdp) : offer.sdp;
@@ -552,6 +617,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         payload: {
           sdp: pc.localDescription,
           streamRoles: getLocalStreamRoles(),
+          mediaState: { camOn: camOnRef.current, micOn: micOnRef.current },
         },
       });
     } catch {
@@ -561,12 +627,23 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
   };
 
-  const processRtcSignal = async (sig: RtcSignalMessage) => {
+  const sendOffer = (iceRestart = false) =>
+    enqueueSignalTask(() => sendOfferInternal(iceRestart));
+
+  const processRtcSignalInternal = async (sig: RtcSignalMessage) => {
     if (sig.callId !== callStateRef.current.callId) return;
 
     if (sig.signalType === 'ready') {
       if (callStateRef.current.direction === 'outgoing' && !initialOfferSentRef.current) {
-        await sendOffer();
+        await sendOfferInternal(false);
+      }
+      return;
+    }
+
+    if (sig.signalType === 'media-state') {
+      const payload = sig.payload as { camOn?: boolean; micOn?: boolean } | null;
+      if (payload && typeof payload.camOn === 'boolean') {
+        setPeerCamOff(!payload.camOn);
       }
       return;
     }
@@ -576,12 +653,19 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
 
     if (sig.signalType === 'offer') {
       const raw = sig.payload as
-        | { sdp: RTCSessionDescriptionInit; streamRoles?: Record<string, 'camera' | 'screen'> }
+        | {
+            sdp: RTCSessionDescriptionInit;
+            streamRoles?: Record<string, 'camera' | 'screen'>;
+            mediaState?: { camOn?: boolean; micOn?: boolean };
+          }
         | RTCSessionDescriptionInit;
       const sdp =
         'sdp' in raw && typeof raw.sdp === 'object' ? raw.sdp : (raw as RTCSessionDescriptionInit);
       if ('streamRoles' in raw && raw.streamRoles) {
         remoteStreamRolesRef.current = { ...remoteStreamRolesRef.current, ...raw.streamRoles };
+      }
+      if ('mediaState' in raw && raw.mediaState && typeof raw.mediaState.camOn === 'boolean') {
+        setPeerCamOff(!raw.mediaState.camOn);
       }
 
       const offerCollision = makingOfferRef.current || pc.signalingState !== 'stable';
@@ -590,13 +674,17 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
       }
 
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      } catch {
+        return;
+      }
       for (const ice of pendingIceRef.current) {
         await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
       }
       pendingIceRef.current = [];
 
-      syncLocalTracksToPc(pc);
+      syncLocalTracksToPc(pc, false);
       const answer = await pc.createAnswer();
       const boostedAnswerSdp = answer.sdp ? boostVideoSdpBitrate(answer.sdp) : answer.sdp;
       try {
@@ -613,19 +701,31 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         payload: {
           sdp: pc.localDescription,
           streamRoles: getLocalStreamRoles(),
+          mediaState: { camOn: camOnRef.current, micOn: micOnRef.current },
         },
       });
     } else if (sig.signalType === 'answer') {
       const raw = sig.payload as
-        | { sdp: RTCSessionDescriptionInit; streamRoles?: Record<string, 'camera' | 'screen'> }
+        | {
+            sdp: RTCSessionDescriptionInit;
+            streamRoles?: Record<string, 'camera' | 'screen'>;
+            mediaState?: { camOn?: boolean; micOn?: boolean };
+          }
         | RTCSessionDescriptionInit;
       const sdp =
         'sdp' in raw && typeof raw.sdp === 'object' ? raw.sdp : (raw as RTCSessionDescriptionInit);
       if ('streamRoles' in raw && raw.streamRoles) {
         remoteStreamRolesRef.current = { ...remoteStreamRolesRef.current, ...raw.streamRoles };
       }
+      if ('mediaState' in raw && raw.mediaState && typeof raw.mediaState.camOn === 'boolean') {
+        setPeerCamOff(!raw.mediaState.camOn);
+      }
       if (pc.signalingState !== 'have-local-offer') return;
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      } catch {
+        return;
+      }
       for (const ice of pendingIceRef.current) {
         await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
       }
@@ -640,6 +740,9 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
   };
 
+  const processRtcSignal = (sig: RtcSignalMessage) =>
+    enqueueSignalTask(() => processRtcSignalInternal(sig));
+
   useEffect(() => {
     registerDirectRtcHandler((sig) => {
       if (sig.callId !== callStateRef.current.callId) return;
@@ -653,6 +756,24 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       registerDirectRtcHandler(null);
     };
   }, [callState.callId]);
+
+  // Keep remoteHasVideo derived cleanly from remoteCamStream tracks
+  useEffect(() => {
+    if (!remoteCamStream) {
+      setRemoteHasVideo(false);
+      return;
+    }
+    const syncFlag = () => {
+      setRemoteHasVideo(remoteCamStream.getVideoTracks().some((t) => t.readyState === 'live'));
+    };
+    syncFlag();
+    remoteCamStream.addEventListener('addtrack', syncFlag);
+    remoteCamStream.addEventListener('removetrack', syncFlag);
+    return () => {
+      remoteCamStream.removeEventListener('addtrack', syncFlag);
+      remoteCamStream.removeEventListener('removetrack', syncFlag);
+    };
+  }, [remoteCamStream]);
 
   const applyVideoLens = async (lensId: LensId) => {
     activeLensRef.current = lensId;
@@ -837,6 +958,8 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         await processRtcSignal(sig);
       }
 
+      emitMediaState();
+
       if (callState.direction === 'incoming' && !readySentRef.current) {
         readySentRef.current = true;
         onSendRtcSignal({
@@ -848,9 +971,9 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
       } else if (callState.direction === 'outgoing') {
         fallbackTimer = setTimeout(() => {
           if (mounted && !initialOfferSentRef.current) {
-            void sendOffer();
+            void sendOffer(false);
           }
-        }, 700);
+        }, 350);
       }
     };
 
@@ -900,7 +1023,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     };
   }, [remoteCamStream, remoteScreenStream, minimized]);
 
-  // Periodically retry WebRTC ready/offer handshake while stuck connecting
+  // Retry only missing initial ready/offer handshake — never disrupt in-flight ICE negotiation
   useEffect(() => {
     if (callState.status !== 'active' || connState === 'connected' || !socketConnected) {
       return;
@@ -908,7 +1031,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     let attempts = 0;
     const retryTimer = setInterval(() => {
       attempts += 1;
-      if (attempts > 8) {
+      if (attempts > 6) {
         clearInterval(retryTimer);
         return;
       }
@@ -923,11 +1046,11 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           });
         }
       } else if (callStateRef.current.direction === 'outgoing') {
-        if (!pc || pc.signalingState === 'stable') {
-          void sendOffer(Boolean(pc?.localDescription));
+        if (!pc || (!pc.localDescription && pc.signalingState === 'stable')) {
+          void sendOffer(false);
         }
       }
-    }, 2500);
+    }, 3000);
     return () => clearInterval(retryTimer);
   }, [callState.status, callState.callId, connState, socketConnected]);
 
@@ -942,86 +1065,41 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     }
   }, [socketConnected, callState.status, connState]);
 
-  // Poll WebRTC getStats() for live RTT, packet loss & network quality badge
+  // Silently adapt video resolution/bitrate & preserve audio clarity based on live WebRTC stats
   useEffect(() => {
     if (callState.status !== 'active') return;
-    const pollStats = async () => {
+    const adaptQuality = async () => {
+      const pc = pcRef.current;
+      if (!pc || pc.connectionState === 'closed') return;
       if (!socketConnected) {
-        setNetQuality('poor');
+        if (adaptiveTierRef.current !== '360p') {
+          adaptiveTierRef.current = '360p';
+          healthyStreakRef.current = 0;
+          tuneVideoSendersForHD(pc, getScreenTrackIds(), '360p');
+        }
         return;
       }
-      const pc = pcRef.current;
-      if (!pc) return;
       try {
-        const stats = await pc.getStats();
-        let rttSec: number | null = null;
-        let lossFrac = 0;
-        let maxVideoSide = 0;
-
-        stats.forEach((report) => {
-          if (
-            report.type === 'candidate-pair' &&
-            report.state === 'succeeded' &&
-            typeof report.currentRoundTripTime === 'number'
-          ) {
-            rttSec = report.currentRoundTripTime;
-          } else if (
-            report.type === 'remote-inbound-rtp' &&
-            typeof report.fractionLost === 'number'
-          ) {
-            lossFrac = Math.max(lossFrac, report.fractionLost);
-            if (rttSec === null && typeof report.roundTripTime === 'number') {
-              rttSec = report.roundTripTime;
-            }
-          } else if (
-            (report.type === 'inbound-rtp' || report.type === 'outbound-rtp') &&
-            report.kind === 'video'
-          ) {
-            const w = (report as unknown as { frameWidth?: number }).frameWidth || 0;
-            const h = (report as unknown as { frameHeight?: number }).frameHeight || 0;
-            const longSide = Math.max(w, h);
-            if (report.type === 'inbound-rtp' && longSide > 0) {
-              maxVideoSide = Math.max(maxVideoSide, longSide);
-            } else if (maxVideoSide === 0 && longSide > 0) {
-              maxVideoSide = longSide;
-            }
-          }
-        });
-
-        if (maxVideoSide >= 3500) {
-          setStreamTier('4K');
-        } else if (maxVideoSide >= 2400) {
-          setStreamTier('2K');
-        } else if (maxVideoSide >= 1800) {
-          setStreamTier('1080p');
-        } else if (maxVideoSide > 0) {
-          setStreamTier('HD');
-        } else {
-          setStreamTier(classifyStreamResolutionTier(remoteCamStream || localStreamState));
-        }
-
-        const rttMs =
-          rttSec !== null ? Math.max(1, Math.round(rttSec * 1000)) : wsPingMs ?? null;
-        setRtcRttMs(rttMs);
-
-        if (connState === 'reconnecting' || lossFrac > 0.08 || (rttMs !== null && rttMs > 360)) {
-          setNetQuality('poor');
-        } else if (lossFrac > 0.03 || (rttMs !== null && rttMs > 180)) {
-          setNetQuality('fair');
-        } else if (rttMs !== null && rttMs > 90) {
-          setNetQuality('good');
-        } else {
-          setNetQuality('hd');
+        const metrics = await collectAdaptiveCallMetrics(pc);
+        const { nextTier, nextHealthyStreak } = evaluateAdaptiveQualityTier(
+          adaptiveTierRef.current,
+          metrics,
+          healthyStreakRef.current
+        );
+        healthyStreakRef.current = nextHealthyStreak;
+        if (nextTier !== adaptiveTierRef.current) {
+          adaptiveTierRef.current = nextTier;
+          tuneVideoSendersForHD(pc, getScreenTrackIds(), nextTier);
         }
       } catch {
         // Ignore transient getStats errors
       }
     };
 
-    void pollStats();
-    const id = setInterval(() => void pollStats(), 2500);
+    void adaptQuality();
+    const id = setInterval(() => void adaptQuality(), 2500);
     return () => clearInterval(id);
-  }, [callState.status, socketConnected, connState, wsPingMs]);
+  }, [callState.status, socketConnected, connState]);
 
   useEffect(() => {
     if (callState.status !== 'active') return;
@@ -1225,7 +1303,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
   const toggleCam = async () => {
     if (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0) {
       try {
-        const vid = await acquire4kMediaStream({
+        const vid = await acquireHighQualityMediaStream({
           video: true,
           audio: false,
           facingMode,
@@ -1239,6 +1317,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         }
         setCamOn(true);
         camOnRef.current = true;
+        emitMediaState();
 
         if (activeLensRef.current !== 'none') {
           await applyVideoLens(activeLensRef.current);
@@ -1249,10 +1328,24 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           setLocalStreamState(nextLocal);
           const pc = pcRef.current;
           if (pc) {
-            const sender = findCameraVideoSender(pc);
-            if (sender) {
-              await sender.replaceTrack(videoTrack);
+            const screenIds = getScreenTrackIds();
+            const camTransceiver = pc.getTransceivers().find((t) => {
+              if (t.sender.track && screenIds.has(t.sender.track.id)) return false;
+              const kind = t.sender.track?.kind || t.receiver.track?.kind;
+              return kind === 'video';
+            });
+            if (camTransceiver) {
+              await camTransceiver.sender.replaceTrack(videoTrack);
+              const wasRecvOnly = camTransceiver.direction === 'recvonly';
+              try {
+                camTransceiver.direction = 'sendrecv';
+              } catch {
+                // ignore
+              }
               tuneSenderParameters(pc);
+              if (wasRecvOnly && callStateRef.current.status === 'active') {
+                await sendOffer();
+              }
             } else if (callStateRef.current.status === 'active') {
               pc.addTrack(videoTrack, nextLocal);
               await sendOffer();
@@ -1269,6 +1362,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     rawStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
     localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = next));
     setCamOn(next);
+    emitMediaState();
     if (!next) setFiltersOpen(false);
   };
 
@@ -1384,7 +1478,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
     setStageShareOpen(true);
   };
 
-  const showRemoteVideo = Boolean(remoteCamStream && remoteHasVideo);
+  const showRemoteVideo = Boolean(remoteCamStream && remoteHasVideo && !peerCamOff);
   const showLocalVideo = Boolean(camOn && localStreamState?.getVideoTracks().length);
   const isIncomingRinging = callState.status === 'ringing' && callState.direction === 'incoming';
   const isOutgoingRinging = callState.status === 'ringing' && callState.direction === 'outgoing';
@@ -1396,43 +1490,11 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         : peerOnline === false
           ? 'Offline · Ringing...'
           : 'Ringing...'
-      : connState === 'connected'
-        ? formatDuration(elapsedSec)
-        : connState === 'reconnecting'
-          ? 'Reconnecting...'
+      : !socketConnected || connState === 'reconnecting'
+        ? 'Reconnecting...'
+        : connState === 'connected'
+          ? formatDuration(elapsedSec)
           : 'Connecting...';
-
-  const displayPingMs = callState.status === 'active' ? rtcRttMs ?? wsPingMs : wsPingMs;
-  const networkBadge = (() => {
-    if (!socketConnected) {
-      return {
-        label: 'Reconnecting',
-        cls: 'bg-rose-500/20 border-rose-400/40 text-rose-200',
-        offline: true,
-      };
-    }
-    if (netQuality === 'poor') {
-      return {
-        label: displayPingMs ? `Weak · ${displayPingMs}ms` : 'Weak network',
-        cls: 'bg-rose-500/20 border-rose-400/40 text-rose-200',
-        offline: false,
-      };
-    }
-    if (netQuality === 'fair') {
-      return {
-        label: displayPingMs ? `Fair · ${displayPingMs}ms` : 'Fair network',
-        cls: 'bg-amber-500/20 border-amber-400/40 text-amber-200',
-        offline: false,
-      };
-    }
-    const tierLabel =
-      streamTier !== 'HD' ? streamTier : classifyStreamResolutionTier(remoteCamStream || localStreamState);
-    return {
-      label: displayPingMs ? `${tierLabel} · ${displayPingMs}ms` : tierLabel,
-      cls: 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200',
-      offline: false,
-    };
-  })();
 
   const hasMiniVideo =
     !isIncomingRinging &&
@@ -2227,6 +2289,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           {/* Main Video / Fallback */}
           {miniPrimaryStream ? (
             <CallVideoEl
+              key={miniPrimaryIsLocal ? 'mini-primary-local' : 'mini-primary-remote'}
               stream={miniPrimaryStream}
               muted
               className={`w-full h-full object-cover ${
@@ -2275,6 +2338,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
           <div className="absolute right-1.5 bottom-8 w-12 sm:w-14 aspect-[3/4] rounded-xl overflow-hidden bg-[#191C28] border border-white/40 shadow-xl">
             {miniSecondaryStream ? (
               <CallVideoEl
+                key={miniSecondaryIsLocal ? 'mini-secondary-local' : 'mini-secondary-remote'}
                 stream={miniSecondaryStream}
                 muted
                 className={`w-full h-full object-cover ${
@@ -2355,6 +2419,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
         >
           {callState.mode === 'video' && showLocalVideo ? (
             <CallVideoEl
+              key="incoming-preview-local"
               stream={localStreamState}
               muted
               className={`absolute inset-0 w-full h-full object-cover opacity-55 blur-[2px] ${localMirrorClass}`}
@@ -2524,6 +2589,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                 </div>
               ) : mainShowsRemote ? (
                 <CallVideoEl
+                  key="main-remote"
                   stream={remoteCamStream}
                   muted
                   onAutoplayBlocked={() => setAutoplayBlocked(true)}
@@ -2531,6 +2597,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                 />
               ) : mainShowsLocal ? (
                 <CallVideoEl
+                  key="main-local"
                   stream={localStreamState}
                   muted
                   className={`w-full h-full object-cover ${localMirrorClass}`}
@@ -2602,19 +2669,9 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                     <span className="text-sm sm:text-base font-bold text-white leading-tight truncate drop-shadow">
                       {callState.peer.displayName}
                     </span>
-                    <div className="flex items-center gap-1.5 text-[11px] text-zinc-200/90 leading-tight">
-                      <span className="font-mono-tabular font-semibold">{statusLabel}</span>
-                      <span
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${networkBadge.cls}`}
-                      >
-                        {networkBadge.offline ? (
-                          <WifiOff className="w-2.5 h-2.5" />
-                        ) : (
-                          <Wifi className="w-2.5 h-2.5" />
-                        )}
-                        <span>{networkBadge.label}</span>
-                      </span>
-                    </div>
+                    <span className="text-[11px] font-mono-tabular font-semibold text-zinc-200/90 leading-tight">
+                      {statusLabel}
+                    </span>
                   </div>
                   {autoplayBlocked && (
                     <button
@@ -2698,6 +2755,7 @@ export const DirectCallModal: React.FC<DirectCallModalProps> = ({
                   className="absolute bottom-24 right-3 sm:bottom-24 sm:right-5 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#161924] border border-white/25 shadow-2xl z-20 cursor-pointer active:scale-95 transition-transform"
                 >
                   <CallVideoEl
+                    key={pipIsLocal ? 'pip-local' : 'pip-remote'}
                     stream={pipStream}
                     muted
                     className={`w-full h-full object-cover ${

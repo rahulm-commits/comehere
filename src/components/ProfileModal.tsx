@@ -24,6 +24,10 @@ import {
 } from '../lib/firebase';
 import { PublicProfile, SocialPlatform } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  buildMaxNsAudioConstraintCandidates,
+  enhanceMediaStreamAudio,
+} from '../lib/audioQuality';
 
 interface ProfileModalProps {
   profile: PublicProfile;
@@ -233,10 +237,20 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 1280 } },
-        audio: true,
-      });
+      const audioConstraint = buildMaxNsAudioConstraintCandidates(1)[0];
+      let rawStream: MediaStream;
+      try {
+        rawStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 1080 }, height: { ideal: 1920 } },
+          audio: audioConstraint,
+        });
+      } catch {
+        rawStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 1280 } },
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      }
+      const stream = enhanceMediaStreamAudio(rawStream);
       recordStreamRef.current = stream;
       setRecordingMode(true);
       setTimeout(() => {
@@ -257,9 +271,20 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     const chunks: Blob[] = [];
     recordChunksRef.current = chunks;
 
-    const recorder = mimeType
-      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_500_000 })
-      : new MediaRecorder(stream);
+    let recorder: MediaRecorder;
+    try {
+      recorder = mimeType
+        ? new MediaRecorder(stream, {
+            mimeType,
+            videoBitsPerSecond: 3_000_000,
+            audioBitsPerSecond: 128_000,
+          })
+        : new MediaRecorder(stream, { videoBitsPerSecond: 3_000_000, audioBitsPerSecond: 128_000 });
+    } catch {
+      recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_500_000 })
+        : new MediaRecorder(stream);
+    }
     recorderRef.current = recorder;
 
     recorder.ondataavailable = (ev) => {

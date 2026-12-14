@@ -87,6 +87,7 @@ export interface MessageRecord {
   senderId: string;
   text: string;
   mediaUrl: string;
+  clientSentAt?: number;
   createdAt?: unknown;
   deliveredAt?: unknown;
   seenAt?: unknown;
@@ -250,7 +251,7 @@ export interface RtcSignalMessage {
   fromPhoto: string;
   roomId: string | null;
   callId: string | null;
-  signalType: 'offer' | 'answer' | 'ice' | 'ready';
+  signalType: 'offer' | 'answer' | 'ice' | 'ready' | 'media-state';
   payload: unknown;
 }
 

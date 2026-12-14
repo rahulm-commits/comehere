@@ -298,7 +298,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
             fromPhoto: String(data.fromPhoto || ''),
             roomId: data.roomId ? String(data.roomId) : null,
             callId: data.callId ? String(data.callId) : null,
-            signalType: data.signalType as 'offer' | 'answer' | 'ice' | 'ready',
+            signalType: data.signalType as 'offer' | 'answer' | 'ice' | 'ready' | 'media-state',
             payload: data.payload,
           });
         } else if (type === 'chat:typing') {
@@ -693,7 +693,7 @@ export function useSocket(profile: PublicProfile | null, callbacks: SocketCallba
   const sendRoomReaction = useCallback((emoji: string) => send({ type: 'room:reaction', emoji }), [send]);
 
   const sendRtcSignal = useCallback(
-    (opts: { toUid: string; roomId?: string | null; callId?: string | null; signalType: 'offer' | 'answer' | 'ice' | 'ready'; payload: unknown }) => {
+    (opts: { toUid: string; roomId?: string | null; callId?: string | null; signalType: 'offer' | 'answer' | 'ice' | 'ready' | 'media-state'; payload: unknown }) => {
       send({ type: 'rtc:signal', ...opts });
     },
     [send]

@@ -53,9 +53,13 @@ import {
 } from '../lib/callNotification';
 import { createLensPipeline, LENS_OPTIONS, LensId, LensPipeline } from '../lib/videoLenses';
 import {
-  acquire4kMediaStream,
+  acquireHighQualityMediaStream,
   boostVideoSdpBitrate,
-  tuneVideoSendersFor4K,
+  collectAdaptiveCallMetrics,
+  DEFAULT_RTC_CONFIG,
+  evaluateAdaptiveQualityTier,
+  tuneVideoSendersForHD,
+  VideoResolutionTier,
 } from '../lib/videoQuality';
 import {
   FloatingReaction,
@@ -139,7 +143,7 @@ interface LiveRoomModalProps {
   onSendRtcSignal: (opts: {
     toUid: string;
     roomId: string;
-    signalType: 'offer' | 'answer' | 'ice' | 'ready';
+    signalType: 'offer' | 'answer' | 'ice' | 'ready' | 'media-state';
     payload: unknown;
   }) => void;
   registerRtcHandlers: (handlers: {
@@ -149,15 +153,6 @@ interface LiveRoomModalProps {
     onHostMuted?: (roomId: string, muted: boolean) => void;
   }) => void;
 }
-
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-};
 
 interface RemoteStreamsState {
   cameraStream: MediaStream | null;
@@ -175,14 +170,32 @@ const StreamVideoPlayer: React.FC<{
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    el.srcObject = stream;
-    if (stream) {
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    if (!stream) return;
+
+    const tryPlay = () => {
       el.play().catch((err) => {
         if (err?.name === 'NotAllowedError') {
           onAutoplayBlocked?.();
         }
       });
-    }
+    };
+
+    tryPlay();
+    el.addEventListener('loadedmetadata', tryPlay);
+    el.addEventListener('canplay', tryPlay);
+    stream.addEventListener('addtrack', tryPlay);
+    const vTracks = stream.getVideoTracks();
+    vTracks.forEach((t) => t.addEventListener('unmute', tryPlay));
+
+    return () => {
+      el.removeEventListener('loadedmetadata', tryPlay);
+      el.removeEventListener('canplay', tryPlay);
+      stream.removeEventListener('addtrack', tryPlay);
+      vTracks.forEach((t) => t.removeEventListener('unmute', tryPlay));
+    };
   }, [stream, muted]);
 
   return (
@@ -527,7 +540,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
       }
     }
     const screenIds = new Set(localScreenRef.current?.getTracks().map((t) => t.id) || []);
-    tuneVideoSendersFor4K(pc, screenIds);
+    tuneVideoSendersForHD(pc, screenIds, '1080p');
   };
 
   const sendOfferToPeer = async (peerUid: string, retryCount = 0) => {
@@ -580,7 +593,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     const existing = pcsRef.current.get(peerUid);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = new RTCPeerConnection(DEFAULT_RTC_CONFIG);
     pcsRef.current.set(peerUid, pc);
 
     syncLocalTracksToPc(pc);
@@ -712,10 +725,10 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
           await camVideoSender.replaceTrack(newTrack).catch(() => {
             needsRenegotiate = true;
           });
-          tuneVideoSendersFor4K(pc, screenTrackIds);
+          tuneVideoSendersForHD(pc, screenTrackIds, '1080p');
         } else if (targetStream) {
           pc.addTrack(newTrack, targetStream);
-          tuneVideoSendersFor4K(pc, screenTrackIds);
+          tuneVideoSendersForHD(pc, screenTrackIds, '1080p');
           needsRenegotiate = true;
         }
       } else if (camVideoSender) {
@@ -781,7 +794,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     if (!navigator.mediaDevices?.getUserMedia) return;
     let stream: MediaStream | null = null;
     try {
-      stream = await acquire4kMediaStream({
+      stream = await acquireHighQualityMediaStream({
         video: wantVideo,
         audio: wantAudio,
         facingMode: facingModeRef.current,
@@ -789,7 +802,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     } catch {
       if (wantVideo && wantAudio) {
         try {
-          stream = await acquire4kMediaStream({ video: false, audio: true });
+          stream = await acquireHighQualityMediaStream({ video: false, audio: true });
           setMediaNotice('Camera unavailable — joined stage with audio only.');
         } catch {
           stream = null;
@@ -878,7 +891,11 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
             await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
           }
 
-          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          } catch {
+            return;
+          }
           const queued = pendingIceRef.current.get(peerUid) || [];
           for (const ice of queued) {
             await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
@@ -918,7 +935,11 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
             remoteTrackRolesRef.current.set(peerUid, data.trackRoles);
           }
           if (pc.signalingState !== 'have-local-offer') return;
-          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          } catch {
+            return;
+          }
           const queued = pendingIceRef.current.get(peerUid) || [];
           for (const ice of queued) {
             await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
@@ -979,8 +1000,32 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
 
     void boot();
 
+    const peerTiers = new Map<string, { tier: VideoResolutionTier; streak: number }>();
+    const adaptTimer = window.setInterval(() => {
+      if (!active) return;
+      const screenIds = new Set(localScreenRef.current?.getTracks().map((t) => t.id) || []);
+      pcsRef.current.forEach((pc, peerUid) => {
+        if (pc.connectionState !== 'connected') return;
+        void collectAdaptiveCallMetrics(pc)
+          .then((metrics) => {
+            const state = peerTiers.get(peerUid) || { tier: '1080p', streak: 0 };
+            const { nextTier, nextHealthyStreak } = evaluateAdaptiveQualityTier(
+              state.tier,
+              metrics,
+              state.streak
+            );
+            peerTiers.set(peerUid, { tier: nextTier, streak: nextHealthyStreak });
+            if (nextTier !== state.tier) {
+              tuneVideoSendersForHD(pc, screenIds, nextTier);
+            }
+          })
+          .catch(() => {});
+      });
+    }, 3000);
+
     return () => {
       active = false;
+      window.clearInterval(adaptTimer);
       lensPipelineRef.current?.destroy();
       rawMediaRef.current?.getTracks().forEach((t) => t.stop());
       localScreenRef.current?.getTracks().forEach((t) => t.stop());
@@ -1032,7 +1077,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     }
     if (!rawMediaRef.current || rawMediaRef.current.getAudioTracks().length === 0) {
       try {
-        const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const audioStream = await acquireHighQualityMediaStream({ video: false, audio: true });
         if (!rawMediaRef.current) {
           rawMediaRef.current = audioStream;
         } else {
@@ -1068,7 +1113,7 @@ export const LiveRoomModal: React.FC<LiveRoomModalProps> = ({
     }
     if (!rawMediaRef.current || rawMediaRef.current.getVideoTracks().length === 0) {
       try {
-        const videoStream = await acquire4kMediaStream({
+        const videoStream = await acquireHighQualityMediaStream({
           video: true,
           audio: false,
           facingMode: facingModeRef.current,

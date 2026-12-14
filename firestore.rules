@@ -389,7 +389,7 @@ service cloud.firestore {
         function isValidMessage(data) {
           return data.keys().hasAll(['conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt'])
             && data.keys().hasOnly([
-              'conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'createdAt',
+              'conversationId', 'participants', 'senderId', 'text', 'mediaUrl', 'clientSentAt', 'createdAt',
               'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
               'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl',
               'hiddenForUids', 'replyPreview', 'isForwarded', 'callEvent',
@@ -403,6 +403,7 @@ service cloud.firestore {
             && data.text is string && data.text.size() <= 1000
             && data.mediaUrl is string && data.mediaUrl.size() <= 350000
             && (data.text.size() > 0 || data.mediaUrl.size() > 0 || isMessageDeleted(data))
+            && (!data.keys().hasAny(['clientSentAt']) || (data.clientSentAt is int && data.clientSentAt >= 1700000000000 && data.clientSentAt <= 4102444800000))
             && data.createdAt is timestamp
             && (!data.keys().hasAny(['deliveredAt']) || data.deliveredAt is timestamp)
             && (!data.keys().hasAny(['seenAt']) || data.seenAt is timestamp)
@@ -473,6 +474,8 @@ service cloud.firestore {
           && request.resource.data.participants == resource.data.participants
           && request.resource.data.senderId == resource.data.senderId
           && request.resource.data.createdAt == resource.data.createdAt
+          && (!resource.data.keys().hasAny(['clientSentAt']) || (request.resource.data.keys().hasAny(['clientSentAt']) && request.resource.data.clientSentAt == resource.data.clientSentAt))
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clientSentAt'])
           && (
             (
               request.auth.uid in resource.data.participants

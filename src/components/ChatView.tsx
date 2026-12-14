@@ -27,6 +27,7 @@ import {
   PhoneOutgoing,
   Play,
   Plus,
+  RefreshCw,
   Reply,
   Send,
   SmilePlus,
@@ -97,6 +98,22 @@ import {
   VoiceMessagePlayer,
   WAVEFORM_BAR_COUNT,
 } from './VoiceMessagePlayer';
+import { acquireHdAudioStream, pickHdAudioRecorderMimeType } from '../lib/audioQuality';
+import {
+  enqueueOfflineMessage,
+  getLocalClientSentAt,
+  isNavigatorOffline,
+  markOutboxItemCommittedIfPresent,
+  OutboxMessageItem,
+  removeOfflineMessage,
+  retryOfflineMessage,
+  summarizeOutboxItem,
+  useOfflineOutbox,
+} from '../lib/offlineOutbox';
+
+interface LocalMessageRecord extends MessageRecord {
+  hasPendingWrites?: boolean;
+}
 
 const MAX_VOICE_SECONDS = 42;
 const MAX_MEDIA_DATAURL_CHARS = 340000;
@@ -127,20 +144,7 @@ const MORE_MESSAGE_REACTIONS = [
 ];
 
 function pickAudioMimeType(): string {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-    return '';
-  }
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-    'audio/ogg',
-  ];
-  for (const mime of candidates) {
-    if (MediaRecorder.isTypeSupported(mime)) return mime;
-  }
-  return '';
+  return pickHdAudioRecorderMimeType() || '';
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -221,7 +225,7 @@ interface ChatViewProps {
   onOpenSharedMessages?: (grant: MessageAccessGrantRecord) => void;
 }
 
-function getMessageCreatedMs(msg: MessageRecord): number | null {
+function getMessageServerMs(msg: MessageRecord): number | null {
   const ts = msg.createdAt;
   if (!ts || typeof ts !== 'object') return null;
   const typed = ts as { toMillis?: () => number; seconds?: number };
@@ -230,7 +234,24 @@ function getMessageCreatedMs(msg: MessageRecord): number | null {
   return null;
 }
 
-function formatMessageClock(ts: unknown): string {
+function getMessageSentMs(msg: MessageRecord, ownerUid?: string): number | null {
+  if (typeof msg.clientSentAt === 'number' && Number.isFinite(msg.clientSentAt)) {
+    return msg.clientSentAt;
+  }
+  if (ownerUid) {
+    const localSentAt = getLocalClientSentAt(ownerUid, msg.id);
+    if (localSentAt !== null) return localSentAt;
+  }
+  return getMessageServerMs(msg);
+}
+
+function formatMessageClock(ts: unknown, clientSentAt?: number): string {
+  if (typeof clientSentAt === 'number' && Number.isFinite(clientSentAt)) {
+    return new Date(clientSentAt).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  }
   if (ts && typeof ts === 'object') {
     const typed = ts as { toMillis?: () => number; seconds?: number };
     const ms =
@@ -253,7 +274,7 @@ function formatMessageClock(ts: unknown): string {
 }
 
 function isWithinOneHourWindow(msg: MessageRecord): boolean {
-  const createdMs = getMessageCreatedMs(msg);
+  const createdMs = getMessageServerMs(msg);
   if (createdMs === null) return true;
   return Date.now() - createdMs < MESSAGE_ACTION_WINDOW_MS;
 }
@@ -306,35 +327,7 @@ function summarizeMessage(msg: MessageRecord): string {
 }
 
 async function acquireCleanVoiceStream(): Promise<MediaStream> {
-  const attempts: MediaStreamConstraints[] = [
-    {
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: true,
-        sampleRate: 48000,
-        channelCount: 1,
-      },
-    },
-    {
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: true,
-      },
-    },
-    { audio: true },
-  ];
-
-  let lastErr: unknown = null;
-  for (const constraints of attempts) {
-    try {
-      return await navigator.mediaDevices.getUserMedia(constraints);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error('Microphone unavailable');
+  return acquireHdAudioStream({ dspNoiseSuppression: true, channelCount: 1 });
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -369,7 +362,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onAskMessageAccess,
   onOpenSharedMessages,
 }) => {
-  const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [messages, setMessages] = useState<LocalMessageRecord[]>([]);
+  const outboxItems = useOfflineOutbox(currentUser.uid);
+  const [outboxActionItem, setOutboxActionItem] = useState<OutboxMessageItem | null>(null);
   const [text, setText] = useState('');
   const [tempCallSendMode, setTempCallSendMode] = useState(false);
   const [keepingTempIds, setKeepingTempIds] = useState<Record<string, boolean>>({});
@@ -425,10 +420,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [forwardingMessage, setForwardingMessage] = useState<MessageRecord | null>(null);
   const [forwardingToUid, setForwardingToUid] = useState<string | null>(null);
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
 
   useEffect(() => {
     setShowMoreActionEmojis(false);
   }, [actionMessage?.id]);
+
+  useEffect(() => {
+    if (!lightboxImageUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImageUrl(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImageUrl]);
   const [pendingPhoto, setPendingPhoto] = useState<{
     previewUrl: string;
     dataUrl: string | null;
@@ -629,15 +634,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const unsub = onSnapshot(
       q,
       (snap) => {
-        const list: MessageRecord[] = snap.docs
+        const list: LocalMessageRecord[] = snap.docs
           .map((d) => ({
             id: d.id,
             ...(d.data() as Omit<MessageRecord, 'id'>),
+            hasPendingWrites: d.metadata.hasPendingWrites,
           }))
           .sort((a, b) => {
-            const aSec = (a.createdAt as { seconds?: number } | null)?.seconds ?? Number.MAX_SAFE_INTEGER;
-            const bSec = (b.createdAt as { seconds?: number } | null)?.seconds ?? Number.MAX_SAFE_INTEGER;
-            return aSec - bSec;
+            const aMs = getMessageSentMs(a, currentUser.uid) ?? Number.MAX_SAFE_INTEGER;
+            const bMs = getMessageSentMs(b, currentUser.uid) ?? Number.MAX_SAFE_INTEGER;
+            return aMs - bMs;
           });
         loadedConvoIdRef.current = activeConvoId;
         setMessages(list);
@@ -647,6 +653,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     return () => unsub();
   }, [selectedConvo?.id, currentUser.uid]);
+
+  useEffect(() => {
+    for (const m of messages) {
+      if (!m.hasPendingWrites && getMessageServerMs(m) !== null) {
+        markOutboxItemCommittedIfPresent(currentUser.uid, m.id);
+      }
+    }
+  }, [messages, currentUser.uid]);
 
   // Subscribe to user's custom, imported & favorite stickers
   useEffect(() => {
@@ -875,6 +889,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setThreadMenuOpen(false);
     setReportMenuOpen(false);
     setActionMessage(null);
+    setOutboxActionItem(null);
     setShowMoreActionEmojis(false);
     setReactionInspectorMsg(null);
     setEditingMessage(null);
@@ -957,18 +972,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
     ? getTimestampMs(selectedConvo.clearedAtByUid[currentUser.uid])
     : null;
 
-  const visibleMessages = messages.filter((m) => {
+  const visibleMessages: LocalMessageRecord[] = messages.filter((m) => {
     if ((m.hiddenForUids || []).includes(currentUser.uid)) return false;
     if (myClearedAtMs) {
-      const msgMs = getTimestampMs(m.createdAt);
+      const msgMs = getMessageServerMs(m);
       if (msgMs && msgMs <= myClearedAtMs) return false;
     }
     return true;
   });
 
-  const messagesById = new Map<string, MessageRecord>();
+  const messagesById = new Map<string, LocalMessageRecord>();
   for (const m of visibleMessages) {
     messagesById.set(m.id, m);
+  }
+
+  const convoOutboxItems = selectedConvo
+    ? outboxItems.filter((oi) => oi.conversationId === selectedConvo.id)
+    : [];
+  const outboxById = new Map<string, OutboxMessageItem>();
+  for (const oi of convoOutboxItems) {
+    outboxById.set(oi.id, oi);
   }
 
   // While the call is active, any kept temporary message remains strictly in-place inside
@@ -985,24 +1008,42 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   let maxKnownSortMs = 0;
   for (const m of visibleMessages) {
-    const ms = getMessageCreatedMs(m);
+    const ms = getMessageSentMs(m, currentUser.uid);
     if (ms !== null && ms > maxKnownSortMs) maxKnownSortMs = ms;
   }
   for (const tm of activeCallMessages) {
     if (tm.createdAt > maxKnownSortMs) maxKnownSortMs = tm.createdAt;
   }
+  for (const oi of convoOutboxItems) {
+    if (oi.clientSentAt > maxKnownSortMs) maxKnownSortMs = oi.clientSentAt;
+  }
 
   type ChatTimelineItem =
-    | { kind: 'saved'; key: string; sortMs: number; seq: number; msg: MessageRecord }
-    | { kind: 'temp'; key: string; sortMs: number; seq: number; tm: RoomChatMessage };
+    | { kind: 'saved'; key: string; sortMs: number; seq: number; msg: LocalMessageRecord }
+    | { kind: 'temp'; key: string; sortMs: number; seq: number; tm: RoomChatMessage }
+    | { kind: 'outbox'; key: string; sortMs: number; seq: number; item: OutboxMessageItem };
 
   const timelineItems: ChatTimelineItem[] = [];
+  const renderedOutboxAsSaved = new Set<string>();
+
   visibleMessages.forEach((msg, idx) => {
     if (suppressedKeptIds.has(msg.id)) return;
-    const serverMs = getMessageCreatedMs(msg);
+    const outboxMatch = outboxById.get(msg.id);
+    if (outboxMatch) {
+      const serverConfirmed =
+        !msg.hasPendingWrites &&
+        getMessageServerMs(msg) !== null &&
+        outboxMatch.status !== 'failed_offline';
+      if (!serverConfirmed) {
+        return;
+      }
+      renderedOutboxAsSaved.add(msg.id);
+    }
+
+    const sentMs = getMessageSentMs(msg, currentUser.uid);
     let sortMs: number;
-    if (serverMs !== null) {
-      sortMs = serverMs;
+    if (sentMs !== null) {
+      sortMs = sentMs;
       optimisticCreatedMsRef.current.delete(msg.id);
     } else {
       const existingFallback = optimisticCreatedMsRef.current.get(msg.id);
@@ -1020,6 +1061,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
       sortMs,
       seq: idx,
       msg,
+    });
+  });
+
+  convoOutboxItems.forEach((oi) => {
+    if (renderedOutboxAsSaved.has(oi.id)) return;
+    timelineItems.push({
+      kind: 'outbox',
+      key: oi.id,
+      sortMs: oi.clientSentAt,
+      seq: visibleMessages.length + 10000 + oi.seq,
+      item: oi,
     });
   });
 
@@ -1101,9 +1153,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     if (appended && lastItem) {
       const isMine =
-        lastItem.kind === 'temp'
-          ? lastItem.tm.uid === currentUser.uid
-          : lastItem.msg.senderId === currentUser.uid;
+        lastItem.kind === 'outbox'
+          ? true
+          : lastItem.kind === 'temp'
+            ? lastItem.tm.uid === currentUser.uid
+            : lastItem.msg.senderId === currentUser.uid;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const forceScroll = Date.now() < forceScrollBottomUntilRef.current;
       if (isMine || forceScroll) {
@@ -1168,53 +1222,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     stopTypingSignal();
     forceScrollBottomUntilRef.current = Date.now() + 2600;
-    setSending(true);
     setSendError(null);
     const replyPreview = replyingTo ? summarizeMessage(replyingTo).slice(0, 180) : '';
-    try {
-      await addDoc(collection(db, 'conversations', selectedConvo.id, 'messages'), {
-        conversationId: selectedConvo.id,
-        participants: selectedConvo.participants,
-        senderId: currentUser.uid,
-        text: cleanText,
-        mediaUrl,
-        ...(replyPreview ? { replyPreview } : {}),
-        createdAt: serverTimestamp(),
-      });
+    const targetPeerUid = selectedConvo.participants.find((id) => id !== currentUser.uid) || '';
 
-      const lastLabel = (
-        customLastMessage ||
-        cleanText ||
-        (isAudioMediaUrl(mediaUrl) ? 'Voice message' : 'Sent a photo')
-      ).slice(0, 480);
+    enqueueOfflineMessage({
+      ownerUid: currentUser.uid,
+      conversationId: selectedConvo.id,
+      participants: selectedConvo.participants,
+      peerUid: targetPeerUid,
+      text: cleanText,
+      mediaUrl,
+      ...(customLastMessage ? { customLastMessage } : {}),
+      ...(replyPreview ? { replyPreview } : {}),
+      senderName: currentUser.displayName,
+      senderPhoto: currentUser.photoUrl,
+    });
 
-      await updateDoc(doc(db, 'conversations', selectedConvo.id), {
-        lastMessage: lastLabel,
-        lastSenderId: currentUser.uid,
-        updatedAt: serverTimestamp(),
-        hiddenForUids: [],
-        lastMessageDeliveredAt: deleteField(),
-        lastMessageSeenAt: deleteField(),
-      });
-      const peerUid = selectedConvo.participants.find((id) => id !== currentUser.uid);
-      if (peerUid) {
-        void notifyRecipientMessagePush({
-          getIdToken: async () => (auth.currentUser ? await auth.currentUser.getIdToken() : null),
-          toUid: peerUid,
-          conversationId: selectedConvo.id,
-          previewText: lastLabel,
-          senderName: currentUser.displayName,
-          senderPhoto: currentUser.photoUrl,
-        });
-      }
-      setText('');
-      setReplyingTo(null);
-    } catch (err) {
-      console.error('Failed to send message', err);
-      setSendError('Could not send message. Please check your connection.');
-    } finally {
-      setSending(false);
-    }
+    setText('');
+    setReplyingTo(null);
+    scrollMessagesToBottom(false);
   };
 
   const handleSendSticker = async (sticker: SendStickerInput) => {
@@ -1230,7 +1257,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     stopTypingSignal();
     forceScrollBottomUntilRef.current = Date.now() + 2600;
-    setSending(true);
     setSendError(null);
     const nextRecent = saveRecentStickerId(currentUser.uid, sticker.id);
     setRecentStickerIds(nextRecent);
@@ -1238,7 +1264,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const ownedSticker = userStickers.find(
       (s) => s.id === sticker.id || s.imageUrl === sticker.imageUrl
     );
-    if (ownedSticker) {
+    if (ownedSticker && !isNavigatorOffline()) {
       void updateDoc(doc(db, 'userStickers', ownedSticker.id), {
         lastUsedMs: Math.floor(Date.now()),
         updatedAt: serverTimestamp(),
@@ -1247,46 +1273,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     const replyPreview = replyingTo ? summarizeMessage(replyingTo).slice(0, 180) : '';
     const cleanStickerName = (sticker.name || 'Sticker').trim().slice(0, 60) || 'Sticker';
-    try {
-      await addDoc(collection(db, 'conversations', selectedConvo.id, 'messages'), {
-        conversationId: selectedConvo.id,
-        participants: selectedConvo.participants,
-        senderId: currentUser.uid,
-        text: '',
-        mediaUrl: sticker.imageUrl,
-        isSticker: true,
-        stickerName: cleanStickerName,
-        ...(sticker.audioUrl ? { stickerAudioUrl: sticker.audioUrl } : {}),
-        ...(replyPreview ? { replyPreview } : {}),
-        createdAt: serverTimestamp(),
-      });
+    const targetPeerUid = selectedConvo.participants.find((id) => id !== currentUser.uid) || '';
 
-      await updateDoc(doc(db, 'conversations', selectedConvo.id), {
-        lastMessage: sticker.audioUrl ? '🔊 Sticker' : 'Sticker',
-        lastSenderId: currentUser.uid,
-        updatedAt: serverTimestamp(),
-        hiddenForUids: [],
-        lastMessageDeliveredAt: deleteField(),
-        lastMessageSeenAt: deleteField(),
-      });
-      const peerUid = selectedConvo.participants.find((id) => id !== currentUser.uid);
-      if (peerUid) {
-        void notifyRecipientMessagePush({
-          getIdToken: async () => (auth.currentUser ? await auth.currentUser.getIdToken() : null),
-          toUid: peerUid,
-          conversationId: selectedConvo.id,
-          previewText: sticker.audioUrl ? `🔊 ${cleanStickerName}` : `Sticker: ${cleanStickerName}`,
-          senderName: currentUser.displayName,
-          senderPhoto: currentUser.photoUrl,
-        });
-      }
-      setReplyingTo(null);
-    } catch (err) {
-      console.error('Failed to send sticker', err);
-      setSendError('Could not send sticker. Please check your connection.');
-    } finally {
-      setSending(false);
-    }
+    enqueueOfflineMessage({
+      ownerUid: currentUser.uid,
+      conversationId: selectedConvo.id,
+      participants: selectedConvo.participants,
+      peerUid: targetPeerUid,
+      text: '',
+      mediaUrl: sticker.imageUrl,
+      isSticker: true,
+      stickerName: cleanStickerName,
+      ...(sticker.audioUrl ? { stickerAudioUrl: sticker.audioUrl } : {}),
+      ...(replyPreview ? { replyPreview } : {}),
+      senderName: currentUser.displayName,
+      senderPhoto: currentUser.photoUrl,
+    });
+
+    setReplyingTo(null);
+    scrollMessagesToBottom(false);
   };
 
   const handleSaveStudioSticker = async (payload: StickerSavePayload, andSend: boolean) => {
@@ -1530,12 +1535,58 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setForwardingMessage(null);
       return;
     }
+    const existingConvo = conversations.find((c) => c.participants.includes(target.uid));
+    const fwdText = forwardingMessage.text || '';
+    const fwdMedia = forwardingMessage.mediaUrl || '';
+    const isFwdSticker = Boolean(forwardingMessage.isSticker && fwdMedia);
+    const lastLabel = isFwdSticker
+      ? forwardingMessage.stickerAudioUrl
+        ? '🔊 Sticker'
+        : 'Sticker'
+      : fwdText || (isAudioMediaUrl(fwdMedia) ? 'Forwarded voice message' : 'Forwarded a photo');
+
+    if (existingConvo) {
+      enqueueOfflineMessage({
+        ownerUid: currentUser.uid,
+        conversationId: existingConvo.id,
+        participants: existingConvo.participants,
+        peerUid: target.uid,
+        text: fwdText,
+        mediaUrl: fwdMedia,
+        customLastMessage: lastLabel,
+        ...(isFwdSticker
+          ? {
+              isSticker: true,
+              stickerName: (forwardingMessage.stickerName || 'Sticker').slice(0, 60),
+              ...(forwardingMessage.stickerAudioUrl
+                ? { stickerAudioUrl: forwardingMessage.stickerAudioUrl }
+                : {}),
+            }
+          : {}),
+        isForwarded: true,
+        senderName: currentUser.displayName,
+        senderPhoto: currentUser.photoUrl,
+      });
+      setForwardingMessage(null);
+      flashStatus(
+        isNavigatorOffline()
+          ? `Queued forward to ${target.displayName}`
+          : `Forwarded to ${target.displayName}`
+      );
+      return;
+    }
+
+    if (isNavigatorOffline()) {
+      setSendError('Connect to network once to start a new thread with this user.');
+      return;
+    }
+
     setForwardingToUid(target.uid);
     setSendError(null);
     try {
       const targetConvId = onEnsureConversation
         ? await onEnsureConversation(target.uid, 'Forwarded a message')
-        : conversations.find((c) => c.participants.includes(target.uid))?.id || null;
+        : null;
 
       if (!targetConvId) {
         setSendError('Unable to open target conversation.');
@@ -1543,14 +1594,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
 
       const fwdParticipants = [currentUser.uid, target.uid].sort();
-      const fwdText = forwardingMessage.text || '';
-      const fwdMedia = forwardingMessage.mediaUrl || '';
-      const isFwdSticker = Boolean(forwardingMessage.isSticker && fwdMedia);
-      const lastLabel = isFwdSticker
-        ? forwardingMessage.stickerAudioUrl
-          ? '🔊 Sticker'
-          : 'Sticker'
-        : fwdText || (isAudioMediaUrl(fwdMedia) ? 'Forwarded voice message' : 'Forwarded a photo');
+      const forwardSentAt = Date.now();
 
       await addDoc(collection(db, 'conversations', targetConvId, 'messages'), {
         conversationId: targetConvId,
@@ -1558,6 +1602,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         senderId: currentUser.uid,
         text: fwdText,
         mediaUrl: fwdMedia,
+        clientSentAt: forwardSentAt,
         ...(isFwdSticker
           ? {
               isSticker: true,
@@ -1858,18 +1903,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       recorderStreamRef.current = stream;
       const mimeType = pickAudioMimeType();
-      const recorder = new MediaRecorder(stream, {
-        ...(mimeType ? { mimeType } : {}),
-        audioBitsPerSecond: 48000,
-      });
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, {
+          ...(mimeType ? { mimeType } : {}),
+          audioBitsPerSecond: 112000,
+        });
+      } catch {
+        recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      }
 
       voiceChunksRef.current = [];
       capturedLevelsRef.current = [];
       voiceActionRef.current = 'preview';
+      let recordedBytes = 0;
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           voiceChunksRef.current.push(ev.data);
+          recordedBytes += ev.data.size;
+          // Auto-finish cleanly before exceeding Firestore mediaUrl data URL limit (~340k base64 chars)
+          if (recordedBytes >= 242_000 && recorder.state === 'recording') {
+            voiceActionRef.current = 'preview';
+            recorder.stop();
+          }
         }
       };
 
@@ -2257,6 +2314,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   isOnCallWithThisUser && activeCall && activeCall.messages.length > 0
                     ? activeCall.messages[activeCall.messages.length - 1]
                     : null;
+                const convoOutbox = outboxItems.filter((oi) => oi.conversationId === convo.id);
+                const latestConvoOutbox =
+                  convoOutbox.length > 0 ? convoOutbox[convoOutbox.length - 1] : null;
+                const convoOutboxFailed = convoOutbox.some((oi) => oi.status === 'failed_offline');
                 const isLastMine = convo.lastSenderId === currentUser.uid;
                 const myConvoClearedMs = convo.clearedAtByUid?.[currentUser.uid]
                   ? getTimestampMs(convo.clearedAtByUid[currentUser.uid])
@@ -2325,6 +2386,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <p className="text-xs text-emerald-400 font-semibold truncate mt-0.5">
                           typing...
                         </p>
+                      ) : latestConvoOutbox ? (
+                        <div className="flex items-center gap-1.5 text-xs truncate mt-0.5 text-zinc-300">
+                          {convoOutboxFailed ? (
+                            <span
+                              className="w-3.5 h-3.5 rounded-full bg-rose-500 text-white inline-flex items-center justify-center shrink-0"
+                              aria-label="Message not sent"
+                            >
+                              <X className="w-2.5 h-2.5 stroke-[3]" />
+                            </span>
+                          ) : (
+                            <Clock className="w-3.5 h-3.5 text-zinc-400 shrink-0" aria-label="Sending" />
+                          )}
+                          <span className="truncate">
+                            {convoOutboxFailed ? 'Message not sent · ' : ''}
+                            {summarizeOutboxItem(latestConvoOutbox)} ·{' '}
+                            {formatMessageClock(null, latestConvoOutbox.clientSentAt)}
+                          </span>
+                        </div>
                       ) : lastTempCallMsg ? (
                         <p className="text-xs text-violet-300 font-medium truncate mt-0.5 flex items-center gap-1">
                           <Clock className="w-3 h-3 shrink-0" />
@@ -2806,6 +2885,201 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   );
                 }
 
+                if (item.kind === 'outbox') {
+                  const oi = item.item;
+                  const isFailed = oi.status === 'failed_offline';
+                  const hasOutboxText = Boolean(oi.text && oi.text.trim().length > 0);
+                  const isOutboxAudio = Boolean(oi.mediaUrl && isAudioMediaUrl(oi.mediaUrl));
+                  const isOutboxSticker = Boolean(oi.isSticker && oi.mediaUrl);
+                  const isOutboxImageOnly = Boolean(
+                    oi.mediaUrl && !isOutboxAudio && !hasOutboxText && !isOutboxSticker
+                  );
+                  const isPlayingOutboxSound = playingSoundMsgId === oi.id;
+                  const outboxClock = formatMessageClock(null, oi.clientSentAt);
+
+                  const outboxStatusMeta = (
+                    <>
+                      <span className="font-mono-tabular">{outboxClock}</span>
+                      {isFailed ? (
+                        <span className="inline-flex items-center gap-1 text-rose-200 font-semibold">
+                          <span
+                            className="w-3.5 h-3.5 rounded-full bg-rose-500 text-white inline-flex items-center justify-center shrink-0"
+                            aria-label="Message not sent"
+                          >
+                            <X className="w-2.5 h-2.5 stroke-[3]" />
+                          </span>
+                          <span>Message not sent</span>
+                        </span>
+                      ) : (
+                        <Clock className="w-3 h-3 text-white/75 shrink-0" aria-label="Sending" />
+                      )}
+                    </>
+                  );
+
+                  return (
+                    <div
+                      key={item.key}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setOutboxActionItem(oi);
+                      }}
+                      className="relative flex items-center group justify-end"
+                    >
+                      <div className="flex items-center gap-1.5 max-w-[82%] flex-row-reverse">
+                        <div className="relative flex flex-col min-w-0">
+                          {isOutboxSticker ? (
+                            <div className="space-y-1">
+                              {oi.isForwarded && (
+                                <div className="flex items-center gap-1 text-[10px] font-semibold italic text-zinc-400 px-1">
+                                  <Forward className="w-3 h-3" />
+                                  <span>Forwarded</span>
+                                </div>
+                              )}
+                              {oi.replyPreview && (
+                                <div className="px-2.5 py-1 rounded-xl bg-[#191C26]/90 border-l-2 border-violet-400 text-[11px] leading-snug text-zinc-300 line-clamp-2 max-w-[180px]">
+                                  {oi.replyPreview}
+                                </div>
+                              )}
+                              <div className="relative inline-block">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (oi.stickerAudioUrl) {
+                                      if (isPlayingOutboxSound) {
+                                        stopStickerSound();
+                                        setPlayingSoundMsgId(null);
+                                      } else {
+                                        setPlayingSoundMsgId(oi.id);
+                                        void playStickerSound(oi.stickerAudioUrl, () => {
+                                          setPlayingSoundMsgId((cur) =>
+                                            cur === oi.id ? null : cur
+                                          );
+                                        });
+                                      }
+                                    } else {
+                                      setOutboxActionItem(oi);
+                                    }
+                                  }}
+                                  title={oi.stickerName || 'Sticker'}
+                                  className="block rounded-2xl p-1 cursor-pointer opacity-85"
+                                >
+                                  <img
+                                    src={oi.mediaUrl}
+                                    alt={oi.stickerName || 'Sticker'}
+                                    referrerPolicy="no-referrer"
+                                    className="w-36 h-36 sm:w-40 sm:h-40 object-contain drop-shadow-[0_6px_16px_rgba(0,0,0,0.45)]"
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setOutboxActionItem(oi)}
+                                  className="mt-0.5 ml-auto px-2 py-0.5 rounded-full bg-black/75 border border-rose-400/35 inline-flex items-center gap-1 text-[10px] leading-none text-white whitespace-nowrap select-none cursor-pointer"
+                                >
+                                  {outboxStatusMeta}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              onClick={() => {
+                                if (isFailed) setOutboxActionItem(oi);
+                              }}
+                              title={
+                                isFailed
+                                  ? 'Message not sent — tap to retry or delete'
+                                  : 'Sending message...'
+                              }
+                              className={`rounded-[18px] select-text transition-colors ${
+                                isOutboxImageOnly && !oi.isForwarded && !oi.replyPreview
+                                  ? 'p-1'
+                                  : 'px-3 py-1.5 space-y-1'
+                              } ${
+                                isFailed
+                                  ? 'bg-gradient-to-br from-violet-600/80 to-indigo-600/80 border border-rose-400/45 text-white rounded-br-[5px] cursor-pointer'
+                                  : 'bg-gradient-to-br from-violet-600/90 to-indigo-600/90 text-white rounded-br-[5px]'
+                              }`}
+                            >
+                              {oi.isForwarded && (
+                                <div className="flex items-center gap-1 text-[10px] font-semibold italic text-white/75">
+                                  <Forward className="w-3 h-3" />
+                                  <span>Forwarded</span>
+                                </div>
+                              )}
+                              {oi.replyPreview && (
+                                <div className="px-2 py-0.5 rounded-lg border-l-2 bg-black/20 border-white/60 text-white/90 text-[11px] leading-snug line-clamp-2">
+                                  {oi.replyPreview}
+                                </div>
+                              )}
+                              {oi.mediaUrl &&
+                                (isOutboxAudio ? (
+                                  <VoiceMessagePlayer src={oi.mediaUrl} isMine />
+                                ) : (
+                                  <div className="relative">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setLightboxImageUrl(oi.mediaUrl || null);
+                                      }}
+                                      title="Tap to open full photo"
+                                      aria-label="Open full photo"
+                                      className="block cursor-pointer group/img focus:outline-none"
+                                    >
+                                      <img
+                                        src={oi.mediaUrl}
+                                        alt="Pending media"
+                                        referrerPolicy="no-referrer"
+                                        draggable={false}
+                                        className="rounded-xl max-h-64 object-cover opacity-85 transition-opacity group-hover/img:opacity-95"
+                                      />
+                                    </button>
+                                    {isOutboxImageOnly && (
+                                      <span className="mt-1 px-2 py-0.5 rounded-full bg-black/75 backdrop-blur-sm inline-flex items-center gap-1 text-[10px] leading-none text-white whitespace-nowrap select-none">
+                                        {outboxStatusMeta}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              {hasOutboxText && (
+                                <div className="text-[13.5px] leading-[1.35] break-words after:content-[''] after:block after:clear-both">
+                                  <span className="whitespace-pre-wrap">
+                                    {renderTextWithLinks(
+                                      oi.text,
+                                      'underline underline-offset-2 text-sky-200 hover:text-white break-all'
+                                    )}
+                                  </span>
+                                  <span className="float-right ml-2.5 mt-[3px] inline-flex items-center gap-1 text-[10px] leading-none whitespace-nowrap select-none text-white/85">
+                                    {outboxStatusMeta}
+                                  </span>
+                                </div>
+                              )}
+                              {isOutboxAudio && !hasOutboxText && (
+                                <div className="flex items-center justify-end gap-1 -mt-0.5 text-[10px] leading-none whitespace-nowrap select-none text-white/85">
+                                  {outboxStatusMeta}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-1 shrink-0 transition-opacity">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOutboxActionItem(oi);
+                            }}
+                            aria-label="Unsent message options"
+                            className="w-7 h-7 rounded-full bg-[#1C1F2B] text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer"
+                          >
+                            <MoreHorizontal className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
                 const msg = item.msg;
                 const isMine = msg.senderId === currentUser.uid;
                 const dragX = swipeOffsets[msg.id] || 0;
@@ -2945,7 +3219,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                       isCompleted ? 'text-emerald-200/80' : 'text-rose-200/80'
                                     }`}
                                   >
-                                    {subtitleText} · {formatMessageClock(msg.createdAt)}
+                                    {subtitleText} · {formatMessageClock(msg.createdAt, msg.clientSentAt ?? getLocalClientSentAt(currentUser.uid, msg.id) ?? undefined)}
                                   </p>
                                 </div>
                               </div>
@@ -2973,21 +3247,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           const isAudio = Boolean(msg.mediaUrl && isAudioMediaUrl(msg.mediaUrl));
                           const isStickerMsg = Boolean(msg.isSticker && !isDeleted && msg.mediaUrl);
                           const isImageOnly = Boolean(msg.mediaUrl && !isAudio && !hasText && !isStickerMsg);
+                          const resolvedClientSentAt =
+                            msg.clientSentAt ?? getLocalClientSentAt(currentUser.uid, msg.id) ?? undefined;
                           const statusMeta = (
                             <>
                               {Boolean(msg.editedAt) && <span>Edited</span>}
                               <span className="font-mono-tabular">
-                                {formatMessageClock(msg.createdAt)}
+                                {formatMessageClock(msg.createdAt, resolvedClientSentAt)}
                               </span>
                               {isMine &&
                                 (() => {
-                                  const msgCreatedMs = getMessageCreatedMs(msg);
+                                  const msgServerMs = getMessageServerMs(msg);
                                   const wmMs = selectedConvo
                                     ? (deliveredByConvo?.[selectedConvo.id] ?? 0)
                                     : 0;
                                   const isMsgDelivered =
                                     Boolean(msg.deliveredAt) ||
-                                    (msgCreatedMs !== null && wmMs >= msgCreatedMs - 2000);
+                                    (msgServerMs !== null && wmMs >= msgServerMs - 2000);
                                   if (msg.seenAt) {
                                     return (
                                       <CheckCheck
@@ -3151,28 +3427,41 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                       <VoiceMessagePlayer src={msg.mediaUrl} isMine={isMine} />
                                     ) : (
                                       <div className="relative">
-                                        <img
-                                          src={msg.mediaUrl}
-                                          alt="Shared media"
-                                          referrerPolicy="no-referrer"
-                                          onLoad={() => {
-                                            const el = messagesScrollRef.current;
-                                            if (!el) return;
-                                            const nearBottom =
-                                              el.scrollHeight - el.scrollTop - el.clientHeight < 420;
-                                            if (
-                                              Date.now() < initialPinUntilRef.current ||
-                                              Date.now() < forceScrollBottomUntilRef.current ||
-                                              isMine ||
-                                              nearBottom
-                                            ) {
-                                              el.scrollTop = el.scrollHeight;
-                                            }
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            clearLongPressTimer();
+                                            setLightboxImageUrl(msg.mediaUrl || null);
                                           }}
-                                          className="rounded-xl max-h-64 object-cover"
-                                        />
+                                          title="Tap to open full photo"
+                                          aria-label="Open full photo"
+                                          className="block cursor-pointer group/img focus:outline-none"
+                                        >
+                                          <img
+                                            src={msg.mediaUrl}
+                                            alt="Shared media"
+                                            referrerPolicy="no-referrer"
+                                            draggable={false}
+                                            onLoad={() => {
+                                              const el = messagesScrollRef.current;
+                                              if (!el) return;
+                                              const nearBottom =
+                                                el.scrollHeight - el.scrollTop - el.clientHeight < 420;
+                                              if (
+                                                Date.now() < initialPinUntilRef.current ||
+                                                Date.now() < forceScrollBottomUntilRef.current ||
+                                                isMine ||
+                                                nearBottom
+                                              ) {
+                                                el.scrollTop = el.scrollHeight;
+                                              }
+                                            }}
+                                            className="rounded-xl max-h-64 object-cover transition-opacity group-hover/img:opacity-95"
+                                          />
+                                        </button>
                                         {isImageOnly && (
-                                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-sm inline-flex items-center gap-1 text-[10px] leading-none text-white whitespace-nowrap select-none">
+                                          <span className="pointer-events-none absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-sm inline-flex items-center gap-1 text-[10px] leading-none text-white whitespace-nowrap select-none">
                                             {statusMeta}
                                           </span>
                                         )}
@@ -3937,6 +4226,96 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
+      {/* Unsent Offline Outbox Message Action Sheet */}
+      {outboxActionItem && (
+        <div
+          onClick={() => setOutboxActionItem(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-[#141720] border border-white/12 rounded-t-3xl sm:rounded-3xl p-4 space-y-3 shadow-2xl"
+          >
+            <div className="px-3 py-2.5 rounded-2xl bg-[#1B1F2C] border border-rose-500/25 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold text-rose-300 inline-flex items-center gap-1.5">
+                  <span className="w-3.5 h-3.5 rounded-full bg-rose-500 text-white inline-flex items-center justify-center shrink-0">
+                    <X className="w-2.5 h-2.5 stroke-[3]" />
+                  </span>
+                  <span>
+                    Message not sent · {formatMessageClock(null, outboxActionItem.clientSentAt)}
+                  </span>
+                </p>
+                <p className="text-sm text-white truncate mt-0.5">
+                  {summarizeOutboxItem(outboxActionItem)}
+                </p>
+                <p className="text-[11px] text-zinc-400 mt-1">
+                  Will send automatically in order once your network reconnects.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOutboxActionItem(null)}
+                aria-label="Close unsent message actions"
+                className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = outboxActionItem;
+                  setOutboxActionItem(null);
+                  if (isNavigatorOffline()) {
+                    flashStatus('Waiting for network to resend');
+                  } else {
+                    retryOfflineMessage(currentUser.uid, target.id);
+                  }
+                }}
+                className="w-full min-h-[44px] px-3.5 rounded-2xl bg-violet-600/20 hover:bg-violet-600/30 border border-violet-400/35 text-violet-100 text-sm font-semibold flex items-center gap-3 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4 text-violet-300" />
+                <span>Try sending again</span>
+              </button>
+
+              {outboxActionItem.text && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const txt = outboxActionItem.text;
+                    setOutboxActionItem(null);
+                    void navigator.clipboard?.writeText(txt).then(() => {
+                      flashStatus('Copied text');
+                    });
+                  }}
+                  className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#1A1E2A] hover:bg-[#232838] text-white text-sm font-medium flex items-center gap-3 cursor-pointer"
+                >
+                  <Copy className="w-4 h-4 text-zinc-300" />
+                  <span>Copy text</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = outboxActionItem.id;
+                  setOutboxActionItem(null);
+                  removeOfflineMessage(currentUser.uid, targetId);
+                  flashStatus('Unsent message removed');
+                }}
+                className="w-full min-h-[44px] px-3.5 rounded-2xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-sm font-semibold flex items-center gap-3 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4 text-rose-300" />
+                <span>Delete unsent message</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Long-Press Message Action Sheet */}
       {actionMessage && (
         <div
@@ -4685,6 +5064,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
           onImportStickers={handleImportStickers}
           onClose={() => setStickerImportOpen(false)}
         />
+      )}
+
+      {/* Full-Screen Photo Lightbox */}
+      {lightboxImageUrl && (
+        <div
+          onClick={() => setLightboxImageUrl(null)}
+          className="fixed inset-0 z-[70] bg-black/92 backdrop-blur-md flex items-center justify-center p-4"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImageUrl(null)}
+            aria-label="Close photo"
+            className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <img
+            src={lightboxImageUrl}
+            alt="Full size photo"
+            referrerPolicy="no-referrer"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[88dvh] rounded-2xl object-contain shadow-2xl"
+          />
+        </div>
       )}
     </div>
   );

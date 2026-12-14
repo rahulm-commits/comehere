@@ -73,6 +73,7 @@ import {
   subscribeUserBanStatus,
 } from './lib/moderationStore';
 import { requestMessageAccess } from './lib/messageAccess';
+import { useOfflineOutboxAutoSync } from './lib/offlineOutbox';
 import type { LensId } from './lib/videoLenses';
 import {
   ConversationRecord,
@@ -548,6 +549,9 @@ function MainApp() {
     },
     [directCall, dismissOverlaysForNotification, getFirebaseIdToken, profile, socket]
   );
+
+  // Auto-flush any offline-queued chat messages in FIFO order on network recovery
+  useOfflineOutboxAutoSync(profile?.uid, socket.connected);
 
   // Unlock audio playback on first user interaction anywhere in the app
   useEffect(() => {

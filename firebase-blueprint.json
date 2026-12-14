@@ -111,6 +111,7 @@
         "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "text": { "type": "string", "maxLength": 1000 },
         "mediaUrl": { "type": "string", "maxLength": 350000 },
+        "clientSentAt": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "deliveredAt": { "type": "string", "format": "date-time" },
         "seenAt": { "type": "string", "format": "date-time" },

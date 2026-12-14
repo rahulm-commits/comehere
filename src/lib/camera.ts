@@ -1,4 +1,4 @@
-import { build4kVideoConstraintCandidates, prepareHighResVideoTrack } from './videoQuality';
+import { buildHdVideoConstraintCandidates, prepareHighResVideoTrack } from './videoQuality';
 
 export type CameraFacing = 'user' | 'environment';
 
@@ -31,7 +31,7 @@ export async function acquireCameraStreamForFacing(
   const tryConstraints = async (
     video: MediaTrackConstraints
   ): Promise<MediaStream | null> => {
-    const attempts = build4kVideoConstraintCandidates(video);
+    const attempts = buildHdVideoConstraintCandidates(video);
     for (const candidate of attempts) {
       try {
         const s = await navigator.mediaDevices.getUserMedia({ video: candidate, audio: false });

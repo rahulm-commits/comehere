@@ -69,7 +69,13 @@ function parseCallEvent(raw?: string): ParsedCallEvent | null {
   return { mode, outcome, durationSec, callerUid };
 }
 
-function formatMessageClock(ts: unknown): string {
+function formatMessageClock(ts: unknown, clientSentAt?: number): string {
+  if (typeof clientSentAt === 'number' && Number.isFinite(clientSentAt)) {
+    return new Date(clientSentAt).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  }
   if (ts && typeof ts === 'object') {
     const typed = ts as { toMillis?: () => number; seconds?: number };
     const ms =
@@ -267,11 +273,15 @@ export const ReadOnlyMessagesModal: React.FC<ReadOnlyMessagesModalProps> = ({
             ...(d.data() as Omit<MessageRecord, 'id'>),
           }))
           .sort((a, b) => {
-            const aSec =
-              (a.createdAt as { seconds?: number } | null)?.seconds ?? Number.MAX_SAFE_INTEGER;
-            const bSec =
-              (b.createdAt as { seconds?: number } | null)?.seconds ?? Number.MAX_SAFE_INTEGER;
-            return aSec - bSec;
+            const aMs =
+              typeof a.clientSentAt === 'number' && Number.isFinite(a.clientSentAt)
+                ? a.clientSentAt
+                : (getTimestampMs(a.createdAt) ?? Number.MAX_SAFE_INTEGER);
+            const bMs =
+              typeof b.clientSentAt === 'number' && Number.isFinite(b.clientSentAt)
+                ? b.clientSentAt
+                : (getTimestampMs(b.createdAt) ?? Number.MAX_SAFE_INTEGER);
+            return aMs - bMs;
           });
         setMessages(list);
         setLoadingMessages(false);
@@ -605,8 +615,8 @@ export const ReadOnlyMessagesModal: React.FC<ReadOnlyMessagesModalProps> = ({
                                   {parsedCall.outcome === 'completed'
                                     ? formatVoiceClock(parsedCall.durationSec)
                                     : 'Call log'}
-                                  {formatMessageClock(msg.createdAt)
-                                    ? ` · ${formatMessageClock(msg.createdAt)}`
+                                  {formatMessageClock(msg.createdAt, msg.clientSentAt)
+                                    ? ` · ${formatMessageClock(msg.createdAt, msg.clientSentAt)}`
                                     : ''}
                                 </p>
                               </div>
@@ -654,7 +664,7 @@ export const ReadOnlyMessagesModal: React.FC<ReadOnlyMessagesModalProps> = ({
                                   </span>
                                 )}
                                 <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-full bg-black/70 text-[10px] text-white">
-                                  {formatMessageClock(msg.createdAt)}
+                                  {formatMessageClock(msg.createdAt, msg.clientSentAt)}
                                 </span>
                               </div>
                             </div>
@@ -718,14 +728,14 @@ export const ReadOnlyMessagesModal: React.FC<ReadOnlyMessagesModalProps> = ({
                                       </span>
                                       <span className="float-right ml-2.5 mt-[3px] text-[10px] leading-none text-white/75">
                                         {msg.editedAt ? 'Edited · ' : ''}
-                                        {formatMessageClock(msg.createdAt)}
+                                        {formatMessageClock(msg.createdAt, msg.clientSentAt)}
                                       </span>
                                     </div>
                                   )}
 
                                   {!hasText && (
                                     <div className="text-[10px] text-right text-white/75">
-                                      {formatMessageClock(msg.createdAt)}
+                                      {formatMessageClock(msg.createdAt, msg.clientSentAt)}
                                     </div>
                                   )}
                                 </>
