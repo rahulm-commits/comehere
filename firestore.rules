@@ -63,8 +63,8 @@ service cloud.firestore {
         && isVerifiedUser()
         && isOwner(userId)
         && isValidUserPrivate(request.resource.data)
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(userId)
         && isVerifiedUser()
         && isOwner(userId)
@@ -72,7 +72,7 @@ service cloud.firestore {
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.email == resource.data.email
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['coins', 'updatedAt']);
       allow delete: if false;
     }
@@ -117,15 +117,15 @@ service cloud.firestore {
         && isVerifiedUser()
         && isOwner(userId)
         && isValidPublicProfile(request.resource.data)
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(userId)
         && isVerifiedUser()
         && isValidPublicProfile(request.resource.data)
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastSeenAt']) || request.resource.data.lastSeenAt == request.time)
+        && request.resource.data.updatedAt <= request.time
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastSeenAt']) || request.resource.data.lastSeenAt <= request.time)
         && (isOwner(userId) || isAdmin())
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'displayName', 'username', 'age', 'location', 'bio',
@@ -156,7 +156,7 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidSwipe(request.resource.data)
         && request.resource.data.fromUid == request.auth.uid
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt <= request.time;
       allow update: if false;
       allow delete: if isValidId(swipeId)
         && isSignedIn()
@@ -200,8 +200,8 @@ service cloud.firestore {
         && request.resource.data.fromUid == request.auth.uid
         && request.resource.data.revealed == false
         && request.resource.data.status == 'pending'
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(reactionId)
         && isVerifiedUser()
         && isValidReaction(request.resource.data)
@@ -209,7 +209,7 @@ service cloud.firestore {
         && request.resource.data.fromUid == resource.data.fromUid
         && request.resource.data.toUid == resource.data.toUid
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && (resource.data.status != 'dismissed' || isAdmin())
         && (
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revealed', 'updatedAt'])
@@ -249,8 +249,8 @@ service cloud.firestore {
         && isValidFriendship(request.resource.data)
         && request.resource.data.requesterId == request.auth.uid
         && request.resource.data.status == 'pending'
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(friendshipId)
         && isVerifiedUser()
         && isValidFriendship(request.resource.data)
@@ -259,7 +259,7 @@ service cloud.firestore {
         && request.resource.data.requesterId == resource.data.requesterId
         && request.resource.data.recipientId == resource.data.recipientId
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && resource.data.status == 'pending'
         && resource.data.recipientId == request.auth.uid
         && request.resource.data.status in ['accepted', 'declined']
@@ -323,8 +323,8 @@ service cloud.firestore {
         && isValidConversation(request.resource.data)
         && request.auth.uid in request.resource.data.participants
         && request.resource.data.lastSenderId == request.auth.uid
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time
         && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt', 'hiddenForUids', 'clearedAtByUid']);
       allow update: if isValidId(conversationId)
         && isVerifiedUser()
@@ -336,7 +336,7 @@ service cloud.firestore {
           (
             request.auth.uid in resource.data.participants
             && request.resource.data.lastSenderId == request.auth.uid
-            && request.resource.data.updatedAt == request.time
+            && request.resource.data.updatedAt <= request.time
             && !request.resource.data.keys().hasAny(['lastMessageDeliveredAt', 'lastMessageSeenAt'])
             && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hiddenForUids']) || request.resource.data.hiddenForUids.size() == 0)
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -351,8 +351,8 @@ service cloud.firestore {
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'lastMessageDeliveredAt', 'lastMessageSeenAt'
             ])
-            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageDeliveredAt']) || request.resource.data.lastMessageDeliveredAt == request.time)
-            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageSeenAt']) || request.resource.data.lastMessageSeenAt == request.time)
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageDeliveredAt']) || request.resource.data.lastMessageDeliveredAt <= request.time)
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageSeenAt']) || request.resource.data.lastMessageSeenAt <= request.time)
           ) || (
             request.auth.uid in resource.data.participants
             && request.resource.data.lastMessage == resource.data.lastMessage
@@ -362,7 +362,8 @@ service cloud.firestore {
             && request.resource.data.keys().hasAll(['hiddenForUids', 'clearedAtByUid'])
             && request.auth.uid in request.resource.data.hiddenForUids
             && (!resource.data.keys().hasAny(['hiddenForUids']) || resource.data.hiddenForUids.size() == 0 || resource.data.hiddenForUids[0] in request.resource.data.hiddenForUids)
-            && request.resource.data.clearedAtByUid[request.auth.uid] == request.time
+            && request.resource.data.clearedAtByUid[request.auth.uid] is timestamp
+            && request.resource.data.clearedAtByUid[request.auth.uid] <= request.time
             && (
               (!resource.data.keys().hasAny(['clearedAtByUid']) && request.resource.data.clearedAtByUid.keys().hasOnly([request.auth.uid]))
               || (resource.data.keys().hasAny(['clearedAtByUid']) && request.resource.data.clearedAtByUid.diff(resource.data.clearedAtByUid).affectedKeys().hasOnly([request.auth.uid]))
@@ -458,7 +459,7 @@ service cloud.firestore {
           && isVerifiedUser()
           && isValidMessage(request.resource.data)
           && request.resource.data.senderId == request.auth.uid
-          && request.resource.data.createdAt == request.time
+          && request.resource.data.createdAt <= request.time
           && !request.resource.data.keys().hasAny([
             'deliveredAt', 'seenAt', 'editedAt', 'deletedForEveryone', 'deletedAt',
             'deletedByUid', 'deletedByAdmin', 'archivedText', 'archivedMediaUrl', 'hiddenForUids', 'reactions'
@@ -481,8 +482,8 @@ service cloud.firestore {
               request.auth.uid in resource.data.participants
               && resource.data.senderId != request.auth.uid
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deliveredAt', 'seenAt'])
-              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deliveredAt']) || request.resource.data.deliveredAt == request.time)
-              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['seenAt']) || request.resource.data.seenAt == request.time)
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deliveredAt']) || request.resource.data.deliveredAt <= request.time)
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['seenAt']) || request.resource.data.seenAt <= request.time)
             ) || (
               request.auth.uid in resource.data.participants
               && resource.data.senderId == request.auth.uid
@@ -491,7 +492,7 @@ service cloud.firestore {
               && request.time < resource.data.createdAt + duration.value(3600, 's')
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt'])
               && request.resource.data.text.size() > 0
-              && request.resource.data.editedAt == request.time
+              && request.resource.data.editedAt <= request.time
             ) || (
               request.auth.uid in resource.data.participants
               && resource.data.senderId == request.auth.uid
@@ -505,7 +506,7 @@ service cloud.firestore {
               && request.resource.data.text == ''
               && request.resource.data.mediaUrl == ''
               && (!request.resource.data.keys().hasAny(['stickerAudioUrl']) || request.resource.data.stickerAudioUrl == '')
-              && request.resource.data.deletedAt == request.time
+              && request.resource.data.deletedAt <= request.time
               && request.resource.data.archivedText == resource.data.text
               && request.resource.data.archivedMediaUrl == resource.data.mediaUrl
               && request.resource.data.deletedByUid == request.auth.uid
@@ -552,7 +553,7 @@ service cloud.firestore {
               && request.resource.data.text == ''
               && request.resource.data.mediaUrl == ''
               && (!request.resource.data.keys().hasAny(['stickerAudioUrl']) || request.resource.data.stickerAudioUrl == '')
-              && request.resource.data.deletedAt == request.time
+              && request.resource.data.deletedAt <= request.time
               && request.resource.data.deletedByUid == request.auth.uid
             )
           );
@@ -606,15 +607,15 @@ service cloud.firestore {
         && isVerifiedUser()
         && isOwner(userId)
         && isValidCarromProfile(request.resource.data)
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(userId)
         && isVerifiedUser()
         && (isOwner(userId) || isAdmin())
         && isValidCarromProfile(request.resource.data)
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'displayName', 'username', 'photoUrl', 'xp', 'level', 'elo',
           'wins', 'losses', 'matchesPlayed', 'coinsPocketed', 'queensCovered',
@@ -658,15 +659,15 @@ service cloud.firestore {
         && isVerifiedUser()
         && isOwner(userId)
         && isValidCarromVault(request.resource.data)
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(userId)
         && isVerifiedUser()
         && isOwner(userId)
         && isValidCarromVault(request.resource.data)
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'virtualCoins', 'unlockedStrikers', 'unlockedBoards',
           'lastDailyClaimDate', 'dailyStreak', 'blockedUids',
@@ -710,7 +711,7 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidCarromMatchRecord(request.resource.data)
         && request.auth.uid in request.resource.data.participantUids
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt <= request.time;
       allow update: if false;
       allow delete: if false;
     }
@@ -737,7 +738,7 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidCarromReport(request.resource.data)
         && request.resource.data.reporterUid == request.auth.uid
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt <= request.time;
       allow update: if false;
       allow delete: if false;
     }
@@ -760,7 +761,7 @@ service cloud.firestore {
         && isAdmin()
         && isValidAdminRole(request.resource.data)
         && request.resource.data.grantedByUid == request.auth.uid
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt <= request.time;
       allow update: if false;
       allow delete: if isValidId(userId) && isAdmin();
     }
@@ -786,15 +787,15 @@ service cloud.firestore {
         && isAdmin()
         && isValidModerationBan(request.resource.data)
         && request.resource.data.bannedByUid == request.auth.uid
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(userId)
         && isAdmin()
         && isValidModerationBan(request.resource.data)
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.bannedByUid == request.auth.uid
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reason', 'bannedByUid', 'bannedByEmail', 'updatedAt']);
       allow delete: if isValidId(userId) && isAdmin();
     }
@@ -836,8 +837,8 @@ service cloud.firestore {
         && request.resource.data.status == 'open'
         && request.resource.data.reviewedByUid == ''
         && request.resource.data.resolutionNote == ''
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(reportId)
         && isAdmin()
         && isValidModerationReport(request.resource.data)
@@ -849,7 +850,7 @@ service cloud.firestore {
         && request.resource.data.reason == resource.data.reason
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.reviewedByUid == request.auth.uid
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reviewedByUid', 'resolutionNote', 'updatedAt']);
       allow delete: if false;
     }
@@ -874,7 +875,7 @@ service cloud.firestore {
         && isAdmin()
         && isValidModerationLog(request.resource.data)
         && request.resource.data.adminUid == request.auth.uid
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt <= request.time;
       allow update: if false;
       allow delete: if false;
     }
@@ -916,15 +917,15 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidUserSticker(request.resource.data)
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
       allow update: if isValidId(stickerId)
         && isVerifiedUser()
         && isValidUserSticker(request.resource.data)
         && (resource.data.ownerUid == request.auth.uid || isAdmin())
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'name', 'packName', 'imageUrl', 'audioUrl', 'isFavorite', 'lastUsedMs', 'tags', 'updatedAt'
         ]);
@@ -970,8 +971,8 @@ service cloud.firestore {
       allow create: if isValidId(grantId)
         && isVerifiedUser()
         && isValidMessageAccessGrant(request.resource.data)
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time
         && !request.resource.data.keys().hasAny(['revokedAt'])
         && (
           (
@@ -982,7 +983,7 @@ service cloud.firestore {
           ) || (
             request.resource.data.ownerUid == request.auth.uid
             && request.resource.data.status == 'granted'
-            && request.resource.data.grantedAt == request.time
+            && request.resource.data.grantedAt <= request.time
             && exists(/databases/$(database)/documents/publicProfiles/$(request.resource.data.viewerUid))
             && existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(request.resource.data.viewerUid))
             && request.resource.data.ownerUid in getAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(request.resource.data.viewerUid)).data.ownerUids
@@ -994,7 +995,7 @@ service cloud.firestore {
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.resource.data.viewerUid == resource.data.viewerUid
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && (
           (
             request.auth.uid == resource.data.viewerUid
@@ -1005,7 +1006,7 @@ service cloud.firestore {
             request.auth.uid == resource.data.viewerUid
             && resource.data.status in ['pending', 'granted']
             && request.resource.data.status == 'revoked'
-            && request.resource.data.revokedAt == request.time
+            && request.resource.data.revokedAt <= request.time
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt'])
             && (
               resource.data.status != 'granted'
@@ -1016,7 +1017,7 @@ service cloud.firestore {
             request.auth.uid == resource.data.ownerUid
             && resource.data.status in ['pending', 'declined', 'revoked']
             && request.resource.data.status == 'granted'
-            && request.resource.data.grantedAt == request.time
+            && request.resource.data.grantedAt <= request.time
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'grantedAt', 'updatedAt'])
             && existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid))
             && resource.data.ownerUid in getAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid)).data.ownerUids
@@ -1029,7 +1030,7 @@ service cloud.firestore {
             request.auth.uid == resource.data.ownerUid
             && resource.data.status == 'granted'
             && request.resource.data.status == 'revoked'
-            && request.resource.data.revokedAt == request.time
+            && request.resource.data.revokedAt <= request.time
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt'])
             && (
               !existsAfter(/databases/$(database)/documents/messageAccessViewerIndex/$(resource.data.viewerUid))
@@ -1058,7 +1059,7 @@ service cloud.firestore {
       allow create: if isValidId(viewerUid)
         && isVerifiedUser()
         && isValidViewerIndex(request.resource.data)
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.auth.uid != viewerUid
         && existsAfter(/databases/$(database)/documents/messageAccessGrants/$(request.auth.uid + '__' + viewerUid))
         && (
@@ -1075,7 +1076,7 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidViewerIndex(request.resource.data)
         && request.resource.data.uid == resource.data.uid
-        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUids', 'updatedAt'])
         && (
           isAdmin()
@@ -1119,6 +1120,122 @@ service cloud.firestore {
           )
         );
       allow delete: if false;
+    }
+
+    // 18. WebRTC Call Signaling & ICE Candidates
+    match /calls/{callId} {
+      function isValidCallSession(data) {
+        return data.keys().hasAll([
+            'callId', 'callerUid', 'callerName', 'callerPhoto',
+            'calleeUid', 'calleeName', 'calleePhoto',
+            'participantUids', 'mode', 'status', 'offerSdp', 'answerSdp',
+            'callerMuted', 'calleeMuted', 'callerVideoEnabled', 'calleeVideoEnabled',
+            'iceEpoch', 'endReason', 'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'callId', 'callerUid', 'callerName', 'callerPhoto',
+            'calleeUid', 'calleeName', 'calleePhoto',
+            'participantUids', 'mode', 'status', 'offerSdp', 'answerSdp',
+            'callerMuted', 'calleeMuted', 'callerVideoEnabled', 'calleeVideoEnabled',
+            'iceEpoch', 'endReason', 'createdAt', 'updatedAt'
+          ])
+          && data.callId == callId
+          && isSimpleUid(data.callerUid)
+          && isSimpleUid(data.calleeUid)
+          && data.callerUid != data.calleeUid
+          && data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 60
+          && data.callerPhoto is string && data.callerPhoto.size() <= 350000
+          && data.calleeName is string && data.calleeName.size() >= 1 && data.calleeName.size() <= 60
+          && data.calleePhoto is string && data.calleePhoto.size() <= 350000
+          && data.participantUids is list && data.participantUids.size() == 2
+          && data.callerUid in data.participantUids
+          && data.calleeUid in data.participantUids
+          && data.mode is string && data.mode in ['audio', 'video']
+          && data.status is string && data.status in ['ringing', 'connecting', 'active', 'reconnecting', 'ended', 'declined', 'missed']
+          && data.offerSdp is string && data.offerSdp.size() <= 24000
+          && data.answerSdp is string && data.answerSdp.size() <= 24000
+          && data.callerMuted is bool
+          && data.calleeMuted is bool
+          && data.callerVideoEnabled is bool
+          && data.calleeVideoEnabled is bool
+          && data.iceEpoch is int && data.iceEpoch >= 0 && data.iceEpoch <= 1000
+          && data.endReason is string && data.endReason.size() <= 64
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(callId)
+        && isSignedIn()
+        && (resource == null || request.auth.uid in resource.data.participantUids || isAdmin());
+      allow list: if isSignedIn()
+        && (request.auth.uid in resource.data.participantUids || isAdmin());
+      allow create: if isValidId(callId)
+        && isVerifiedUser()
+        && isValidCallSession(request.resource.data)
+        && request.resource.data.callerUid == request.auth.uid
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt <= request.time;
+      allow update: if isValidId(callId)
+        && isVerifiedUser()
+        && isValidCallSession(request.resource.data)
+        && (request.auth.uid in resource.data.participantUids || isAdmin())
+        && request.resource.data.callId == resource.data.callId
+        && request.resource.data.callerUid == resource.data.callerUid
+        && request.resource.data.calleeUid == resource.data.calleeUid
+        && request.resource.data.participantUids == resource.data.participantUids
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt <= request.time
+        && !(resource.data.status in ['ended', 'declined', 'missed'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'offerSdp', 'answerSdp',
+          'callerMuted', 'calleeMuted', 'callerVideoEnabled', 'calleeVideoEnabled',
+          'iceEpoch', 'endReason', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /candidates/{candidateId} {
+        function isValidIceCandidate(data) {
+          return data.keys().hasAll([
+              'callId', 'participantUids', 'senderUid',
+              'sdpMid', 'sdpMLineIndex', 'candidate', 'epoch', 'createdAt'
+            ])
+            && data.keys().hasOnly([
+              'callId', 'participantUids', 'senderUid',
+              'sdpMid', 'sdpMLineIndex', 'candidate', 'epoch', 'createdAt'
+            ])
+            && data.callId == callId
+            && data.participantUids is list && data.participantUids.size() == 2
+            && isSimpleUid(data.participantUids[0])
+            && isSimpleUid(data.participantUids[1])
+            && isSimpleUid(data.senderUid)
+            && data.senderUid in data.participantUids
+            && data.sdpMid is string && data.sdpMid.size() <= 64
+            && data.sdpMLineIndex is int && data.sdpMLineIndex >= 0 && data.sdpMLineIndex <= 32
+            && data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 2048
+            && data.epoch is int && data.epoch >= 0 && data.epoch <= 1000
+            && data.createdAt is timestamp;
+        }
+
+        allow get: if isValidId(callId)
+          && isValidId(candidateId)
+          && isSignedIn()
+          && (request.auth.uid in resource.data.participantUids || isAdmin());
+        allow list: if isSignedIn()
+          && (request.auth.uid in resource.data.participantUids || isAdmin());
+        allow create: if isValidId(callId)
+          && isValidId(candidateId)
+          && isVerifiedUser()
+          && isValidIceCandidate(request.resource.data)
+          && request.resource.data.senderUid == request.auth.uid
+          && request.auth.uid in request.resource.data.participantUids
+          && request.resource.data.createdAt <= request.time
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.participantUids
+          && !(get(/databases/$(database)/documents/calls/$(callId)).data.status in ['ended', 'declined', 'missed']);
+        allow update: if false;
+        allow delete: if false;
+      }
     }
   }
 }

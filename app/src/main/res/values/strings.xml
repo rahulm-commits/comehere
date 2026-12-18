@@ -1,0 +1,120 @@
+<resources>
+    <string name="app_name">Knect</string>
+    <string name="app_tagline">Meet people. Chat freely. Go live together.</string>
+
+    <!-- Navigation Tabs -->
+    <string name="nav_discover">Discover</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_reactions">Reactions</string>
+    <string name="nav_friends">Friends</string>
+    <string name="nav_live">Live</string>
+
+    <!-- Auth & Onboarding -->
+    <string name="auth_badge_live">LIVE AUDIO, VIDEO &amp; DISCOVERY</string>
+    <string name="auth_hero_title">Real connections.\nZero friction.</string>
+    <string name="auth_hero_subtitle">Swipe expressive profiles, drop photo reactions, unlock instant DMs, and jump into Carrom &amp; party rooms.</string>
+    <string name="auth_continue_google">Continue with Google</string>
+    <string name="auth_signing_in">Signing in...</string>
+    <string name="auth_google_note">Verified Google Sign-In keeps profiles authentic and protects your messages.</string>
+    <string name="auth_feature_swipe">Instant swipe discovery &amp; photo reactions</string>
+    <string name="auth_feature_chat">Real-time DMs, voice stickers &amp; read-only access grants</string>
+    <string name="auth_feature_arcade">Carrom Arena + 11 playable board &amp; party games</string>
+
+    <string name="onboarding_title">Create your Knect card</string>
+    <string name="onboarding_subtitle">Set up your discovery profile so people know who they are meeting.</string>
+    <string name="onboarding_finish">Enter Knect</string>
+    <string name="onboarding_saving">Creating profile...</string>
+
+    <!-- Labels & Profile Fields -->
+    <string name="field_display_name">Display name</string>
+    <string name="field_username">Username</string>
+    <string name="field_age">Age (18+)</string>
+    <string name="field_location">City / Region</string>
+    <string name="field_bio">Bio</string>
+    <string name="field_social_platform">Social Link</string>
+    <string name="field_social_handle">Handle (optional)</string>
+    <string name="field_interests">Interests (tap to toggle, max 8)</string>
+    <string name="field_discoverable">Show my card in Discover</string>
+    <string name="pick_photo">Pick Photo</string>
+
+    <!-- Actions & Common -->
+    <string name="action_back">Back</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save Changes</string>
+    <string name="action_send">Send</string>
+    <string name="action_sign_out">Sign Out</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_report">Report</string>
+    <string name="action_boost">Boost Profile</string>
+    <string name="action_search">Search</string>
+
+    <!-- Swipe / Discover -->
+    <string name="discover_empty_title">You are all caught up!</string>
+    <string name="discover_empty_subtitle">Check back soon for new people or review your profile &amp; reactions.</string>
+    <string name="discover_reset_passes">Review Passed Profiles</string>
+    <string name="discover_boosted_badge">Boosted</string>
+    <string name="discover_pass">Pass</string>
+    <string name="discover_like">Like</string>
+    <string name="discover_super_react">React</string>
+    <string name="discover_add_friend">Add Friend</string>
+    <string name="discover_message">Message</string>
+
+    <!-- Chat & Message Access -->
+    <string name="chat_title">Messages</string>
+    <string name="chat_empty_title">No conversations yet</string>
+    <string name="chat_empty_subtitle">Add friends or message someone from Discover to start chatting.</string>
+    <string name="chat_input_placeholder">Write a message...</string>
+    <string name="chat_access_title">Message Access</string>
+    <string name="chat_access_subtitle">Read-only access with permission · Revoke anytime</string>
+    <string name="chat_readonly_badge">Read-Only</string>
+    <string name="chat_readonly_footer">Read-only mode — replies and edits disabled</string>
+
+    <!-- Reactions -->
+    <string name="reactions_title">Reactions</string>
+    <string name="reactions_incoming">Incoming</string>
+    <string name="reactions_sent">Sent</string>
+    <string name="reactions_empty">No reactions yet. React to a photo in Discover to break the ice!</string>
+
+    <!-- Friends -->
+    <string name="friends_title">Friends</string>
+    <string name="friends_requests">Pending Requests</string>
+    <string name="friends_list">Your Friends</string>
+    <string name="friends_empty">Send friend requests from Discover or Search to build your circle.</string>
+
+    <!-- Live & Arcade -->
+    <string name="live_title">Live &amp; Arcade</string>
+    <string name="live_go_live">Go Live</string>
+    <string name="live_carrom_cta">Carrom Arena</string>
+    <string name="live_arcade_title">Plato Party Games</string>
+    <string name="live_rooms_title">Live Rooms</string>
+
+    <!-- Coins & Search -->
+    <string name="coins_title">Knect Coins</string>
+    <string name="search_title">Find People</string>
+    <string name="search_placeholder">Search by name or @username...</string>
+
+    <!-- Moderation & Admin -->
+    <string name="admin_console_title">Admin Moderation Console</string>
+    <string name="banned_title">Account Suspended</string>
+    <string name="banned_subtitle">Your account access has been restricted by moderation.</string>
+
+    <!-- Calling & Permissions -->
+    <string name="call_channel_ongoing_name">Ongoing Calls</string>
+    <string name="call_channel_incoming_name">Incoming Calls</string>
+    <string name="call_action_return">Return to Call</string>
+    <string name="call_action_mute">Mute</string>
+    <string name="call_action_unmute">Unmute</string>
+    <string name="call_action_hangup">End Call</string>
+    <string name="call_action_answer">Answer</string>
+    <string name="call_action_decline">Decline</string>
+    <string name="call_action_speaker">Speaker</string>
+    <string name="call_action_camera">Camera</string>
+    <string name="call_action_flip_camera">Flip Camera</string>
+    <string name="call_action_minimize">Minimize</string>
+    <string name="call_action_pip">Picture-in-Picture</string>
+    <string name="call_perm_title">Call Permissions Needed</string>
+    <string name="call_perm_open_settings">Open Android Settings</string>
+    <string name="call_perm_continue_audio">Continue Audio-Only</string>
+    <string name="call_reconnecting_banner">Reconnecting call audio &amp; ICE…</string>
+</resources>

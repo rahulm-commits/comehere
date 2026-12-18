@@ -331,6 +331,56 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "ownerUids", "updatedAt"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "Real-time WebRTC audio/video call signaling and state synchronization between two participants.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "callerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "callerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "callerPhoto": { "type": "string", "maxLength": 350000 },
+        "calleeUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "calleeName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "calleePhoto": { "type": "string", "maxLength": 350000 },
+        "participantUids": { "type": "array", "description": "Two participant UIDs [callerUid, calleeUid]" },
+        "mode": { "type": "string", "enum": ["audio", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "connecting", "active", "reconnecting", "ended", "declined", "missed"] },
+        "offerSdp": { "type": "string", "maxLength": 24000 },
+        "answerSdp": { "type": "string", "maxLength": 24000 },
+        "callerMuted": { "type": "boolean" },
+        "calleeMuted": { "type": "boolean" },
+        "callerVideoEnabled": { "type": "boolean" },
+        "calleeVideoEnabled": { "type": "boolean" },
+        "iceEpoch": { "type": "integer" },
+        "endReason": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "callId", "callerUid", "callerName", "callerPhoto",
+        "calleeUid", "calleeName", "calleePhoto",
+        "participantUids", "mode", "status", "offerSdp", "answerSdp",
+        "callerMuted", "calleeMuted", "callerVideoEnabled", "calleeVideoEnabled",
+        "iceEpoch", "endReason", "createdAt", "updatedAt"
+      ]
+    },
+    "CallIceCandidate": {
+      "title": "CallIceCandidate",
+      "description": "WebRTC ICE candidate exchanged between the two call participants.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantUids": { "type": "array", "description": "Denormalized two participant UIDs" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sdpMid": { "type": "string", "maxLength": 64 },
+        "sdpMLineIndex": { "type": "integer" },
+        "candidate": { "type": "string", "maxLength": 2048 },
+        "epoch": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callId", "participantUids", "senderUid", "sdpMid", "sdpMLineIndex", "candidate", "epoch", "createdAt"]
     }
   },
   "firestore": {
@@ -405,6 +455,14 @@
     "/messageAccessViewerIndex/{viewerUid}": {
       "schema": { "$ref": "#/entities/MessageAccessViewerIndex" },
       "description": "Atomically maintained index of owners currently granting read-only conversation access to viewerUid."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "Active WebRTC call signaling and synchronized participant state."
+    },
+    "/calls/{callId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/CallIceCandidate" },
+      "description": "WebRTC ICE candidates for an active call."
     }
   }
 }

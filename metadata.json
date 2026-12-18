@@ -1,6 +1,6 @@
 {
   "name": "Knect",
-  "description": "Social discovery, photo reactions, real-time messaging, and live multi-user video, audio, and screen-sharing rooms.",
-  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "description": "Social discovery, photo reactions, real-time messaging, live rooms, Carrom Arena, and 11 Plato party games.",
+  "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
